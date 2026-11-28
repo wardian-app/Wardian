@@ -886,8 +886,9 @@ summary,
   transition: opacity 140ms ease;
 }
 
-.chat-row:hover .chat-row-actions--inline,
-.chat-row:focus-within .chat-row-actions--inline {
+/* A collapsed turn is itself a row; it reveals only its own actions, not every row inside it. */
+.chat-row:not(.chat-turn-work):hover .chat-row-actions--inline,
+.chat-row:not(.chat-turn-work):focus-within .chat-row-actions--inline {
   opacity: 1;
 }
 
@@ -916,14 +917,14 @@ summary,
   transition: opacity 140ms ease;
 }
 
-.chat-row:hover .chat-row-actions-direct,
-.chat-row:focus-within .chat-row-actions-direct {
+.chat-row:not(.chat-turn-work):hover .chat-row-actions-direct,
+.chat-row:not(.chat-turn-work):focus-within .chat-row-actions-direct {
   opacity: 1;
   pointer-events: auto;
 }
 
-.chat-row:hover .chat-row-actions[data-has-secondary="true"] .chat-row-actions-menu-trigger,
-.chat-row:focus-within .chat-row-actions[data-has-secondary="true"] .chat-row-actions-menu-trigger {
+.chat-row:not(.chat-turn-work):hover .chat-row-actions[data-has-secondary="true"] .chat-row-actions-menu-trigger,
+.chat-row:not(.chat-turn-work):focus-within .chat-row-actions[data-has-secondary="true"] .chat-row-actions-menu-trigger {
   display: inline-flex;
 }
 
