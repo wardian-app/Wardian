@@ -6,11 +6,17 @@ import userEvent from '@testing-library/user-event';
 import type { AgentChatDetail, AgentChatEvent, AgentChatPage } from '../../types';
 import producerFixture from './__fixtures__/chat-row-revalidation-producer-consumer-order-r3.json';
 import { ChatTranscriptRow, WorkGroupRow } from './ChatTranscriptRows';
+import { ChatBodyLoading } from './chatFullText';
 import { derivePresentedChatRows } from '../grid/workLogPresentation';
 import * as workLogPresentation from '../grid/workLogPresentation';
 import { chatRevalidationIds } from './chatRevalidation';
 import { applyRevalidationReplies } from '../../test/chatRevalidationTestHelpers';
 import { applyChatPage } from './chatReadState';
+
+/** These tests read message bodies chunk by chunk, as narration inside a turn does. */
+function OnDemandBodies({ children }: { children: React.ReactNode }) {
+  return <ChatBodyLoading.Provider value="on-demand">{children}</ChatBodyLoading.Provider>;
+}
 
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn() }));
 beforeEach(() => { vi.mocked(writeText).mockReset().mockResolvedValue(); });
@@ -343,7 +349,7 @@ describe('memory transcript row', () => {
     const load = vi.fn().mockResolvedValueOnce({ event_id: event.id, text: 'committed prefix', next: 'prefix:16', complete: false })
       .mockResolvedValueOnce({ event_id: event.id, text: ' more prefix', next: null, complete: false });
     const props = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn(), onLoadDetail: load };
-    const view = render(<ChatTranscriptRow {...props} row={{ kind: 'event', event }} />);
+    const view = render(<ChatTranscriptRow {...props} row={{ kind: 'event', event }} />, { wrapper: OnDemandBodies });
     fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
     await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('committed prefix'));
     view.rerender(<ChatTranscriptRow {...props} row={{ kind: 'event', event: { ...event,
@@ -378,7 +384,7 @@ describe('memory transcript row', () => {
     const load = vi.fn().mockResolvedValueOnce({ event_id: 'observation', text: 'body', next: null, complete: true })
       .mockResolvedValueOnce({ event_id: 'canonical', text: 'body-more', next: null, complete: true });
     const props = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn(), onLoadDetail: load };
-    const view = render(<ChatTranscriptRow {...props} row={{ kind: 'event', event: observation }} />);
+    const view = render(<ChatTranscriptRow {...props} row={{ kind: 'event', event: observation }} />, { wrapper: OnDemandBodies });
     fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
     await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('body'));
     view.rerender(<ChatTranscriptRow {...props} row={{ kind: 'event', event: { ...observation, id: 'canonical',
@@ -453,7 +459,7 @@ describe('memory transcript row', () => {
       return Promise.reject(new Error('unexpected detail reference'));
     });
     const rowProps = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn(), onLoadDetail: load };
-    const view = render(<ChatTranscriptRow {...rowProps} row={{ kind: 'event', event: publicA }} />);
+    const view = render(<ChatTranscriptRow {...rowProps} row={{ kind: 'event', event: publicA }} />, { wrapper: OnDemandBodies });
     const stableMessageNode = view.container.querySelector('article[aria-label="assistant message"]');
     fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
     await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('old B body already opened'));
