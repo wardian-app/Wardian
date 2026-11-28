@@ -5,186 +5,521 @@
   min-height: 0;
   color: var(--color-wardian-text);
   font-family: inherit;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.35;
   min-width: 0;
 }
-/* Stable 780 × 700 contents, inset 60px / 100px in the 900px circular cell.
-   Camera owns scale; region geography never responds to viewport breakpoints. */
-.garden-agent-interior-identity { left: 36%; top: 28%; width: 28%; height: 40%; --region-radius: 30% 34% 28% 32%; --garden-material: var(--color-garden-jade); }
-.garden-agent-interior-capabilities { left: 6%; top: 12%; width: 29%; height: 25%; --region-radius: 26% 34% 22% 28%; --garden-material: var(--color-garden-heather); }
-.garden-agent-interior-memory { left: 65%; top: 14%; width: 30%; height: 56%; --region-radius: 30% 35% 32% 26%; --garden-material: var(--color-garden-ochre); }
-.garden-agent-interior-automations { left: 6%; top: 43%; width: 29%; height: 35%; --region-radius: 28% 22% 30% 32%; --garden-material: var(--color-garden-slate); }
-.garden-agent-interior-conversations { left: 38%; top: 74%; width: 57%; height: 20%; --region-radius: 30% 26% 34% 30%; --garden-material: var(--color-garden-jade); }
+
+.garden-agent-reticle {
+  position: absolute;
+  inset: 14px;
+  border-radius: 50%;
+  border: 1px dashed color-mix(in srgb, var(--color-wardian-text-muted) 20%, transparent);
+  opacity: var(--garden-regions, 1);
+  pointer-events: none;
+}
+
+.garden-agent-conduits {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: var(--garden-regions, 1);
+  pointer-events: none;
+}
+
+/* Concentric quadrant coordinates strictly inscribed inside the 900x900 circle. */
+.garden-agent-interior-identity {
+  left: 36%;
+  top: 18%;
+  width: 28%;
+  height: 54%;
+  --region-radius: 20px;
+  --garden-material: var(--color-garden-jade);
+}
+.garden-agent-interior-capabilities {
+  left: 11.5%;
+  top: 18%;
+  width: 22.5%;
+  height: 24.5%;
+  --region-radius: 24px 14px 14px 14px;
+  --garden-material: var(--color-garden-heather);
+}
+.garden-agent-interior-automations {
+  left: 11.5%;
+  top: 44.5%;
+  width: 22.5%;
+  height: 27.5%;
+  --region-radius: 14px 14px 14px 24px;
+  --garden-material: var(--color-garden-slate);
+}
+.garden-agent-interior-memory {
+  left: 66%;
+  top: 18%;
+  width: 22.5%;
+  height: 54%;
+  --region-radius: 14px 24px 24px 14px;
+  --garden-material: var(--color-garden-ochre);
+}
+.garden-agent-interior-conversations {
+  left: 20%;
+  top: 73.5%;
+  width: 60%;
+  height: 16.5%;
+  --region-radius: 14px 14px 36px 36px;
+  --garden-material: var(--color-garden-verdigris);
+}
+
 .garden-agent-interior-region {
   position: absolute;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   min-width: 0;
-  /* Keep rectangular content inside the organic outline's curved shoulders. */
-  padding: 14px 16px;
+  min-height: 0;
+  padding: 13px 15px;
   isolation: isolate;
 }
+
 .garden-agent-interior-region::before {
   content: "";
   position: absolute;
-  inset: -6px;
+  inset: 0;
   z-index: -1;
   border-radius: var(--region-radius);
-  border: 1.5px solid color-mix(in srgb, var(--garden-material) 65%, var(--color-wardian-border));
-  background: color-mix(in srgb, var(--garden-material) 28%, var(--color-wardian-bg));
-  box-shadow: inset 0 2px 0 var(--garden-material-highlight), inset 0 -5px 0 var(--garden-material-shadow), 0 4px 0 color-mix(in srgb, var(--garden-material) 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--garden-material) 28%, var(--color-wardian-border));
+  background: color-mix(in srgb, var(--garden-material) 5%, var(--garden-plate-bg));
+  box-shadow: 0 2px 10px var(--garden-material-shadow), inset 0 1px 0 var(--garden-material-highlight);
   opacity: var(--garden-regions, 1);
   pointer-events: none;
 }
-.garden-agent-interior-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--color-wardian-border) transparent; padding: 2px 4px 6px; scrollbar-gutter: stable both-edges; }
-.garden-agent-interior h3 { display: flex; flex: none; flex-wrap: wrap; justify-content: center; align-items: baseline; gap: 0 5px; text-align: center; margin: 0 0 6px; font-size: 16px; line-height: 1.2; font-weight: 550; color: var(--color-wardian-text-muted); }
-.garden-agent-interior h4 { margin: 8px 0 4px; font-size: 14px; font-weight: 500; }
-.garden-agent-interior h5 { margin: 0 0 3px; color: var(--color-wardian-text-muted); font-size: 12px; font-weight: 500; }
-.garden-agent-interior p { margin: 0.5rem 0; }
-.garden-agent-interior-record {
+
+.garden-agent-interior-identity::before {
+  background: var(--garden-plate-bg);
+  border: 1.5px solid color-mix(in srgb, var(--garden-status, var(--garden-material)) 42%, var(--color-wardian-border));
+  box-shadow: 0 8px 24px var(--garden-material-shadow), inset 0 1px 0 var(--garden-material-highlight);
+}
+
+.garden-agent-interior-region-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 28px;
+  padding-bottom: 7px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--garden-material) 18%, var(--color-wardian-border));
+  opacity: var(--garden-detail, 1);
+}
+
+.garden-agent-interior-region-title-group {
   display: flex;
   align-items: center;
-  margin: 2px 0;
+  gap: 6px;
+  min-width: 0;
 }
+
+.garden-agent-interior-region-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--garden-material);
+  flex: none;
+  opacity: 0.85;
+}
+
+.garden-agent-interior h3 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--color-wardian-text-muted);
+  line-height: 1.2;
+}
+
+.garden-region-count {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-wardian-text-muted);
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--garden-material) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--garden-material) 22%, transparent);
+}
+
+.garden-agent-interior-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-wardian-border-heavy) transparent;
+  padding: 2px 2px 4px;
+}
+
+.garden-agent-interior h4 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-wardian-text-muted-neutral);
+}
+.garden-agent-interior h4::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--color-wardian-border);
+}
+
+.garden-agent-interior h5 {
+  margin: 0;
+  color: var(--color-wardian-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.garden-agent-interior p { margin: 0.45rem 0; }
 .garden-agent-interior button { color: inherit; font: inherit; cursor: pointer; }
-.garden-agent-interior-select { flex: 1; min-width: 0; padding: 6px 4px; text-align: left; border: 0; background: transparent; border-radius: 10px; }
-.garden-agent-interior-select strong, .garden-agent-interior-select span { display: block; }
-.garden-agent-interior strong { font-weight: 500; }
+
+.garden-agent-interior-record { display: flex; align-items: stretch; margin: 0; min-width: 0; }
+
+.garden-agent-interior-select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 8px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.garden-agent-interior-select strong,
+.garden-agent-interior-select span { display: block; }
+.garden-agent-interior strong { font-weight: 600; }
 .garden-agent-interior-select strong { overflow-wrap: break-word; }
-.garden-agent-interior-select span { color: var(--color-wardian-text-muted); font-size: 12px; margin-top: 2px; line-height: 1.3; }
-.garden-agent-interior-action { background: transparent; border: 0; border-radius: 10px; padding: 6px 8px; min-height: 32px; text-decoration: underline; text-underline-offset: 3px; }
-.garden-agent-interior-select[aria-pressed="true"] { outline: 2px solid var(--color-wardian-accent); outline-offset: 2px; text-decoration: underline; text-underline-offset: 0.2em; }
-.garden-agent-interior :is(button, summary, [tabindex]):focus-visible { outline: 2px solid var(--color-wardian-accent); outline-offset: -2px; }
-.garden-agent-interior button:hover { background: color-mix(in srgb, var(--color-wardian-accent) 10%, transparent); }
-.garden-agent-interior-scope { margin-bottom: 12px; }
-.garden-agent-interior-conversation { padding: 8px 0; }
-.garden-agent-interior-note, .garden-agent-interior small { color: var(--color-wardian-text-muted); font-size: 11px; }
-.garden-agent-interior-configuration { margin: 0.5rem 0; }
-.garden-agent-interior-configuration > div { margin-bottom: 0.4rem; }
-.garden-agent-interior-configuration dt { color: var(--color-wardian-text-muted); font-size: 11px; }
-.garden-agent-interior-configuration dd { margin: 0; overflow-wrap: break-word; }
-.garden-agent-interior-identity::before { background: color-mix(in srgb, var(--garden-material) 34%, var(--color-wardian-bg)); }
-.garden-agent-interior-identity h3 { text-align: center; }
-.garden-agent-interior-sigil { display: grid; place-items: center; width: 40px; height: 40px; margin: 0 auto 8px; border: 1px solid var(--garden-status, var(--color-wardian-border)); border-radius: 43% 49% 45% 47%; font-size: 16px; background: var(--color-wardian-bg); }
-.garden-agent-interior-identity .garden-agent-interior-select { text-align: center; }
-.garden-agent-interior-disclosure { margin: 8px 0; }
-.garden-agent-interior-disclosure summary { cursor: pointer; color: var(--color-wardian-text-muted); font-size: 12px; }
-.garden-agent-interior-disclosure p { white-space: pre-wrap; overflow-wrap: break-word; }
-.garden-agent-interior-evidence { margin: 0 4px 12px; }
-.garden-agent-interior-skill .garden-agent-interior-select { display: grid; grid-template-columns: 32px minmax(0, 1fr); column-gap: 10px; align-items: center; }
-.garden-agent-interior-skill .garden-agent-interior-select span { grid-column: 2; }
-.garden-agent-interior-glyph { grid-row: span 2; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 42% 48% 44% 46%; font-style: normal; font-size: 17px; font-weight: 500; background: hsl(var(--garden-skill-hue) 55% 45%); color: var(--color-wardian-bg); opacity: var(--garden-regions, 1); }
-.garden-agent-interior-capabilities { padding: 14px 18px; }
-/* Fade text independently of silhouettes. Parent sets inert below readable detail. */
-.garden-agent-interior-region > h3,
-.garden-agent-interior-scroll > :is(p, details),
-.garden-agent-interior-select > :not(.garden-agent-interior-glyph) { opacity: var(--garden-detail, 1); }
-/* Memory groups already fade as a unit; avoid multiplying the camera's opacity. */
-.garden-agent-interior-memory-kind > h4, .garden-agent-interior-scope > h5 { opacity: var(--garden-detail, 1); }
-.garden-agent-interior-glyph b { font-weight: inherit; opacity: var(--garden-detail, 1); }
-/* Reserve the nucleus action outside the scrollable configuration and evidence. */
-.garden-agent-interior-primary-action { flex: none; padding-top: 6px; opacity: var(--garden-detail, 1); }
-.garden-agent-interior-primary-action .garden-agent-interior-action { display: block; box-sizing: border-box; width: 100%; max-width: 100%; margin-inline: auto; padding: 4px 8px; font-size: 12px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; text-align: center; }
-.garden-agent-interior-identity .garden-agent-interior-scroll { flex: 1; }
-.garden-agent-interior .garden-agent-interior-identity { padding: 14px 16px; }
-.garden-agent-interior-identity .garden-agent-interior-disclosure { margin: 4px 0; }
-.garden-agent-interior-identity .garden-agent-interior-disclosure > summary { text-align: center; list-style-position: inside; overflow-wrap: anywhere; }
-.garden-agent-interior-identity .garden-agent-interior-sigil { width: 32px; height: 32px; margin-bottom: 4px; }
-.garden-agent-interior-identity .garden-agent-interior-record { margin: 0; }
-.garden-agent-interior-identity .garden-agent-interior-select { padding: 2px 4px; }
-.garden-agent-interior-identity .garden-agent-interior-select strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.garden-agent-interior-identity .garden-agent-interior-select span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 12px; line-height: 1.25; }
-.garden-agent-interior-automations { padding: 14px 18px; }
-.garden-agent-interior-conversations { padding: 12px 18px; }
-.garden-agent-interior-conversation { line-height: 1.4; scroll-margin-block: 8px; }
-.garden-agent-interior-conversation > strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.garden-agent-interior-conversation > small { display: block; font-size: 11px; }
-/* Objects keep their footprint while labels arrive; prose lives in the record. */
-.garden-object-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 4px; }
-.garden-object-grid .garden-agent-interior-record { margin: 0; min-width: 0; }
-.garden-object-grid .garden-agent-interior-select { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 6px; height: 84px; padding: 5px 2px; text-align: center; }
-.garden-object-grid .garden-agent-interior-select strong { font-size: 12px; line-height: 1.25; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; opacity: var(--garden-object-detail, 1); }
-.garden-object-grid .garden-agent-interior-select span { display: none; }
-.garden-object-grid .garden-agent-interior-select:is(:hover, :focus-visible, [aria-pressed="true"]) strong { opacity: var(--garden-context, 1); }
-.garden-object-grid .garden-agent-interior-glyph { flex: none; width: 34px; height: 34px; font-size: 15px; }
-.garden-agent-interior-glyph b { opacity: 1; }
-.garden-object-mark { display: block; flex: none; opacity: var(--garden-regions, 1) !important; font-style: normal; }
-.garden-object-mark-memory { width: 34px; height: 26px; margin: 4px 0; color: var(--color-garden-ochre); }
-.garden-object-mark-memory svg { display: block; width: 100%; height: 100%; }
-.garden-object-mark-memory path { fill: color-mix(in srgb, var(--color-garden-ochre) 40%, var(--color-wardian-bg)); stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
-.garden-object-mark-memory .garden-memory-vein { fill: none; stroke: var(--color-wardian-accent); stroke-linecap: round; }
-.garden-agent-interior-memory-kind h4 { font-size: 13px; margin: 8px 0 2px; }
-.garden-agent-interior-scope h5 { font-size: 11px; margin-bottom: 8px; }
-.garden-agent-interior-memory .garden-agent-interior-scroll { padding-inline: 4px; }
-.garden-agent-interior-memory .garden-agent-interior-scroll,
-.garden-agent-interior-automations .garden-agent-interior-scroll,
-.garden-agent-interior-conversations .garden-agent-interior-scroll { padding-bottom: 14px; mask-image: linear-gradient(to bottom, currentColor calc(100% - 12px), transparent); }
-.garden-memory-dormant { display: flex; gap: 14px; padding: 30px 6px; opacity: var(--garden-regions, 1); }
-.garden-memory-dormant i { width: 35px; height: 65px; border: 1px dashed var(--color-wardian-border); border-radius: 50%; }
-.garden-object-mark-automation { width: 100%; height: 32px; }
-.garden-object-mark-automation svg { width: 100%; height: 100%; overflow: visible; }
-.garden-object-mark-automation path { fill: none; stroke: currentColor; stroke-width: 1; opacity: .4; }
-.garden-object-mark-automation circle { fill: var(--color-wardian-bg); stroke: currentColor; stroke-width: 1.5; }
-.garden-object-automation .garden-agent-interior-select { padding: 6px 8px; }
-.garden-object-automation strong { font-size: 14px; }
-.garden-object-automation .garden-agent-interior-select span { font-size: 12px; }
-.garden-object-mark-agent, .garden-object-mark-workspace { width: 22px; height: 22px; display: grid; place-items: center; border: 1px solid var(--color-wardian-accent); border-radius: 50%; font-size: 10px; }
-.garden-object-mark-workspace { border-radius: 5px; font-size: 17px; }
-/* The seed itself is the source plane; its caption never enlarges that anchor. */
-.garden-object-grid .garden-agent-interior-record { height: 84px; align-items: flex-start; }
-.garden-object-grid .garden-agent-interior-select { position: relative; height: 40px; }
-.garden-object-grid .garden-agent-interior-select strong { position: absolute; top: 44px; left: 0; right: 0; }
-.garden-region-count { margin-left: 0; font-size: 12px; font-weight: 400; color: var(--color-wardian-text-muted); font-variant-numeric: tabular-nums; }
-.garden-agent-interior-primary-action > details { margin: 0; max-height: 90px; overflow: auto; scrollbar-width: thin; }
-/* A common material hierarchy, with content-specific objects within each tray. */
-.garden-agent-interior-region h3 { color: var(--color-wardian-text); letter-spacing: -.02em; }
-.garden-agent-interior-scope {
-  padding: 6px;
-  border: 1px solid color-mix(in srgb, var(--garden-material) 30%, transparent);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--garden-material) 10%, transparent);
-  box-shadow: inset 0 1px 2px var(--garden-material-shadow);
+.garden-agent-interior-select span {
+  color: var(--color-wardian-text-muted-neutral);
+  font-size: 11px;
+  margin-top: 2px;
+  line-height: 1.3;
 }
-.garden-agent-interior-scope h5 { text-align: center; color: var(--color-wardian-text); margin-bottom: 2px; }
-.garden-agent-interior-glyph { box-shadow: inset 0 2px 0 var(--garden-material-highlight), 0 3px 0 var(--garden-material-shadow); border: 1px solid var(--garden-material-rim); }
-.garden-agent-interior-sigil { box-shadow: inset 0 2px 0 var(--garden-material-highlight), 0 2px 0 var(--garden-material-shadow); }
-.garden-object-automation .garden-agent-interior-select {
-  border: 1px solid color-mix(in srgb, var(--garden-material) 45%, var(--color-wardian-border));
+
+.garden-agent-interior-select[aria-pressed="true"] {
+  outline: 2px solid var(--color-wardian-accent);
+  outline-offset: 1px;
+  background: color-mix(in srgb, var(--color-wardian-accent) 10%, transparent);
+}
+.garden-agent-interior :is(button, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-wardian-accent);
+  outline-offset: -2px;
+}
+.garden-agent-interior button:hover {
+  background: color-mix(in srgb, var(--color-wardian-accent) 8%, transparent);
+  border-color: color-mix(in srgb, var(--color-wardian-accent) 40%, transparent);
+}
+
+/* Identity Nucleus */
+.garden-agent-interior-sigil {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  margin: 2px auto 8px;
+  border: 2.5px solid var(--garden-status, var(--color-wardian-border));
+  border-radius: 50%;
+  font-size: 16px;
+  font-weight: 700;
+  background: var(--color-wardian-bg);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--garden-status, var(--color-wardian-border)) 14%, transparent);
+}
+.garden-agent-interior-identity .garden-agent-interior-select { text-align: center; padding: 2px 4px; }
+.garden-agent-interior-identity .garden-agent-interior-select strong {
+  font-size: 16px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.garden-agent-interior-identity .garden-agent-interior-select span {
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.garden-identity-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--garden-status, var(--color-wardian-border)) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--garden-status, var(--color-wardian-border)) 35%, transparent);
+}
+.garden-identity-status-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--garden-status, var(--color-wardian-border));
+}
+.garden-agent-interior-disclosure {
+  margin: 8px 0 4px;
+  border-top: 1px solid var(--color-wardian-border);
+  padding-top: 6px;
+}
+.garden-agent-interior-disclosure > summary {
+  cursor: pointer;
+  color: var(--color-wardian-text-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+.garden-agent-interior-disclosure > summary:hover { background: var(--color-wardian-card-bg-muted); }
+.garden-agent-interior-disclosure p { white-space: pre-wrap; overflow-wrap: break-word; font-size: 12px; }
+.garden-agent-interior-configuration { margin: 0.45rem 0; font-size: 11px; }
+.garden-agent-interior-configuration > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 0.3rem;
+}
+.garden-agent-interior-configuration dt { color: var(--color-wardian-text-muted-neutral); }
+.garden-agent-interior-configuration dd { margin: 0; font-family: var(--font-mono, monospace); overflow-wrap: anywhere; text-align: right; }
+.garden-agent-interior-note,
+.garden-agent-interior small { color: var(--color-wardian-text-muted-neutral); font-size: 11px; }
+
+/* Primary Region Footer Actions */
+.garden-agent-interior-primary-action {
+  flex: none;
+  padding-top: 8px;
+  margin-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--garden-material) 15%, var(--color-wardian-border));
+  opacity: var(--garden-detail, 1);
+}
+.garden-agent-interior-action {
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  padding: 5px 8px;
+  min-height: 28px;
+  font-size: 11.5px;
+}
+.garden-agent-interior-primary-action .garden-agent-interior-action {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  border: 1px solid color-mix(in srgb, var(--garden-material) 40%, var(--color-wardian-border-heavy));
   background: color-mix(in srgb, var(--garden-material) 10%, var(--color-wardian-bg));
-  box-shadow: inset 0 2px 0 var(--garden-material-highlight), 0 2px 0 var(--garden-material-shadow);
 }
-.garden-agent-interior .garden-agent-interior-primary-action > .garden-agent-interior-action {
-  border: 1px solid color-mix(in srgb, var(--garden-material) 55%, var(--color-wardian-border));
-  background: color-mix(in srgb, var(--garden-material) 14%, var(--color-wardian-bg));
-  text-decoration: none;
-  box-shadow: inset 0 1px 0 var(--garden-material-highlight);
+.garden-agent-interior-primary-action > details { margin: 0; max-height: 90px; overflow: auto; scrollbar-width: thin; }
+
+/* Fade text independently of silhouettes while camera approaches. */
+.garden-agent-interior-scroll > :is(p, details),
+.garden-agent-interior-select > :not(.garden-agent-interior-glyph),
+.garden-agent-interior-memory-kind > h4,
+.garden-agent-interior-scope > h5 { opacity: var(--garden-detail, 1); }
+
+/* Skills: adaptive rows when sparse (<= 4), compact 2-col grid when dense */
+.garden-skill-objects { display: flex; flex-direction: column; gap: 6px; }
+.garden-skill-objects.is-dense { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.garden-agent-interior-skill .garden-agent-interior-select {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  column-gap: 9px;
+  align-items: center;
+  padding: 6px 8px;
+  background: color-mix(in srgb, var(--garden-plate-bg) 80%, transparent);
+  border-color: color-mix(in srgb, var(--garden-material) 16%, var(--color-wardian-border));
 }
-.garden-object-mark-workspace { background: color-mix(in srgb, var(--garden-material) 25%, var(--color-wardian-bg)); box-shadow: 0 2px 0 var(--garden-material-shadow); }
-.garden-agent-interior .garden-collection-count { margin: 4px 0 8px; font-size: 11px; line-height: 1.4; color: var(--color-wardian-text-muted-neutral); }
-.garden-memory-scope-count { display: block; text-align: center; }
+.garden-skill-objects.is-sparse .garden-agent-interior-select { height: var(--skill-row-sparse-h, 46px); }
+.garden-skill-objects.is-dense .garden-agent-interior-select { height: var(--skill-row-dense-h, 44px); }
+.garden-agent-interior-skill .garden-agent-interior-select span { grid-column: 2; font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.garden-agent-interior-skill .garden-agent-interior-select strong { font-size: 12px; line-height: 1.25; }
+.garden-skill-objects.is-sparse .garden-agent-interior-select strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.garden-skill-objects.is-dense .garden-agent-interior-select strong {
+  font-size: 11px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.garden-skill-objects.is-dense .garden-agent-interior-select span { display: none; }
+.garden-agent-interior-glyph {
+  box-sizing: border-box;
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: var(--skill-glyph-size, 26px);
+  height: var(--skill-glyph-size, 26px);
+  border-radius: 50%;
+  font-family: var(--font-mono, monospace);
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--garden-skill-color, hsl(var(--garden-skill-hue) 42% 44%));
+  color: var(--color-wardian-bg);
+  opacity: var(--garden-regions, 1);
+  border: 1.5px solid var(--garden-skill-color, hsl(var(--garden-skill-hue) 42% 44%));
+}
+.garden-agent-interior-glyph[data-provenance="global"] {
+  background: transparent;
+  color: var(--garden-skill-color, hsl(var(--garden-skill-hue) 42% 44%));
+}
+.garden-agent-interior-glyph[data-provenance="class"] {
+  box-shadow: 0 0 0 2px var(--garden-plate-bg), 0 0 0 3.5px var(--garden-skill-color, hsl(var(--garden-skill-hue) 42% 44%));
+}
+.garden-agent-interior-glyph[data-copied="true"] {
+  border-style: dashed;
+  background-clip: content-box;
+  padding: 2px;
+  font-size: 9.5px;
+}
+.garden-agent-interior-glyph b { font-weight: inherit; opacity: var(--garden-detail, 1); }
+
+/* Automations: crisp single-column routine cards */
+.garden-automation-objects { display: flex; flex-direction: column; gap: 7px; }
+.garden-object-automation .garden-agent-interior-select {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--garden-material) 24%, var(--color-wardian-border));
+  background: var(--garden-plate-bg);
+  border-radius: 10px;
+}
+.garden-object-mark-automation { width: 100%; height: 22px; }
+.garden-object-mark-automation svg { width: 100%; height: 100%; overflow: visible; }
+.garden-object-mark-automation path { fill: none; stroke: currentColor; stroke-width: 1.2; opacity: .45; }
+.garden-object-mark-automation circle { fill: var(--garden-plate-bg); stroke: currentColor; stroke-width: 1.75; }
+.garden-object-automation strong { font-size: 12px; line-height: 1.28; }
+.garden-object-automation .garden-agent-interior-select span { font-family: var(--font-mono, monospace); font-size: 10.5px; }
+
+/* Memory Herbarium: readable rows when <= 12, dense 3-col seed tray when > 12 */
+.garden-agent-interior-scope { margin-bottom: 10px; }
+.garden-scope-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+}
+.garden-agent-interior .garden-collection-count { margin: 2px 0 6px; font-size: 10.5px; color: var(--color-wardian-text-muted-neutral); }
 .garden-agent-interior .garden-memory-count { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); }
-.garden-agent-interior .garden-memory-scope-count { margin-bottom: 4px; font-size: 10px; color: var(--color-wardian-text); }
-.garden-object-grid .garden-agent-interior-record { height: 64px; }
-.garden-object-grid .garden-agent-interior-select strong { display: block; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
-.garden-conversation-objects { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-.garden-agent-interior .garden-conversation-object { padding: 0; border: 1px solid color-mix(in srgb, var(--garden-material) 45%, var(--color-wardian-border)); border-radius: 6px; background: color-mix(in srgb, var(--garden-material) 10%, var(--color-wardian-bg)); box-shadow: 0 2px 0 var(--garden-material-shadow); }
-.garden-conversation-summary { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 3px 6px; padding: 8px; list-style: none; }
-.garden-conversation-summary::-webkit-details-marker { display: none; }
-.garden-conversation-summary > strong { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.garden-conversation-mark { grid-row: span 3; width: 14px; height: 20px; border: 1px solid var(--garden-material); border-radius: 2px 5px 2px 2px; background: color-mix(in srgb, var(--garden-material) 26%, var(--color-wardian-bg)); box-shadow: inset 0 3px 0 var(--garden-material-highlight), 2px 2px 0 var(--garden-material-shadow); }
-.garden-conversation-caption { grid-column: 2; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
-.garden-conversation-date { grid-column: 2; font-size: 10px; white-space: nowrap; color: var(--color-wardian-text-muted-neutral); }
-.garden-agent-interior .garden-conversation-meta { grid-column: 2; font-size: 10px; line-height: 1.3; }
-.garden-conversation-detail { padding: 0 8px 8px; overflow-wrap: anywhere; font-size: 13px; }
-.garden-conversation-object[open] { border-color: var(--garden-material); }
-.garden-conversation-object[open] .garden-conversation-mark { background: var(--garden-material); }
-.garden-agent-interior .garden-conversation-detail small { font-size: 11px; }
-.garden-memory-search { position: sticky; top: 0; z-index: 2; padding: 6px; margin-bottom: 8px; border: 1px solid color-mix(in srgb, var(--garden-material) 40%, transparent); border-radius: 6px; background: color-mix(in srgb, var(--garden-material) 28%, var(--color-wardian-bg)); }
-.garden-memory-search-label { display: grid; gap: 4px; font-size: 11px; color: var(--color-wardian-text); }
-.garden-memory-search-input { min-width: 0; width: 100%; padding: 5px; border: 1px solid var(--garden-material-rim); border-radius: 4px; color: var(--color-wardian-text); background: var(--color-wardian-bg); font: inherit; }
-.garden-memory-search-status { display: block; margin-top: 4px; font-size: 10px; }
-.garden-agent-interior .garden-memory-search-next { min-height: 24px; padding: 2px 0; font-size: 11px; }
+.garden-agent-interior .garden-memory-scope-count { font-family: var(--font-mono, monospace); font-size: 10px; color: var(--color-wardian-text-muted); }
+
+.garden-memory-objects.is-sparse { display: flex; flex-direction: column; gap: 6px; }
+.garden-memory-objects.is-sparse .garden-agent-interior-select {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: center;
+  padding: 7px 9px;
+  background: var(--garden-plate-bg);
+  border-color: color-mix(in srgb, var(--garden-material) 20%, var(--color-wardian-border));
+}
+.garden-memory-objects.is-sparse .garden-agent-interior-select strong {
+  grid-column: 2;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.garden-memory-objects.is-sparse .garden-agent-interior-select span {
+  grid-column: 2;
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+}
+.garden-memory-objects.is-sparse .garden-object-mark-memory { grid-row: span 2; width: 20px; height: 16px; margin: 0; }
+
+.garden-memory-objects.is-dense {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.garden-memory-objects.is-dense .garden-agent-interior-record { height: 60px; align-items: flex-start; }
+.garden-memory-objects.is-dense .garden-agent-interior-select {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 60px;
+  padding: 5px 3px;
+  text-align: center;
+  background: color-mix(in srgb, var(--garden-plate-bg) 75%, transparent);
+}
+.garden-memory-objects.is-dense .garden-agent-interior-select strong {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.2;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  opacity: var(--garden-object-detail, 1);
+}
+.garden-memory-objects.is-dense .garden-agent-interior-select span { display: none; }
+.garden-memory-objects.is-dense .garden-agent-interior-select:is(:hover, :focus-visible, [aria-pressed="true"]) strong { opacity: var(--garden-context, 1); }
+
+.garden-object-mark { display: block; flex: none; opacity: var(--garden-regions, 1) !important; font-style: normal; }
+.garden-object-mark-memory { width: 26px; height: 20px; margin: 2px 0; color: var(--color-garden-ochre); }
+.garden-object-mark-memory svg { display: block; width: 100%; height: 100%; }
+.garden-object-mark-memory path { fill: color-mix(in srgb, var(--color-garden-ochre) 32%, var(--color-wardian-bg)); stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.garden-object-mark-memory .garden-memory-vein { fill: none; stroke: var(--color-wardian-accent); stroke-linecap: round; }
+.garden-memory-dormant { display: flex; gap: 10px; padding: 20px 6px; opacity: var(--garden-regions, 1); }
+.garden-memory-dormant i { width: 24px; height: 42px; border: 1px dashed var(--color-wardian-border); border-radius: 50%; }
+
+.garden-memory-search {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border: 1px solid color-mix(in srgb, var(--garden-material) 30%, var(--color-wardian-border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--garden-material) 8%, var(--garden-plate-bg));
+}
+.garden-memory-search-label { display: grid; gap: 4px; font-size: 11px; font-weight: 600; color: var(--color-wardian-text); }
+.garden-memory-search-input { min-width: 0; width: 100%; padding: 4px 7px; border: 1px solid var(--color-wardian-border-heavy); border-radius: 5px; color: var(--color-wardian-text); background: var(--color-wardian-bg); font: inherit; font-size: 11.5px; }
+.garden-memory-search-status { display: block; margin-top: 4px; font-size: 10px; color: var(--color-wardian-text-muted); }
+.garden-agent-interior .garden-memory-search-next { min-height: 22px; padding: 2px 0; font-size: 11px; color: var(--color-wardian-accent); font-weight: 600; }
 .garden-memory-search-next:disabled { opacity: .5; cursor: default; }
 .garden-memory-objects .garden-agent-interior-select { scroll-margin-block: 128px 24px; }
+
+/* Conversations Bottom Folio: adaptive auto-fit slips, zero bottom clipping on sparse */
+.garden-conversation-objects { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 7px; }
+.garden-agent-interior .garden-conversation-object {
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--garden-material) 24%, var(--color-wardian-border));
+  border-radius: 9px;
+  background: var(--garden-plate-bg);
+}
+.garden-conversation-summary { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 3px 6px; padding: 7px 9px; list-style: none; align-items: center; }
+.garden-conversation-summary::-webkit-details-marker { display: none; }
+.garden-conversation-summary > strong { font-size: 11.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.garden-conversation-mark { grid-row: span 3; align-self: start; margin-top: 2px; width: 10px; height: 14px; border: 1px solid var(--garden-material); border-radius: 2px 4px 2px 2px; background: color-mix(in srgb, var(--garden-material) 24%, var(--color-wardian-bg)); }
+.garden-conversation-date { font-family: var(--font-mono, monospace); font-size: 10px; white-space: nowrap; color: var(--color-wardian-text-muted-neutral); }
+.garden-conversation-caption { grid-column: 2 / -1; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 11px; line-height: 1.32; color: var(--color-wardian-text-muted); }
+.garden-agent-interior .garden-conversation-meta { grid-column: 2 / -1; font-family: var(--font-mono, monospace); font-size: 10px; line-height: 1.3; }
+.garden-conversation-detail { padding: 0 9px 8px; overflow-wrap: anywhere; font-size: 12px; border-top: 1px solid var(--color-wardian-border); margin-top: 4px; padding-top: 6px; }
+.garden-conversation-object[open] { border-color: var(--garden-material); }
+.garden-conversation-object[open] .garden-conversation-mark { background: var(--garden-material); }
+.garden-agent-interior .garden-conversation-detail small { font-size: 10.5px; }

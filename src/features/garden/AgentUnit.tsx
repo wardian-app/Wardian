@@ -1,7 +1,8 @@
 import React from "react";
-import { Circle, Group, Text } from "react-konva";
+import { Circle, Group, Rect, Text } from "react-konva";
 import type { GardenAgentUnit } from "./garden.types";
 import { gardenAgentStatusColor, isActiveAgentStatus } from "./gardenStatus";
+import { normalizeAgentStatus } from "../../utils/statusUtils";
 import { resolveCssVar } from "./resolveColor";
 import { SkillCrown } from "./SkillCrown";
 import type { GardenDetail, GardenSkillGlyph } from "./skillGlyphs";
@@ -75,6 +76,9 @@ const AgentUnitImpl: React.FC<AgentUnitProps> = ({
 }) => {
   const fill = resolveCssVar(gardenAgentStatusColor(unit.status));
   const active = isActiveAgentStatus(unit.status);
+  const normalizedStatus = normalizeAgentStatus(unit.status);
+  const isOff = normalizedStatus === "Off" || normalizedStatus === "Pending...";
+  const hasAlert = normalizedStatus === "Action Needed" || normalizedStatus === "Error";
   const exteriorOpacity = continuousZoom && !dragging ? 1 - revealBetween(scale * 32, 70, 150) : 1;
   const bodyOpacity = continuousZoom ? revealBetween(scale * 32, 12, 28) : signal ? 0 : 1;
   const showBody = continuousZoom || !signal;
@@ -82,6 +86,8 @@ const AgentUnitImpl: React.FC<AgentUnitProps> = ({
   // The DOM nucleus starts appearing at 70 screen pixels. Finish this text
   // handoff first: crossfading two differently sized monograms doubles the ink.
   const monogramOpacity = continuousZoom && !dragging ? 1 - revealBetween(scale * 32, 48, 70) : exteriorOpacity;
+  const labelOpacity = (continuousZoom && !dragging ? 1 - revealBetween(scale * 32, 180, 300) : exteriorOpacity) * bodyOpacity;
+  const labelPillWidth = Math.min(labelWidthPx, Math.max(40, unit.label.length * 7 + 16)) / scale;
 
   return (
     <Group
@@ -145,17 +151,34 @@ const AgentUnitImpl: React.FC<AgentUnitProps> = ({
         // The fading shell has a decorative hairline; a stage-sized perfect-draw
         // buffer per inhabitant costs far more than its subtle edge overlap.
         perfectDrawEnabled={false}
-        opacity={exteriorOpacity * (continuousZoom ? bodyOpacity : 1)}
+        opacity={exteriorOpacity * (continuousZoom ? bodyOpacity : 1) * (isOff ? 0.72 : 1)}
         radius={continuousZoom ? 4 / scale + (16 - 4 / scale) * bodyOpacity : signal ? 4 / scale : 16}
         hitStrokeWidth={signal ? 16 / scale : 12}
         fill={continuousZoom ? theme.groundFile : signal ? fill : theme.groundFile}
-        stroke={selected ? theme.selection : signal ? "transparent" : theme.groundBorder}
-        strokeWidth={selected ? 3 / scale : 1}
+        stroke={selected ? theme.selection : signal ? "transparent" : fill}
+        strokeWidth={selected ? 3 / scale : 2}
+        dash={!selected && !signal && isOff ? [3, 2.5] : undefined}
       />
+      {showBody && (
+        <Circle
+          perfectDrawEnabled={false}
+          radius={12.8}
+          stroke={theme.groundBorder}
+          strokeWidth={0.75}
+          opacity={exteriorOpacity * bodyOpacity * 0.85}
+          listening={false}
+        />
+      )}
       {continuousZoom && <Circle radius={4 / scale} opacity={1 - bodyOpacity} fill={fill} hitStrokeWidth={16 / scale} />}
-      {showBody && <Circle opacity={exteriorOpacity * bodyOpacity} radius={4} x={10} y={10} fill={fill} listening={false} />}
-      {showBody && monogramOpacity > 0 && <Text opacity={monogramOpacity * bodyOpacity} text={agentMonogram(unit.label)} x={-14} y={continuousZoom ? -Math.min(22, 13 * scale) / (2 * scale) : -7} width={28}
-        align="center" fontSize={continuousZoom ? Math.min(22, 13 * scale) / scale : 13} fontFamily={theme.font} fill={theme.label} listening={false} />}
+      {showBody && hasAlert && (
+        <Group x={11.5} y={-11.5} opacity={exteriorOpacity * bodyOpacity} listening={false}>
+          <Circle radius={4.8} fill={fill} perfectDrawEnabled={false} />
+          <Text text={normalizedStatus === "Error" ? "×" : "!"} x={-4} y={-4.5} width={8} align="center"
+            fontSize={8} fontStyle="bold" fontFamily={theme.font} fill={theme.elevated} listening={false} />
+        </Group>
+      )}
+      {showBody && monogramOpacity > 0 && <Text opacity={monogramOpacity * bodyOpacity * (isOff ? 0.7 : 1)} text={agentMonogram(unit.label)} x={-14} y={continuousZoom ? -Math.min(22, 13 * scale) / (2 * scale) : -6.5} width={28}
+        align="center" fontSize={continuousZoom ? Math.min(22, 13 * scale) / scale : 12} fontStyle="bold" fontFamily={theme.font} fill={theme.label} listening={false} />}
       {showBody && crownOpacity > 0 && <Group opacity={crownOpacity}><SkillCrown
         agentId={unit.ref.id}
         visibleLabelIds={visibleLabelIds}
@@ -170,27 +193,38 @@ const AgentUnitImpl: React.FC<AgentUnitProps> = ({
       /></Group>}
       {!continuousZoom && !signal && unit.crown.length > 3 && <Text text={`+${unit.crown.length - 3}`} x={24} y={-28}
         fontSize={theme.subLabelSize / scale} fontFamily={theme.font} fill={theme.labelMuted} listening={false} />}
-      {showBody && labelVisible && labelWidthPx >= 40 && <Text
-        opacity={(continuousZoom && !dragging ? 1 - revealBetween(scale * 32, 180, 300) : exteriorOpacity) * bodyOpacity}
-        text={unit.label}
-        fontSize={Math.min(14, Math.max(12, theme.labelSize)) / scale}
-        fontFamily={theme.font}
-        fill={theme.label}
-        y={24}
-        width={labelWidthPx / scale}
-        offsetX={labelWidthPx / (2 * scale)}
-        height={18 / scale}
-        wrap="none"
-        ellipsis
-        align="center"
-        listening
-        // Halo in the background colour: labels sit over status halos and
-        // neighbouring units, and a map label has to stay readable wherever it
-        // lands. Cheaper and less cluttered than a backdrop rectangle.
-        shadowColor={theme.labelBackdrop}
-        shadowBlur={4 / scale}
-        shadowOpacity={1}
-      />}
+      {showBody && labelVisible && labelWidthPx >= 40 && labelOpacity > 0 && (
+        <Group opacity={labelOpacity}>
+          <Rect
+            x={-labelPillWidth / 2}
+            y={21.5}
+            width={labelPillWidth}
+            height={17 / scale}
+            cornerRadius={8.5 / scale}
+            fill={theme.labelBackdrop}
+            opacity={0.92}
+            stroke={selected ? theme.selection : theme.groundBorder}
+            strokeWidth={0.85 / scale}
+            perfectDrawEnabled={false}
+            listening={false}
+          />
+          <Text
+            text={unit.label}
+            fontSize={Math.min(13, Math.max(11.5, theme.labelSize)) / scale}
+            fontStyle="600"
+            fontFamily={theme.font}
+            fill={isOff ? theme.labelMuted : theme.label}
+            y={24}
+            width={labelWidthPx / scale}
+            offsetX={labelWidthPx / (2 * scale)}
+            height={18 / scale}
+            wrap="none"
+            ellipsis
+            align="center"
+            listening
+          />
+        </Group>
+      )}
     </Group>
   );
 };

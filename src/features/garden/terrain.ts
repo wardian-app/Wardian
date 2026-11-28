@@ -178,6 +178,15 @@ export function districtCellBudget(maxCells: number, districtCount: number): num
 export const MIN_GROUND_RADIUS = 120;
 
 /**
+ * Ratio of the inscribed safe parcel half-side to the district's circular
+ * radius (`1 / sqrt(2)`). Keeping the squarified treemap strictly inside the
+ * circle prevents corner directory labels from being clipped by the circular
+ * boundary while leaving an annular lawn for district headers and peripheral
+ * inhabitants.
+ */
+export const GROUND_INSET_SCALE = Math.SQRT1_2;
+
+/**
  * Clear space left between two districts' ground discs, per side.
  *
  * This is the single knob for how much grass the map shows. It sets both halves
@@ -520,11 +529,12 @@ export function buildTerrain(input: TerrainInput): TerrainCell[] {
     const radius = district.radius;
     if (radius <= 0) continue;
     const disc = { origin: district.origin, radius };
+    const parcelHalf = radius * GROUND_INSET_SCALE;
     const ground: TerrainRect = {
-      x: district.origin.x - radius,
-      y: district.origin.y - radius,
-      width: radius * 2,
-      height: radius * 2,
+      x: district.origin.x - parcelHalf,
+      y: district.origin.y - parcelHalf,
+      width: parcelHalf * 2,
+      height: parcelHalf * 2,
     };
 
     const roots = [...new Set(district.roots)].sort();

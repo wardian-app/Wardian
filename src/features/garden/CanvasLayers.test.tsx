@@ -8,7 +8,7 @@ vi.mock("react-konva", () => {
     data-x={props.x} data-y={props.y} data-height={props.height} data-points={props.points?.join(",")} data-dash={props.dash?.join(",")}
     data-opacity={props.opacity} data-listening={props.listening} data-visible={props.visible}
     onClick={props.onClick} onDoubleClick={props.onDblClick}>{props.text}{props.children}</div>;
-  return { Group: shape("Group"), Circle: shape("Circle"), Rect: shape("Rect"), Arrow: shape("Arrow"), Text: shape("Text") };
+  return { Group: shape("Group"), Circle: shape("Circle"), Arc: shape("Arc"), Line: shape("Line"), Rect: shape("Rect"), Arrow: shape("Arrow"), Text: shape("Text") };
 });
 
 import { DistrictLayer } from "./DistrictLayer";
@@ -185,5 +185,38 @@ describe("canvas aggregate and route paint", () => {
     expect(screen.getByText("temp · Active run · Temporary provider")).toBeInTheDocument();
     expect(container.querySelector('[data-name="temporary-provider"]')).toBeNull();
     expect(screen.getByText(/failed-step · Failed/)).toBeInTheDocument();
+  });
+
+  it("threads long two-agent and sibling arcs directly through their separated routine anchors", () => {
+    const wideAgents: GardenAgentUnit[] = [
+      { ref: { kind: "agent", id: "a" }, label: "a", status: "Idle", color: "", crown: [], position: { x: 0, y: 0 } },
+      { ref: { kind: "agent", id: "b" }, label: "b", status: "Idle", color: "", crown: [], position: { x: 200, y: 0 } },
+    ];
+    const inputs: CanvasAutomationInput[] = [
+      { id: "r1", label: "Primary flow", nodeCount: 2, agentIds: ["a", "b"], runStatus: "running" },
+      { id: "r2", label: "Sibling flow", nodeCount: 2, agentIds: ["a", "b"], runStatus: "none" },
+      { id: "r3", label: "Outer flow", nodeCount: 2, agentIds: ["a", "b"], runStatus: "none" },
+    ];
+    const routes = situatedRoutes(inputs, wideAgents, districts);
+    const { container } = render(
+      <AutomationRoutesLayer routes={routes} theme={theme} scale={1} selectedKey={null} onSelect={vi.fn()} onOpen={vi.fn()} />,
+    );
+    const arrows = [...container.querySelectorAll('[data-shape="Arrow"]')].map((el) =>
+      el.getAttribute("data-points")!.split(",").map(Number),
+    );
+    expect(arrows).toHaveLength(3);
+    for (let i = 0; i < routes.length; i += 1) {
+      for (let j = i + 1; j < routes.length; j += 1) {
+        const separation = Math.hypot(routes[i].anchor.x - routes[j].anchor.x, routes[i].anchor.y - routes[j].anchor.y);
+        expect(separation).toBeGreaterThanOrEqual(27.99);
+      }
+    }
+    arrows.forEach((pts, index) => {
+      expect(pts).toHaveLength(6);
+      expect(pts[0]).toBeCloseTo(19);
+      expect(pts[4]).toBeCloseTo(181);
+      expect(pts[2]).toBeCloseTo(routes[index].anchor.x);
+      expect(pts[3]).toBeCloseTo(routes[index].anchor.y);
+    });
   });
 });

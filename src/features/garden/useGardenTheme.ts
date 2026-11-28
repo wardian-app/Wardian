@@ -8,6 +8,8 @@ import { clearResolvedColorCache, resolveCssVar } from "./resolveColor";
 import type { TerrainChangeKind } from "./terrainPaint";
 
 export interface GardenTheme {
+  /** Whether the active app theme is dark mode. */
+  isDark: boolean;
   /** Primary label colour. */
   label: string;
   /** Secondary text — counts, kind tags. */
@@ -16,13 +18,19 @@ export interface GardenTheme {
   selection: string;
   /** Backdrop drawn behind label text so it stays legible over units. */
   labelBackdrop: string;
+  /** Crisp elevated medallion and pill surface. */
+  elevated: string;
+  /** Subtle world-space cartographic dot color. */
+  gridDot: string;
+  /** Faint orbital lattice hairline around Commons. */
+  latticeRing: string;
   /** Ground plane of a workspace root. */
   ground: string;
   /** Border between ground cells. */
   groundBorder: string;
   /** Fill for a directory cell below the root. */
   groundDir: string;
-  /** Fill for a file cell. */
+  /** Fill for a file cell and medallion core. */
   groundFile: string;
   /**
    * Change tint per aggregate kind.
@@ -58,14 +66,18 @@ export interface GardenTheme {
  * fixture, which teaches people to stop adding channels.
  */
 export const GARDEN_THEME_FALLBACK: GardenTheme = {
+  isDark: false,
   label: "#111827",
   labelMuted: "#4b5563",
   selection: "#926a09",
   labelBackdrop: "#fcfaf5",
+  elevated: "#ffffff",
+  gridDot: "rgba(68, 93, 68, 0.14)",
+  latticeRing: "rgba(68, 93, 68, 0.09)",
   ground: "#f5f1e8",
-  groundBorder: "#e0d8c8",
-  groundDir: "#efe9dc",
-  groundFile: "#fbf8f1",
+  groundBorder: "#d8d1c2",
+  groundDir: "#ede7da",
+  groundFile: "#ffffff",
   change: {
     added: "#059669",
     modified: "#b45309",
@@ -101,45 +113,69 @@ export function useGardenTheme(): GardenTheme {
   // returning a fresh object each render would defeat their memoization and
   // re-render the whole map on every telemetry tick.
   return useMemo(
-    () => ({
-      label: resolveCssVar("var(--color-wardian-text)", GARDEN_THEME_FALLBACK.label),
-      labelMuted: resolveCssVar(
-        "var(--color-wardian-text-muted-neutral)",
-        GARDEN_THEME_FALLBACK.labelMuted,
-      ),
-      selection: resolveCssVar("var(--color-wardian-accent)", GARDEN_THEME_FALLBACK.selection),
-      labelBackdrop: resolveCssVar("var(--color-wardian-bg)", GARDEN_THEME_FALLBACK.labelBackdrop),
-      ground: resolveCssVar("var(--color-wardian-card)", GARDEN_THEME_FALLBACK.ground),
-      groundBorder: resolveCssVar(
-        "var(--color-wardian-border)",
-        GARDEN_THEME_FALLBACK.groundBorder,
-      ),
-      groundDir: resolveCssVar(
-        "var(--color-wardian-card-bg-muted)",
-        GARDEN_THEME_FALLBACK.groundDir,
-      ),
-      groundFile: resolveCssVar("var(--color-wardian-input-bg)", GARDEN_THEME_FALLBACK.groundFile),
-      change: {
-        added: resolveCssVar("var(--color-wardian-success)", GARDEN_THEME_FALLBACK.change.added),
-        modified: resolveCssVar(
-          "var(--color-wardian-warning)",
-          GARDEN_THEME_FALLBACK.change.modified,
+    () => {
+      const isDark =
+        typeof document !== "undefined" &&
+        document.documentElement.getAttribute("data-theme") === "dark";
+      return {
+        isDark,
+        label: resolveCssVar("var(--color-wardian-text)", GARDEN_THEME_FALLBACK.label),
+        labelMuted: resolveCssVar(
+          "var(--color-wardian-text-muted-neutral)",
+          GARDEN_THEME_FALLBACK.labelMuted,
         ),
-        deleted: resolveCssVar("var(--color-wardian-error)", GARDEN_THEME_FALLBACK.change.deleted),
-        renamed: resolveCssVar(
-          "var(--color-wardian-processing)",
-          GARDEN_THEME_FALLBACK.change.renamed,
+        selection: resolveCssVar("var(--color-wardian-accent)", GARDEN_THEME_FALLBACK.selection),
+        labelBackdrop: resolveCssVar(
+          "var(--color-wardian-bg)",
+          GARDEN_THEME_FALLBACK.labelBackdrop,
         ),
-        untracked: resolveCssVar(
-          "var(--color-wardian-success)",
-          GARDEN_THEME_FALLBACK.change.untracked,
+        elevated: resolveCssVar(
+          "var(--color-garden-plate)",
+          GARDEN_THEME_FALLBACK.elevated,
         ),
-        mixed: resolveCssVar("var(--color-wardian-warning)", GARDEN_THEME_FALLBACK.change.mixed),
-      },
-      font: CANVAS_LABEL_FONT,
-      labelSize: CANVAS_LABEL_SIZE,
-      subLabelSize: CANVAS_SUBLABEL_SIZE,
-    }),
+        gridDot: resolveCssVar(
+          "var(--color-garden-grid-dot)",
+          GARDEN_THEME_FALLBACK.gridDot,
+        ),
+        latticeRing: resolveCssVar(
+          "var(--color-garden-lattice-ring)",
+          GARDEN_THEME_FALLBACK.latticeRing,
+        ),
+        ground: resolveCssVar("var(--color-wardian-card)", GARDEN_THEME_FALLBACK.ground),
+        groundBorder: resolveCssVar(
+          "var(--color-wardian-border-heavy)",
+          GARDEN_THEME_FALLBACK.groundBorder,
+        ),
+        groundDir: resolveCssVar(
+          "var(--color-wardian-card-bg-muted)",
+          GARDEN_THEME_FALLBACK.groundDir,
+        ),
+        groundFile: resolveCssVar(
+          "var(--color-garden-plate)",
+          GARDEN_THEME_FALLBACK.groundFile,
+        ),
+        change: {
+          added: resolveCssVar("var(--color-wardian-success)", GARDEN_THEME_FALLBACK.change.added),
+          modified: resolveCssVar(
+            "var(--color-wardian-warning)",
+            GARDEN_THEME_FALLBACK.change.modified,
+          ),
+          deleted: resolveCssVar("var(--color-wardian-error)", GARDEN_THEME_FALLBACK.change.deleted),
+          renamed: resolveCssVar(
+            "var(--color-wardian-processing)",
+            GARDEN_THEME_FALLBACK.change.renamed,
+          ),
+          untracked: resolveCssVar(
+            "var(--color-wardian-success)",
+            GARDEN_THEME_FALLBACK.change.untracked,
+          ),
+          mixed: resolveCssVar("var(--color-wardian-warning)", GARDEN_THEME_FALLBACK.change.mixed),
+        },
+        font: CANVAS_LABEL_FONT,
+        labelSize: CANVAS_LABEL_SIZE,
+        subLabelSize: CANVAS_SUBLABEL_SIZE,
+      };
+    },
     // themeVersion is the invalidation signal; the values come from the DOM.
     [themeVersion],
   );

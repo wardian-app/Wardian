@@ -1,4 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
+import { AGENT_CELL_WIDTH } from "../../src/features/garden/gardenSpatialZoom";
+import { CONVERGENCE_GLYPH_SCALE, GLYPH_RADIUS, skillSlotTarget } from "../../src/features/garden/skillGlyphs";
 import { openSurface, surfacePanel } from "../fixtures/workbench";
 import { makeWorkbenchDocument } from "../fixtures/workbenchIpcMock";
 
@@ -232,6 +234,56 @@ test.describe("Garden skill crown", () => {
     const capabilities = garden.getByRole("region", { name: "Skills", exact: true });
     await expect(capabilities).toContainText("KiCad Review");
     await expect(capabilities).toContainText("Class-inherited");
+
+    // Verify real DOM dense 2-col glyph positions & diameters match canvas convergence targets.
+    const measureSkillGlyphs = async (agentId: string) =>
+      garden.locator(`[data-garden-cell="agent:${agentId}"]`).evaluate((cell) => {
+        const cellRect = cell.getBoundingClientRect();
+        return [...cell.querySelectorAll(".garden-agent-interior-glyph")].map((el) => {
+          const rect = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return {
+            cx: rect.left + rect.width / 2 - cellRect.left,
+            cy: rect.top + rect.height / 2 - cellRect.top,
+            diameter: rect.width,
+            cellWidth: cellRect.width,
+            copied: el.getAttribute("data-copied"),
+            borderTopStyle: cs.borderTopStyle,
+            backgroundClip: cs.backgroundClip,
+          };
+        });
+      });
+
+    const denseExpected = Array.from({ length: 5 }, (_, index) => skillSlotTarget(index, 5));
+    const expectedWorldDiameter = CONVERGENCE_GLYPH_SCALE * 2 * GLYPH_RADIUS;
+    const denseMeasured = await measureSkillGlyphs("hw-01");
+    expect(denseMeasured).toHaveLength(5);
+    for (let i = 0; i < denseMeasured.length; i += 1) {
+      const worldX = (denseMeasured[i].cx / denseMeasured[i].cellWidth) * AGENT_CELL_WIDTH - AGENT_CELL_WIDTH / 2;
+      const worldY = (denseMeasured[i].cy / denseMeasured[i].cellWidth) * AGENT_CELL_WIDTH - AGENT_CELL_WIDTH / 2;
+      const worldDiam = (denseMeasured[i].diameter / denseMeasured[i].cellWidth) * AGENT_CELL_WIDTH;
+      expect(Math.abs(worldX - denseExpected[i].x)).toBeLessThan(0.15);
+      expect(Math.abs(worldY - denseExpected[i].y)).toBeLessThan(0.15);
+      expect(Math.abs(worldDiam - expectedWorldDiameter)).toBeLessThan(0.08);
+    }
+
+    // Verify sparse 1-col glyph alignment & exposed dashed rim on copied glyph (hw-02 has 3 skills).
+    await page.keyboard.press("Escape");
+    await expect(garden.locator('[data-garden-object="agent:hw-02"]')).toBeAttached();
+    await garden.locator('[data-garden-object="agent:hw-02"]').press("Enter");
+    const sparseExpected = Array.from({ length: 3 }, (_, index) => skillSlotTarget(index, 3));
+    const sparseMeasured = await measureSkillGlyphs("hw-02");
+    expect(sparseMeasured).toHaveLength(3);
+    for (let i = 0; i < sparseMeasured.length; i += 1) {
+      const worldX = (sparseMeasured[i].cx / sparseMeasured[i].cellWidth) * AGENT_CELL_WIDTH - AGENT_CELL_WIDTH / 2;
+      const worldY = (sparseMeasured[i].cy / sparseMeasured[i].cellWidth) * AGENT_CELL_WIDTH - AGENT_CELL_WIDTH / 2;
+      expect(Math.abs(worldX - sparseExpected[i].x)).toBeLessThan(0.15);
+      expect(Math.abs(worldY - sparseExpected[i].y)).toBeLessThan(0.15);
+    }
+    const copiedGlyph = sparseMeasured.find((g) => g.copied === "true");
+    expect(copiedGlyph).toBeDefined();
+    expect(copiedGlyph!.borderTopStyle).toBe("dashed");
+    expect(copiedGlyph!.backgroundClip).toBe("content-box");
     await page.close();
   });
 });

@@ -3,7 +3,7 @@ import type { Group, Text, Circle } from "react-konva";
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SkillCrown } from "./SkillCrown";
-import { crownPositions, type GardenSkillGlyph } from "./skillGlyphs";
+import { CONVERGENCE_GLYPH_SCALE, crownPositions, mineralSkillColor, skillSlotTarget, type GardenSkillGlyph } from "./skillGlyphs";
 import { GARDEN_THEME_FALLBACK as theme } from "./useGardenTheme";
 import { crownLabelId } from "./canvasLabels";
 
@@ -14,6 +14,7 @@ vi.mock("react-konva", () => ({
     return <div>{props.children}</div>;
   },
   Circle: (props: ComponentProps<typeof Circle>) => { captured.circles.push(props); return null; },
+  Line: () => null,
   Text: (props: ComponentProps<typeof Text>) => <span data-rotation={props.rotation} data-opacity={props.opacity} data-width={props.width} data-wrap={props.wrap} data-ellipsis={props.ellipsis}>{props.text}</span>,
 }));
 
@@ -121,8 +122,8 @@ describe("SkillCrown", () => {
     expect(props.onOpen).toHaveBeenCalledTimes(2);
     expect(props.onOpen).toHaveBeenCalledWith(crown[0]);
     expect(captured.circles.some((circle) => circle.stroke === theme.selection)).toBe(true);
-    expect(captured.circles.some((circle) => circle.radius === 8.5 && circle.stroke === "hsl(0, 55%, 45%)")).toBe(true);
-    expect(captured.circles.some((circle) => circle.fill === theme.labelBackdrop && circle.stroke === "hsl(20, 55%, 45%)")).toBe(true);
+    expect(captured.circles.some((circle) => circle.radius === 8.5 && circle.stroke === mineralSkillColor(0, theme.isDark))).toBe(true);
+    expect(captured.circles.some((circle) => circle.fill === theme.labelBackdrop && circle.stroke === mineralSkillColor(20, theme.isDark))).toBe(true);
     expect(captured.circles.some((circle) => circle.dash?.join() === "2,2")).toBe(true);
   });
 
@@ -136,10 +137,10 @@ describe("SkillCrown", () => {
       const marks = captured.groups.filter((group) => group.scaleX !== undefined);
       expect(glyphs).toHaveLength(12);
       expect(screen.getByText("S0")).toBe(originalMonogram);
-      expect(marks.every((mark) => mark.scaleX === 1 * (1 - convergence) + 0.085 * convergence && mark.scaleY === mark.scaleX)).toBe(true);
+      expect(marks.every((mark) => mark.scaleX === 1 * (1 - convergence) + CONVERGENCE_GLYPH_SCALE * convergence && mark.scaleY === mark.scaleX)).toBe(true);
       expect(screen.getByText(crown[0].label)).toHaveAttribute("data-opacity", String(1 - convergence));
       if (convergence === 1) {
-        expect(glyphs.map(({ x, y }) => ({ x, y }))).toEqual(crown.slice(0, 12).map((_, index) => ({ x: -9.5 + (index % 3) * 2.4, y: -7.4 + Math.floor(index / 3) * 3.25 })));
+        expect(glyphs.map(({ x, y }) => ({ x, y }))).toEqual(crown.slice(0, 12).map((_, index) => skillSlotTarget(index, crown.length)));
         expect(screen.getByText("+3")).toHaveAttribute("data-opacity", "0");
         const event = { cancelBubble: false } as Parameters<NonNullable<typeof glyphs[0]["onClick"]>>[0];
         glyphs[0].onClick!(event);
@@ -147,5 +148,11 @@ describe("SkillCrown", () => {
         expect(event.cancelBubble).toBe(true);
       }
     }
+
+    // Sparse crown aligns vertically in a single column on the shared DOM grid.
+    captured.groups.length = 0;
+    view.rerender(<SkillCrown {...props} crown={crown.slice(0, 2)} scale={10} convergence={1} />);
+    const sparseGlyphs = captured.groups.filter((group) => group.onClick);
+    expect(sparseGlyphs.map(({ x, y }) => ({ x, y }))).toEqual([0, 1].map((index) => skillSlotTarget(index, 2)));
   });
 });

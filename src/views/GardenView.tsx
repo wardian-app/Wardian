@@ -643,22 +643,55 @@ export const GardenView: React.FC<GardenViewProps> = ({
         }
       }}>
       <div className="garden-navigation">
-        <nav aria-label="Garden breadcrumb"><button onClick={() => returnTo(0)}>Habitat</button>{trail.map((frame, index) => <React.Fragment key={`${index}:${unitKey(frame.ref)}`}><span aria-hidden="true">›</span><button aria-current={index === trail.length - 1 ? "location" : undefined} onClick={() => returnTo(index + 1)}>{frame.label}</button></React.Fragment>)}</nav>
-        {(automationsTruncated || terrain.truncatedRoots.size > 0) && <details className="garden-coverage">
-          <summary>Map coverage</summary>
-          <div>
-            {automationsTruncated && <>
-              {definitionsNextOffset != null && <p>More automation definitions are available.</p>}
-              {runsNextOffset != null && <><p>{automationSources?.runs.runs.length ?? "Some"} run records loaded. Some active or recent runs may be missing.</p>
-                <p>Only active runs and runs updated within 24 hours appear on the map. Checking more records may leave the map unchanged.</p></>}
-              <button type="button" disabled={automationLoading} onClick={() => void loadMoreAutomations()}>
-                {automationLoading ? "Checking coverage…" : definitionsNextOffset != null ? runsNextOffset != null ? "Expand map coverage" : "Load more definitions" : "Check more runs"}
-              </button>
-            </>}
-            {terrain.truncatedRoots.size > 0 && <><p>Some folders have additional contents.</p><button type="button"
-              onClick={() => void Promise.all([...terrain.truncatedRoots].map((path) => terrain.loadMoreRoot(path)))}>Load more folder contents</button></>}
-          </div>
-        </details>}
+        <nav aria-label="Garden breadcrumb">
+          <button onClick={() => returnTo(0)}>Habitat</button>
+          {trail.map((frame, index) => <React.Fragment key={`${index}:${unitKey(frame.ref)}`}><span aria-hidden="true">›</span><button aria-current={index === trail.length - 1 ? "location" : undefined} onClick={() => returnTo(index + 1)}>{frame.label}</button></React.Fragment>)}
+          <span className="garden-scale-badge" aria-hidden="true">{!currentFrame ? ((camera?.scale ?? 1) >= 1.15 ? "Focus" : "Habitat") : currentFrame.ref.kind === "district" ? "Workstream" : gardenRecordKind(currentFrame.ref.kind) ? "Record" : "Composition"}</span>
+        </nav>
+        <div className="garden-nav-actions">
+          <details className="garden-legend">
+            <summary>Legend</summary>
+            <div>
+              <p className="garden-legend-heading">Agent Status</p>
+              <div className="garden-legend-list">
+                {GARDEN_AGENT_STATUS_LEGEND.map((item) => (
+                  <span key={item.label} className="inline-flex items-center gap-1.5">
+                    <span className={`h-2 w-2 rounded-full ${item.indicatorClass}`} aria-hidden="true" />
+                    {item.label}
+                  </span>
+                ))}
+              </div>
+              <p className="garden-legend-heading">Skill Provenance</p>
+              <p>Solid = Direct · Double rim = Class · Ring = Global · Dashed = Copied</p>
+              {changes.paint.size > 0 && <>
+                <p className="garden-legend-heading">Workspace Ground</p>
+                <div className="garden-legend-list">
+                  {GARDEN_CHANGE_LEGEND.map((item) => (
+                    <span key={item.kind} className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-1.5 rounded-sm" style={{ backgroundColor: item.colorVar }} aria-hidden="true" />
+                      {item.label}
+                    </span>
+                  ))}
+                </div>
+              </>}
+            </div>
+          </details>
+          {(automationsTruncated || terrain.truncatedRoots.size > 0) && <details className="garden-coverage">
+            <summary>Map coverage</summary>
+            <div>
+              {automationsTruncated && <>
+                {definitionsNextOffset != null && <p>More automation definitions are available.</p>}
+                {runsNextOffset != null && <><p>{automationSources?.runs.runs.length ?? "Some"} run records loaded. Some active or recent runs may be missing.</p>
+                  <p>Only active runs and runs updated within 24 hours appear on the map. Checking more records may leave the map unchanged.</p></>}
+                <button type="button" disabled={automationLoading} onClick={() => void loadMoreAutomations()}>
+                  {automationLoading ? "Checking coverage…" : definitionsNextOffset != null ? runsNextOffset != null ? "Expand map coverage" : "Load more definitions" : "Check more runs"}
+                </button>
+              </>}
+              {terrain.truncatedRoots.size > 0 && <><p>Some folders have additional contents.</p><button type="button"
+                onClick={() => void Promise.all([...terrain.truncatedRoots].map((path) => terrain.loadMoreRoot(path)))}>Load more folder contents</button></>}
+            </div>
+          </details>}
+        </div>
       </div>
       <section
         aria-label="Garden status legend"
@@ -799,11 +832,12 @@ export const GardenView: React.FC<GardenViewProps> = ({
         <div
           id="garden-selection-summary"
           data-testid="garden-selection-summary"
+          data-empty={selectionRef ? undefined : "true"}
           aria-live="polite"
           className="garden-selection"
         >
           {selectionRef ? (
-            <><span className="font-semibold text-primary">{summaryLabel ?? labelFor(selectionRef)}</span><span className="text-muted">{summaryStatus ?? selectionRef.kind}</span>{(!currentFrame || unitKey(currentFrame.ref) !== unitKey(selectionRef)) && <button onClick={() => enterObject(selectionRef)}>{gardenRecordKind(selectionRef.kind) ? "Open record" : "Enter"}</button>}{selectedAgentId && <button onClick={() => openCanonicalAgent(selectedAgentId)}>Open agent session</button>}</>
+            <><i className="garden-selection-dot" aria-hidden="true" style={{ backgroundColor: selectedAgentId ? gardenAgentStatusColor(agentUnits.find((unit) => unit.ref.id === selectedAgentId)?.status ?? "") : "var(--color-wardian-accent)" }} /><span className="font-semibold text-primary">{summaryLabel ?? labelFor(selectionRef)}</span><span className="text-muted">{summaryStatus ?? selectionRef.kind}</span>{(!currentFrame || unitKey(currentFrame.ref) !== unitKey(selectionRef)) && <button onClick={() => enterObject(selectionRef)}>{gardenRecordKind(selectionRef.kind) ? "Open record" : "Enter"}</button>}{selectedAgentId && <button onClick={() => openCanonicalAgent(selectedAgentId)}>Open agent session</button>}</>
           ) : (
             <span className="text-muted">No selection</span>
           )}

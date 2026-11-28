@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { routeVisibilityPolyline, situatedRoutes } from "./canvasHierarchy";
+import type { GardenAgentUnit } from "./garden.types";
 import { canvasWorldViewport, pointInCanvasViewport, rectInCanvasViewport, routeInCanvasViewport } from "./canvasVisibility";
 
 describe("canvas draw visibility", () => {
@@ -21,5 +23,20 @@ describe("canvas draw visibility", () => {
     expect(routeInCanvasViewport([{ x: -50, y: 0 }, { x: 150, y: 0 }], viewport)).toBe(true);
     expect(routeInCanvasViewport([{ x: 150, y: 50 }], viewport)).toBe(false);
     expect(routeInCanvasViewport([{ x: 50, y: 50 }], viewport)).toBe(true);
+  });
+
+  it("keeps curved automation arcs whose curve crosses the viewport when endpoints, chord, and anchor are offscreen", () => {
+    const agents: GardenAgentUnit[] = [
+      { ref: { kind: "agent", id: "a" }, label: "a", status: "Idle", color: "", crown: [], position: { x: 0, y: 0 } },
+      { ref: { kind: "agent", id: "b" }, label: "b", status: "Idle", color: "", crown: [], position: { x: 2000, y: 0 } },
+    ];
+    const [route] = situatedRoutes([{ id: "r1", label: "Long arc", nodeCount: 2, agentIds: ["a", "b"], runStatus: "running" }], agents, new Map());
+    const curveWindow = { x: 474.425, y: 3.9, width: 119.2, height: 43.2 };
+    expect(routeInCanvasViewport(route.points, curveWindow)).toBe(false);
+    expect(pointInCanvasViewport(route.anchor, curveWindow, 20)).toBe(false);
+    expect(routeInCanvasViewport(routeVisibilityPolyline(route.points, route.anchor), curveWindow)).toBe(true);
+
+    const aboveCurve = { x: 474.425, y: 40, width: 119.2, height: 40 };
+    expect(routeInCanvasViewport(routeVisibilityPolyline(route.points, route.anchor), aboveCurve)).toBe(false);
   });
 });

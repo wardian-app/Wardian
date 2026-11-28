@@ -1,5 +1,5 @@
-import { Arrow, Circle, Group, Text } from "react-konva";
-import type { SituatedRoute } from "./canvasHierarchy";
+import { Arrow, Circle, Group, Rect, Text } from "react-konva";
+import { ROUTE_TENSION, routePathPoints, type SituatedRoute } from "./canvasHierarchy";
 import type { GardenEntityRef } from "./garden.types";
 import type { GardenTheme } from "./useGardenTheme";
 import { revealBetween } from "./gardenSpatialZoom";
@@ -42,16 +42,25 @@ export function AutomationRoutesLayer({ routes, theme, scale, selectedKey, onSel
     return <Group key={input.id} onClick={() => onSelect(ref)} onTap={() => onSelect(ref)} onDblClick={() => onOpen(ref)}>
       {mode !== "markers" && <Group name="automation-route" opacity={routeOpacity} visible={routeOpacity > 0} listening={routeOpacity > 0}>
       {/* Invisible connections must not claim hit pixels; local markers remain siblings. */}
-      <Arrow points={(points.length === 1 ? [points[0], anchor] : points).flatMap((point) => [point.x, point.y])}
+      <Arrow points={routePathPoints(points, anchor).flatMap((point) => [point.x, point.y])}
+        tension={points.length >= 2 ? ROUTE_TENSION : 0}
         perfectDrawEnabled={false}
-        stroke={selected ? theme.selection : theme.labelMuted} fill={theme.labelMuted}
-        strokeWidth={(selected ? 2 : 1) / scale} hitStrokeWidth={24 / scale}
+        stroke={selected ? theme.selection : presentation.live ? theme.change.renamed : theme.labelMuted}
+        fill={selected ? theme.selection : presentation.live ? theme.change.renamed : theme.labelMuted}
+        strokeWidth={(selected ? 2 : 1.25) / scale} hitStrokeWidth={24 / scale}
         dash={presentation.paused ? [7 / scale, 4 / scale, 1 / scale, 4 / scale] : !presentation.live ? [5 / scale, 4 / scale] : undefined}
         pointerLength={5 / scale} pointerWidth={5 / scale} />
-      {anchorVisible && <Circle perfectDrawEnabled={false} x={anchor.x} y={anchor.y} radius={6 / scale} fill={theme.groundFile} stroke={selected ? theme.selection : theme.labelMuted} />}
-      {anchorVisible && labelOpacity > 0 && (!visibleLabelIds || visibleLabelIds.has(automationLabel(input.id, anchor, scale, labelOnLeft).id)) && <Text opacity={labelOpacity} x={labelX} y={anchor.y - 6 / scale} text={presentation.summary}
-        height={12 / scale}
-        width={labelWidth} align={labelOnLeft ? "right" : "left"} wrap="none" ellipsis fontFamily={theme.font} fontSize={12 / scale} fill={theme.label} />}</Group>}
+      {anchorVisible && <Circle perfectDrawEnabled={false} x={anchor.x} y={anchor.y} radius={5.5 / scale} fill={theme.elevated} stroke={selected ? theme.selection : presentation.live ? theme.change.renamed : theme.labelMuted} strokeWidth={1.25 / scale} />}
+      {anchorVisible && labelOpacity > 0 && (!visibleLabelIds || visibleLabelIds.has(automationLabel(input.id, anchor, scale, labelOnLeft).id)) && (
+        <Group opacity={labelOpacity}>
+          <Rect x={labelX - 6 / scale} y={anchor.y - 9.5 / scale} width={labelWidth + 12 / scale} height={18 / scale}
+            cornerRadius={9 / scale} fill={theme.elevated} stroke={selected ? theme.selection : theme.groundBorder}
+            strokeWidth={0.85 / scale} perfectDrawEnabled={false} listening={false} />
+          <Text x={labelX} y={anchor.y - 5.5 / scale} text={presentation.summary}
+            height={12 / scale}
+            width={labelWidth} align={labelOnLeft ? "right" : "left"} wrap="none" ellipsis fontFamily={theme.font} fontSize={11.5 / scale} fill={theme.label} />
+        </Group>
+      )}</Group>}
       {mode !== "routes" && presentation.markers.map((marker) => {
         const positionKey = `${marker.position.x}:${marker.position.y}`;
         const labelRow = markerRows.get(positionKey) ?? 0;

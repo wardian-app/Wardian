@@ -37,6 +37,9 @@
   --color-wardian-input-bg-rgb: 255, 255, 255;
   --color-wardian-card-bg-muted: rgba(0, 0, 0, 0.04);
   --color-wardian-overlay: rgba(0, 0, 0, 0.4);
+  --color-garden-plate: #ffffff;
+  --color-garden-grid-dot: rgba(68, 93, 68, 0.14);
+  --color-garden-lattice-ring: rgba(68, 93, 68, 0.09);
 
   /* Sidebar Widths */
   --sidebar-primary-width: 48px;
@@ -291,6 +294,9 @@ summary,
   --color-wardian-input-bg-rgb: 48, 48, 48;
   --color-wardian-card-bg-muted: rgba(255, 255, 255, 0.06);
   --color-wardian-overlay: rgba(0, 0, 0, 0.55);
+  --color-garden-plate: #202020;
+  --color-garden-grid-dot: rgba(255, 255, 255, 0.08);
+  --color-garden-lattice-ring: rgba(255, 255, 255, 0.05);
 
   --shadow-wardian-accent: 0 0 15px color-mix(in srgb, var(--color-wardian-accent), transparent 90%);
   --shadow-wardian-card: 0 2px 8px rgba(0, 0, 0, 0.4);
