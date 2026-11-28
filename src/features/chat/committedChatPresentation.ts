@@ -6,6 +6,7 @@ import { isThinkingIndicator, shouldShowChatEvent } from "./chatPresentation";
 import { chatPresentationPayload, qualifiedChatPreviewBridge } from "./chatPreviewIdentity";
 import { markTrailingTurnWork, withCollapsedTurnWork } from "./turnWorkRows";
 import { withoutCodexEchoes } from "./codexEchoes";
+import { withReadableCodexExec } from "./codexExec";
 
 export interface CommittedTurnRow {
   kind: "committed_turn";
@@ -87,7 +88,7 @@ export function deriveCommittedChatRows(
   boundaries?: ReadonlyMap<string, ChatPresentationBoundary>, hasOlder = false,
 ): ChatTranscriptRowModel[] {
   const legacy = (rows: AgentChatEvent[], leading = true) => withCollapsedTurnWork(
-    withTurnChangeSummaries(derivePresentedChatRows(withoutCodexEchoes(rows.filter(shouldShowChatEvent)), boundaries), { has_older_events: hasOlder }),
+    withTurnChangeSummaries(derivePresentedChatRows(withoutCodexEchoes(withReadableCodexExec(rows.filter(shouldShowChatEvent))), boundaries), { has_older_events: hasOlder }),
     { has_older_events: hasOlder && leading });
   if (!presentation) return markTrailingTurnWork(legacy(events));
   const byId = new Map(events.map((event) => [event.id, event]));
