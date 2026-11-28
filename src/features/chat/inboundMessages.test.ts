@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inboundMessage } from "./inboundMessages";
+import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
 
 // Producer framing from `wardian_core::agent_messaging` and `control::agent_messaging`.
 const LINE = "The wardian plugin sent a message:";
@@ -71,4 +71,44 @@ describe("inboundMessage", () => {
       .toMatchObject({ kind: "notice", label: "Conversation continued from an earlier summary" });
     expect(inboundMessage("This session is being continued from a previous conversation, right?")).toBeNull();
   });
+
+  it("reads frames other providers receive as the prompt itself, without Claude's plugin line", () => {
+    // Other providers receive the frame without Claude Code's plugin line or trailing explanation.
+    const unwrap = (frame: string) => frame.slice(LINE.length + 1).replace(SUFFIX, "");
+    expect(inboundMessage(unwrap(info("Heads up")))).toMatchObject({ complete: true, primary: { relation: "message", body: "Heads up" } });
+    expect(inboundMessage(unwrap(reply("Approved", carried("old"))))).toMatchObject({ complete: true, primary: { relation: "reply" }, carried: [{ body: "old" }] });
+    expect(inboundMessage(unwrap(task("Review the PR")))).toMatchObject({ complete: true, primary: { relation: "task", body: "Review the PR" } });
+    expect(inboundMessage(`${JSON.stringify(ctx("task", "Review"))}
+What is this?`)).toBeNull();
+    expect(inboundMessage(`${unwrap(info("x"))}
+
+And why?`)).toBeNull();
+  });
+
+  it("names a host automation when a task has no sending agent", () => {
+    // Serde writes `host_automation` right after `sender`, as the producer struct declares it.
+    const { schema_version, recipient, sender: _agent, ...rest } = ctx("task", "Read HEARTBEAT.md");
+    const automated = { schema_version, sender: "", host_automation: { run_id: "passive-heartbeat/1795860397664-3c3d079b", node: "agent-1" }, recipient, ...rest };
+    const frame = `${JSON.stringify(automated)}
+
+Wardian request id: ask_1
+When finished, use the canonical reply tool.`;
+    expect(inboundMessage(frame)).toMatchObject({ complete: true, primary: { sender: null, automation: "passive-heartbeat", body: "Read HEARTBEAT.md" } });
+    expect(inboundMessage(`${JSON.stringify({ ...automated, host_automation: null })}
+
+Wardian request id: ask_1
+`)).toBeNull();
+    expect(inboundMessage(frame.slice(0, frame.indexOf('"body":"') + 12), true)).toMatchObject({ complete: false, preview: { sender: null, automation: "passive-heartbeat" } });
+  });
+
+  it("reads a delivery or operator text that Claude Code recorded as a whole-message paste", () => {
+    const paste = (inner: string) => `<pasted_content id="48b8">\n${inner}\n</pasted_content id="48b8">`;
+    const unwrapped = reply("Approved").slice(LINE.length + 1).replace(SUFFIX, "");
+    expect(inboundMessage(paste(unwrapped))).toMatchObject({ complete: true, primary: { relation: "reply", body: "Approved" } });
+    expect(inboundMessage(paste("Restarted. How is it?"))).toBeNull();
+    expect(inboundMessage(`${paste(unwrapped)}\nand one more question`)).toBeNull();
+    expect(unwrapPastedContent(paste("Restarted. How is it?"))).toBe("Restarted. How is it?");
+    expect(unwrapPastedContent(`Before ${paste("x")}`)).toBe(`Before ${paste("x")}`);
+  });
 });
+

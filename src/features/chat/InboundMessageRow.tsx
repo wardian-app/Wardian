@@ -39,7 +39,7 @@ function Delivered({ message, linkHandling }: { message: DeliveredContext; linkH
   return <>
     <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
       <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <span>{RELATION[message.relation] ?? "Message"} from {sender}{message.status ? ` · ${message.status}` : ""}</span>
+      <span>{RELATION[message.relation] ?? "Message"} from {message.automation ? `automation ${message.automation}` : sender}{message.status ? ` · ${message.status}` : ""}</span>
     </div>
     <ChatMarkdown linkHandling={linkHandling} source={body} />
     {long ? <button type="button" className="mt-1 inline-flex min-h-8 items-center gap-1 text-xs text-muted hover:text-primary"

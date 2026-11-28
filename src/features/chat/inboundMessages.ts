@@ -18,7 +18,10 @@
  */
 
 export interface DeliveredContext {
-  sender: string;
+  /** The sending agent, or null for a host automation. */
+  sender: string | null;
+  /** The host automation that sent it, when there is no sending agent. */
+  automation?: string;
   relation: string;
   body: string;
   status: string | null;
@@ -93,9 +96,13 @@ function context(value: unknown, relations: string | readonly string[]): Deliver
   const text = (key: string) => typeof record[key] === "string" ? record[key] as string : null;
   const relation = text("kind");
   const allowed = typeof relations === "string" ? [relations] : relations;
-  if (record.schema_version !== 1 || !text("sender") || !text("recipient") || !text("interaction_id")
+  // A host automation sends with an empty sender and names its run instead.
+  const host = record.host_automation && typeof record.host_automation === "object" ? record.host_automation as Record<string, unknown> : null;
+  const automation = typeof host?.run_id === "string" ? host.run_id.split("/")[0] : null;
+  if (record.schema_version !== 1 || (!text("sender") && !automation) || !text("recipient") || !text("interaction_id")
     || text("body") === null || !relation || !allowed.includes(relation) || !RELATIONS.has(relation)) return null;
-  return { sender: text("sender")!, relation, body: text("body")!, status: text("reply_status") };
+  return { sender: text("sender") || null, ...(automation && !text("sender") ? { automation } : {}), relation, body: text("body")!,
+    status: text("reply_status") };
 }
 
 /**
@@ -104,16 +111,17 @@ function context(value: unknown, relations: string | readonly string[]): Deliver
  */
 function partialContext(fragment: string): DeliveredContext | null {
   const sender = /"sender":"([^"\\]*)"/.exec(fragment)?.[1];
+  const automation = /"host_automation":\{"run_id":"([^"\\/]*)/.exec(fragment)?.[1];
   const relation = /"kind":"([a-z_]+)"/.exec(fragment)?.[1];
   const raw = /"body":"((?:[^"\\]|\\.)*)/.exec(fragment)?.[1];
-  if (!sender || !relation || !RELATIONS.has(relation) || raw === undefined) return null;
+  if ((!sender && !automation) || !relation || !RELATIONS.has(relation) || raw === undefined) return null;
   let body = raw;
   try {
     body = JSON.parse(`"${raw.replace(/\\(u[0-9a-fA-F]{0,3})?$/, "")}"`) as string;
   } catch {
     // An unparsable tail stays literal; the full text replaces it.
   }
-  return { sender, relation, body, status: null };
+  return { sender: sender || null, ...(automation && !sender ? { automation } : {}), relation, body, status: null };
 }
 
 /** Only Claude Code's own explanation may follow the primary context. */
@@ -123,8 +131,8 @@ function trailerAt(text: string, at: number): Scan<true> {
   return suffix === EOF ? EOF : suffix === null ? null : true;
 }
 
-function parseDelivery(text: string, clipped: boolean): Scan<InboundMessage> {
-  let at = WARDIAN_DELIVERY_LINE.length + 1;
+function parseDelivery(text: string, clipped: boolean, start: number): Scan<InboundMessage> {
+  let at = start;
   const carried: DeliveredContext[] = [];
   const header = literalAt(text, at, CARRIED_HEADER);
   if (header === EOF) return EOF;
@@ -175,14 +183,33 @@ function parseDelivery(text: string, clipped: boolean): Scan<InboundMessage> {
 }
 
 /**
+ * Claude Code records text that arrived as a paste, including terminal
+ * deliveries and Remote submissions, inside `<pasted_content id="…">` tags.
+ * When the tags enclose the whole message, the content is the message.
+ */
+export function unwrapPastedContent(text: string, clipped = false): string {
+  const open = /^<pasted_content id="([^"\n]+)">\n/.exec(text);
+  if (!open) return text;
+  const body = text.slice(open[0].length);
+  const close = `\n</pasted_content id="${open[1]}">`;
+  const end = body.lastIndexOf(close);
+  if (end >= 0 && body.slice(end + close.length).trim() === "") return body.slice(0, end);
+  return clipped ? body : text;
+}
+
+/**
  * Classify a provider user message. `clipped` marks a preview whose full text
  * is available through its detail reference; an incomplete delivery is then
  * reported as such instead of falling back to raw text.
  */
 export function inboundMessage(source: string | null | undefined, clipped = false): InboundMessage | null {
-  const message = source ?? "";
-  if (message.startsWith(`${WARDIAN_DELIVERY_LINE}\n`)) {
-    const parsed = parseDelivery(message, clipped);
+  const message = unwrapPastedContent(source ?? "", clipped);
+  // Claude Code surfaces a delivery behind its plugin line; other providers
+  // receive the producer's framing as the prompt itself.
+  const start = message.startsWith(`${WARDIAN_DELIVERY_LINE}\n`) ? WARDIAN_DELIVERY_LINE.length + 1
+    : [CARRIED_HEADER, INFORMATION_PREAMBLE, REPLY_PREAMBLE, "{\"schema_version\":1,"].some((opening) => message.startsWith(opening)) ? 0 : -1;
+  if (start >= 0) {
+    const parsed = parseDelivery(message, clipped, start);
     if (parsed === EOF) return clipped ? { kind: "wardian", complete: false, preview: null } : null;
     // Without saved detail, a frame that stops early is not a delivery.
     if (parsed?.kind === "wardian" && !parsed.complete && !clipped) return null;
