@@ -563,6 +563,7 @@ async fn exercise_guarded_registration(case: Option<&str>) {
                     &prepared.config,
                     Some(inherited.lease),
                     Some(&inherited.heartbeat),
+                    false,
                     || async { Ok(()) },
                 )
                 .await

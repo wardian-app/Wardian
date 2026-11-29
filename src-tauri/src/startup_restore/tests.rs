@@ -1546,9 +1546,12 @@ async fn restore_retry_runner_waits_without_a_gate_then_calls_the_normal_spawn_g
                     "the retry attempt must hold the lifecycle gate"
                 );
                 attempts_for_task.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                let lease =
-                    crate::manager::spawn::provider_spawn_lease_for_startup(&task_config, None)
-                        .expect("the normal provider spawn lease is still used");
+                let lease = crate::manager::spawn::provider_spawn_lease_for_startup(
+                    &task_config,
+                    None,
+                    false,
+                )
+                .expect("the normal provider spawn lease is still used");
                 drop(lease);
                 drop(publication);
             },
@@ -1809,7 +1812,7 @@ async fn restore_retry_hands_its_exact_provider_spawn_lease_to_launch() {
         wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Acquired
     ));
     assert!(
-        crate::manager::spawn::provider_spawn_lease_for_startup(&config, None).is_err(),
+        crate::manager::spawn::provider_spawn_lease_for_startup(&config, None, false).is_err(),
         "the first restore must wait for the previous lifecycle owner"
     );
 
@@ -1837,9 +1840,12 @@ async fn restore_retry_hands_its_exact_provider_spawn_lease_to_launch() {
             .expect("saved config still permits retry");
             assert_eq!(lease.owner().owner_kind, "provider_spawn");
             let owner = lease.owner().clone();
-            let mut inherited =
-                crate::manager::spawn::provider_spawn_lease_for_startup(&retry_config, Some(lease))
-                    .map_err(|error| error.to_string())?;
+            let mut inherited = crate::manager::spawn::provider_spawn_lease_for_startup(
+                &retry_config,
+                Some(lease),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
             assert_eq!(inherited.owner(), &owner);
             assert!(wardian_core::conversation_lease::load_leases_checked()?
                 .iter()

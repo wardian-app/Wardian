@@ -983,6 +983,45 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
+/// Returns true only when the operating system positively reports that a
+/// process ID has no process. Access-denied and other query failures remain
+/// unknown so callers never reclaim ownership on an ambiguous result.
+pub fn process_is_definitely_gone(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use winapi::shared::minwindef::DWORD;
+        use winapi::shared::winerror::ERROR_INVALID_PARAMETER;
+        use winapi::um::errhandlingapi::GetLastError;
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::processthreadsapi::OpenProcess;
+        use winapi::um::synchapi::WaitForSingleObject;
+        use winapi::um::winnt::SYNCHRONIZE;
+
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER as DWORD;
+        }
+        let wait = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        wait == 0
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        let result = unsafe { libc::kill(pid, 0) };
+        result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
 fn is_supported_terminal_wrapper_process(process_name: &str) -> bool {
     matches!(
         process_name,
@@ -1406,6 +1445,24 @@ mod tests {
     use super::{
         headless_command_spec, new_headless_std_command, new_silent_command, new_silent_std_command,
     };
+
+    #[test]
+    fn process_is_definitely_gone_distinguishes_live_and_exited_processes() {
+        assert!(!super::process_is_definitely_gone(std::process::id()));
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("start short-lived process");
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("start short-lived process");
+        let pid = child.id();
+        child.wait().expect("wait for short-lived process");
+        assert!(super::process_is_definitely_gone(pid));
+    }
 
     const SESSION_ID: &str = "019d331a-0500-7592-969f-8f437886f42b";
 

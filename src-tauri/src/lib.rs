@@ -698,7 +698,17 @@ pub fn run() {
                     wardian_home.as_deref(),
                 );
                 let mut roster_restore_persisted = false;
-                let startup_leases = wardian_core::conversation_lease::load_leases_checked();
+                let startup_leases = wardian_core::conversation_lease::prune_expired_leases_persisted(
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .map(|removed| {
+                    if removed > 0 {
+                        manager::log_debug(&format!(
+                            "[Wardian] Pruned {removed} expired conversation lease(s) during startup"
+                        ));
+                    }
+                })
+                .and_then(|()| wardian_core::conversation_lease::load_leases_checked());
 
                 match &startup_leases {
                     Ok(leases) => {

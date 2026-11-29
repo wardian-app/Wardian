@@ -247,6 +247,7 @@ struct SpawnPublicationGate {
     startup_ready_wake: Option<std::sync::Arc<StartupReadinessLeaseWake>>,
     recovery_heartbeat: Option<std::sync::Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
     recovery_handoff: Option<RecoveryLeaseHandoff>,
+    reclaim_dead_provider_spawn_owner: bool,
 }
 
 struct StartupReadinessLeaseWake {
@@ -1927,10 +1928,67 @@ fn acquire_provider_spawn_lease_for_startup(
     )
 }
 
+fn acquire_provider_spawn_lease_for_restore(
+    config: &AgentConfig,
+    expected_clear: Option<&wardian_core::conversation_lease::ConversationLease>,
+) -> Result<
+    wardian_core::conversation_lease::PersistedConversationLeaseGuard,
+    StartupRestoreSpawnError,
+> {
+    acquire_provider_spawn_lease_for_restore_at_typed(
+        config,
+        chrono::Utc::now(),
+        expected_clear,
+        crate::utils::process::process_is_definitely_gone,
+        check_provider_spawn_candidates,
+    )
+}
+
 fn acquire_provider_spawn_lease_with_candidate_check_at_typed(
     config: &AgentConfig,
     now: chrono::DateTime<chrono::Utc>,
     expected_clear: Option<&wardian_core::conversation_lease::ConversationLease>,
+    check_candidates: impl FnOnce(&AgentConfig) -> Result<(), String>,
+) -> Result<
+    wardian_core::conversation_lease::PersistedConversationLeaseGuard,
+    StartupRestoreSpawnError,
+> {
+    acquire_provider_spawn_lease_at_typed(
+        config,
+        now,
+        expected_clear,
+        false,
+        |_| false,
+        check_candidates,
+    )
+}
+
+fn acquire_provider_spawn_lease_for_restore_at_typed(
+    config: &AgentConfig,
+    now: chrono::DateTime<chrono::Utc>,
+    expected_clear: Option<&wardian_core::conversation_lease::ConversationLease>,
+    process_is_gone: impl FnMut(u32) -> bool,
+    check_candidates: impl FnOnce(&AgentConfig) -> Result<(), String>,
+) -> Result<
+    wardian_core::conversation_lease::PersistedConversationLeaseGuard,
+    StartupRestoreSpawnError,
+> {
+    acquire_provider_spawn_lease_at_typed(
+        config,
+        now,
+        expected_clear,
+        true,
+        process_is_gone,
+        check_candidates,
+    )
+}
+
+fn acquire_provider_spawn_lease_at_typed(
+    config: &AgentConfig,
+    now: chrono::DateTime<chrono::Utc>,
+    expected_clear: Option<&wardian_core::conversation_lease::ConversationLease>,
+    reclaim_dead_owner: bool,
+    process_is_gone: impl FnMut(u32) -> bool,
     check_candidates: impl FnOnce(&AgentConfig) -> Result<(), String>,
 ) -> Result<
     wardian_core::conversation_lease::PersistedConversationLeaseGuard,
@@ -1951,15 +2009,26 @@ fn acquire_provider_spawn_lease_with_candidate_check_at_typed(
         expires_at: (now + PROVIDER_SPAWN_LEASE_DURATION).to_rfc3339(),
     };
 
-    let acquisition = match expected_clear {
-        Some(expected) => {
-            wardian_core::conversation_lease::try_acquire_lease_after_lifecycle_transition(
-                lease.clone(),
-                &now_rfc3339,
-                expected,
-            )
+    let acquisition = if reclaim_dead_owner {
+        wardian_core::conversation_lease::try_acquire_restore_lease(
+            lease.clone(),
+            &now_rfc3339,
+            expected_clear,
+            process_is_gone,
+        )
+    } else {
+        match expected_clear {
+            Some(expected) => {
+                wardian_core::conversation_lease::try_acquire_lease_after_lifecycle_transition(
+                    lease.clone(),
+                    &now_rfc3339,
+                    expected,
+                )
+            }
+            None => {
+                wardian_core::conversation_lease::try_acquire_lease(lease.clone(), &now_rfc3339)
+            }
         }
-        None => wardian_core::conversation_lease::try_acquire_lease(lease.clone(), &now_rfc3339),
     };
     match acquisition.map_err(|error| {
         StartupRestoreSpawnError::Other(format!(
@@ -2056,6 +2125,7 @@ fn validate_inherited_provider_spawn_lease_for_startup(
 pub(crate) fn provider_spawn_lease_for_startup(
     config: &AgentConfig,
     inherited_lease: Option<wardian_core::conversation_lease::PersistedConversationLeaseGuard>,
+    reclaim_dead_provider_spawn_owner: bool,
 ) -> Result<
     wardian_core::conversation_lease::PersistedConversationLeaseGuard,
     StartupRestoreSpawnError,
@@ -2064,6 +2134,9 @@ pub(crate) fn provider_spawn_lease_for_startup(
         Some(lease) => {
             validate_inherited_provider_spawn_lease_for_startup(config, &lease)?;
             Ok(lease)
+        }
+        None if reclaim_dead_provider_spawn_owner => {
+            acquire_provider_spawn_lease_for_restore(config, None)
         }
         None => acquire_provider_spawn_lease_for_startup(config),
     }
@@ -2123,10 +2196,11 @@ pub(crate) fn acquire_restore_retry_spawn_lease_for_startup(
         }
     }
 
-    acquire_provider_spawn_lease_with_candidate_check_at_typed(
+    acquire_provider_spawn_lease_for_restore_at_typed(
         launch_config,
         chrono::Utc::now(),
         expected_clear,
+        crate::utils::process::process_is_definitely_gone,
         check_provider_spawn_candidates,
     )
     .map(Some)
@@ -2188,6 +2262,7 @@ pub(crate) async fn prepare_codex_owner_after_reservation<T, F, Fut>(
     config: &AgentConfig,
     inherited_lease: Option<wardian_core::conversation_lease::PersistedConversationLeaseGuard>,
     recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
+    reclaim_dead_provider_spawn_owner: bool,
     prepare: F,
 ) -> Result<
     (
@@ -2219,7 +2294,11 @@ where
         check_provider_spawn_candidates(config)?;
         lease
     } else {
-        provider_spawn_lease_for_startup(config, inherited_lease)?
+        provider_spawn_lease_for_startup(
+            config,
+            inherited_lease,
+            reclaim_dead_provider_spawn_owner,
+        )?
     };
     lease.retain_on_drop();
     let owner = prepare().await.map_err(StartupRestoreSpawnError::Other)?;
@@ -2627,6 +2706,7 @@ pub(crate) async fn spawn_agent_for_startup_restore(
         SpawnPublicationGate {
             unpublished_failure: Some(unpublished_failure),
             registration: None,
+            reclaim_dead_provider_spawn_owner: true,
             ..Default::default()
         },
     )
@@ -3179,6 +3259,7 @@ async fn spawn_agent_inner(
             &config,
             inherited_lease,
             gate.recovery_heartbeat.as_deref(),
+            gate.reclaim_dead_provider_spawn_owner,
             || async {
                 app_state
                     .native_delivery
@@ -3201,7 +3282,11 @@ async fn spawn_agent_inner(
         (lease, Some(attachment))
     } else {
         (
-            provider_spawn_lease_for_startup(&config, inherited_lease)?,
+            provider_spawn_lease_for_startup(
+                &config,
+                inherited_lease,
+                gate.reclaim_dead_provider_spawn_owner,
+            )?,
             None,
         )
     };
@@ -6190,6 +6275,71 @@ mod tests {
     }
 
     #[test]
+    fn restore_admission_reclaims_a_dead_app_lease_while_ordinary_admission_does_not() {
+        let _home = crate::control::test_support::TestWardianHome::new();
+        let now = chrono::Utc::now();
+        let make_stale =
+            |config: &AgentConfig, pid: u32| wardian_core::conversation_lease::ConversationLease {
+                agent_id: config.session_id.clone(),
+                provider: config.provider.clone(),
+                resume_session: provider_spawn_session_identity(config).to_string(),
+                owner_kind: "provider_spawn".into(),
+                owner_id: format!("{pid}:{}", uuid::Uuid::new_v4()),
+                acquisition_id: uuid::Uuid::new_v4().to_string(),
+                owner_node_id: None,
+                mode: "lifecycle_transition".into(),
+                started_at: now.to_rfc3339(),
+                heartbeat_at: now.to_rfc3339(),
+                expires_at: (now + chrono::Duration::minutes(20)).to_rfc3339(),
+            };
+
+        let restore_config = AgentConfig {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            provider: "claude".into(),
+            resume_session: Some("restore-session".into()),
+            ..Default::default()
+        };
+        let dead_owner_pid = 987_654_321;
+        let stale = make_stale(&restore_config, dead_owner_pid);
+        wardian_core::conversation_lease::save_leases(std::slice::from_ref(&stale))
+            .expect("persist isolated stale lease");
+        let lease = acquire_provider_spawn_lease_for_restore_at_typed(
+            &restore_config,
+            now,
+            None,
+            |pid| pid == dead_owner_pid,
+            |_| Ok(()),
+        )
+        .expect("restore should reclaim confirmed dead owner");
+        let leases = wardian_core::conversation_lease::load_leases_checked().unwrap();
+        assert!(!leases.contains(&stale));
+        let acquired_owner = lease.owner().clone();
+        assert!(leases.iter().any(|saved| saved.owner() == acquired_owner));
+        drop(lease);
+
+        let ordinary_config = AgentConfig {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            provider: "claude".into(),
+            resume_session: Some("ordinary-session".into()),
+            ..Default::default()
+        };
+        let stale = make_stale(&ordinary_config, dead_owner_pid);
+        wardian_core::conversation_lease::save_leases(std::slice::from_ref(&stale))
+            .expect("persist isolated stale lease");
+        assert!(acquire_provider_spawn_lease_with_candidate_check_at_typed(
+            &ordinary_config,
+            now,
+            None,
+            |_| Ok(()),
+        )
+        .is_err());
+        assert_eq!(
+            wardian_core::conversation_lease::load_leases_checked().unwrap(),
+            vec![stale]
+        );
+    }
+
+    #[test]
     fn provider_spawn_candidate_still_blocks_after_lease_acquisition() {
         let _home = crate::control::test_support::TestWardianHome::new();
         let config = AgentConfig {
@@ -6467,6 +6617,7 @@ mod tests {
             &config,
             Some(lease),
             Some(&heartbeat),
+            false,
             || async {
                 entered.send(()).unwrap();
                 continue_preparation.await.unwrap();
@@ -6550,7 +6701,7 @@ mod tests {
             ..Default::default()
         };
         let (mut lease, owner) =
-            prepare_codex_owner_after_reservation(&config, None, None, || async {
+            prepare_codex_owner_after_reservation(&config, None, None, false, || async {
                 let leases = wardian_core::conversation_lease::load_leases_checked()?;
                 assert!(leases.iter().any(|entry| {
                     entry.agent_id == config.session_id && entry.mode == "lifecycle_transition"
@@ -6582,7 +6733,7 @@ mod tests {
             wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Acquired
         ));
         let prepared = std::sync::atomic::AtomicBool::new(false);
-        let result = prepare_codex_owner_after_reservation(&config, None, None, || async {
+        let result = prepare_codex_owner_after_reservation(&config, None, None, false, || async {
             prepared.store(true, std::sync::atomic::Ordering::Release);
             Ok(())
         })
@@ -6598,7 +6749,7 @@ mod tests {
         };
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(20),
-            prepare_codex_owner_after_reservation(&cancelled_config, None, None, || async {
+            prepare_codex_owner_after_reservation(&cancelled_config, None, None, false, || async {
                 std::future::pending::<Result<(), String>>().await
             }),
         )
