@@ -6,7 +6,8 @@ export type ChatDetailLoader = (reference: string) => Promise<AgentChatDetail>;
 /**
  * Whether message rows replace a clipped preview with their full text. Rows
  * inside a turn's work (narration) stay on demand, so opening a long turn does
- * not read every narration body; answers and prompts load in full.
+ * not read every narration body; answers and prompts load in full. Remote
+ * stays on demand throughout, because its reads are bandwidth-budgeted.
  */
 export const ChatBodyLoading = createContext<"full" | "on-demand">("full");
 
