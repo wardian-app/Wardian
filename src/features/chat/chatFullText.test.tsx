@@ -35,6 +35,14 @@ describe("full message text", () => {
     expect(screen.getByRole("button", { name: "Show full details" })).toBeVisible();
   });
 
+  it("shows a clipped pasted prompt in full without its paste tags", async () => {
+    const paste = "<pasted_content id=\"p1\">\nRun the whole suite, then report.\n</pasted_content id=\"p1\">";
+    const load = vi.fn(async (): Promise<AgentChatDetail> => ({ event_id: "prompt", text: paste, next: null, complete: true }));
+    render(row({ ...clipped("prompt", paste.slice(0, 40)), role: "user" }, load));
+    expect(await screen.findByText("Run the whole suite, then report.")).toBeVisible();
+    expect(screen.queryByText(/pasted_content/)).toBeNull();
+  });
+
   it("leaves narration inside an open turn on demand", async () => {
     const load = vi.fn(async (): Promise<AgentChatDetail> => ({ event_id: "note", text: "Full narration", next: null, complete: true }));
     const events = [event("prompt", { role: "user", text: "Go" }), clipped("note", "Narration preview"),
