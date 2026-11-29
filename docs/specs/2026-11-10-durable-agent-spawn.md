@@ -61,7 +61,8 @@ The operation states are:
 - `launching`: the provider bootstrap or registration boundary may have begun;
 - `registered`: the exact planned incarnation was published and any required
   Codex attachment completed;
-- `failed`: a pre-launch validation failure was established;
+- `failed`: pre-launch validation failed, or an operator abandoned the exact
+  attempt after verifying there was no provider effect;
 - `outcome_unknown`: launch or cleanup could not be proven; replay is disabled.
 
 `registered` records historical success. Restore creates a new runtime from the
@@ -128,6 +129,19 @@ restore. Both the initial restore publication and the actual restore spawn
 check the ledger. Queued, preparing, launching, and unknown planned Wardian
 IDs are excluded. A registered ledger row does not create a roster entry if the
 saved roster is absent or incompatible.
+
+An explicit Codex abandonment can resolve an unknown attempt without launching
+another one. It binds the operator confirmation and the provider-store check to
+the operation, current attempt and exact native session. If the session ID was
+never allocated, abandonment requires an existing exclusive-startup witness of
+the pre-launch boundary. The desktop owns the
+lifecycle and roster boundaries while it checks for live owners and positive
+provider evidence. A successful abandonment records an audit receipt, marks the
+operation failed, hides the matching unregistered summaries and releases only
+the operation's name claim. The saved roster is written before the SQLite
+commit. If that commit fails, the claim stays reserved and an identical request
+can finish with the saved entry already absent. The provider and conversation
+files are preserved.
 
 The worker marks a fully prepared Codex attempt when it persists its launch
 descriptor. Exclusive startup can seal an exact preparation witness while

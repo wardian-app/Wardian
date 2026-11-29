@@ -594,6 +594,29 @@ roster discrepancy; it does not promise provider input readiness.
 the roster and operation status before taking further action; a new key would
 create a separate spawn.
 
+If an uncertain Codex launch left no provider effect, use `spawn-status` to
+read its exact `attempt_id` and `provider_session_id`. Verify that neither a
+running Codex session nor a saved rollout or indexed thread exists for that
+provider session, then ask the local desktop owner to abandon that attempt.
+
+```bash
+wardian agent spawn-abandon <operation-id> --expected-attempt <attempt-id> --expected-provider-session <provider-session-id> --confirm-no-provider-effect
+```
+
+Wardian checks the managed and upstream Codex stores, and refuses when it
+finds evidence or cannot complete the check. If `spawn-status` has no provider
+session ID, omit `--expected-provider-session`. Wardian then requires an exact
+startup record proving the attempt stopped before launching. After abandonment, the original
+operation remains visible as `failed` with `spawn_abandoned_by_operator`.
+The reserved name is available for a new spawn and the unregistered roster
+entry is removed. Provider files and interaction history are preserved. An
+identical request returns the original audit receipt.
+
+List and show can display a saved agent that the current desktop has not
+loaded. Lifecycle mutations report `spawn_outcome_unknown` for a
+quarantined spawn and identify the operation to inspect. Other unloaded
+saved agents report `agent_not_loaded`.
+
 For a Codex attempt that already reached live registration, the local desktop
 owner can finalize the durable metadata. Supply the exact operation, attempt,
 and configured model from the original operation evidence.

@@ -2,13 +2,49 @@
 use tauri::{AppHandle, Manager};
 use wardian_core::control::OkResponse;
 
-use super::{handle_agent_pause, ok_json, resolve_target_uuid, ControlError};
+use super::{handle_agent_pause, ok_json, resolve_target_uuid_in_state, ControlError};
 use crate::state::AppState;
 
-async fn target_uuid(app: &AppHandle, target: &str) -> Result<String, ControlError> {
-    resolve_target_uuid(app, target)
-        .await
-        .ok_or_else(|| ControlError::not_found(format!("agent not found: {target}")))
+pub(super) async fn target_uuid(app: &AppHandle, target: &str) -> Result<String, ControlError> {
+    mutation_target(app.state::<AppState>().inner(), target).await
+}
+
+pub(crate) async fn mutation_target(
+    state: &AppState,
+    target: &str,
+) -> Result<String, ControlError> {
+    if let Some(id) = resolve_target_uuid_in_state(state, target).await {
+        return Ok(id);
+    }
+    let target = target.to_owned();
+    let error = tokio::task::spawn_blocking(move || {
+        use wardian_core::identity::{self, IdentityError};
+        wardian_core::db::get_db_conn(|conn| {
+            let agent = match identity::resolve_by_name_or_uuid(conn, &target) {
+                Ok(agent) => agent,
+                Err(IdentityError::NotFound(_)) => {
+                    return Ok(ControlError::not_found(format!("agent not found: {target}")));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let operation = wardian_core::agent_spawn::uncertain_operation_for_agent_with_conn(
+                conn, &agent.uuid,
+            )?;
+            Ok(match operation {
+                Some(operation) => ControlError::coded(
+                    "spawn_outcome_unknown",
+                    format!("Agent is quarantined by spawn {operation}. Use agent spawn-status to inspect it."),
+                ),
+                None => ControlError::coded(
+                    "agent_not_loaded",
+                    "The saved agent is not loaded in the current desktop roster.",
+                ),
+            })
+        })
+        .map_err(|error| error.to_string())
+    }).await.map_err(ControlError::request_failed)?
+        .map_err(ControlError::request_failed)?;
+    Err(error)
 }
 
 pub(super) async fn resume(app: &AppHandle, target: &str) -> Result<String, ControlError> {

@@ -771,7 +771,7 @@ pub fn get_agent_by_session_id_with_conn(
     session_id: &str,
 ) -> rusqlite::Result<Option<AgentRow>> {
     conn.query_row(
-        agent_select_sql("WHERE session_id = ?1").as_str(),
+        agent_select_sql("AND session_id = ?1").as_str(),
         params![session_id],
         row_to_agent,
     )
@@ -1677,7 +1677,7 @@ pub fn project_name_from_workspace(workspace: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn agent_select_sql(where_clause: &str) -> String {
+fn agent_select_sql(additional_filter: &str) -> String {
     format!(
         "SELECT session_id,
                 session_name,
@@ -1691,7 +1691,7 @@ fn agent_select_sql(where_clause: &str) -> String {
                 is_off,
                 created_at,
                 last_status_at
-         FROM agents {where_clause}"
+         FROM agents WHERE session_name IS NOT NULL {additional_filter}"
     )
 }
 

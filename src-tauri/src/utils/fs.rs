@@ -629,7 +629,10 @@ fn normalize_comparison_path(path: &std::path::Path) -> Option<std::path::PathBu
     Some(canonical)
 }
 
-fn projected_link_matches_target(link: &std::path::Path, target: &std::path::Path) -> bool {
+pub(crate) fn projected_link_matches_target(
+    link: &std::path::Path,
+    target: &std::path::Path,
+) -> bool {
     if !(link.exists() || link.symlink_metadata().is_ok()) {
         return false;
     }
