@@ -117,8 +117,9 @@ async fn clear_retry_ignores_history_without_a_newer_clear_for_its_agent() {
     let mut resume = other_agent.clone();
     resume.owner_id = format!("resume:{}", uuid::Uuid::new_v4());
     resume.acquisition_id = uuid::Uuid::new_v4().to_string();
+    resume.expires_at = (now - Duration::seconds(1)).to_rfc3339();
     other_agent.agent_id = uuid::Uuid::new_v4().to_string();
-    let history = vec![older, equal, other_agent, resume];
+    let history = vec![older.clone(), equal.clone(), other_agent.clone(), resume];
     save_leases(&history).unwrap();
     assert!(
         wait_for_lifecycle_restore_lease(&config, &expected, load_leases_checked, || now)
@@ -130,7 +131,11 @@ async fn clear_retry_ignores_history_without_a_newer_clear_for_its_agent() {
             .unwrap()
             .expect("retained history leaves ordinary spawn admission available"),
     );
-    assert_eq!(load_leases_checked().unwrap(), history);
+    assert_eq!(
+        load_leases_checked().unwrap(),
+        vec![older, equal, other_agent],
+        "expired ordinary history is pruned while clear ordering evidence remains"
+    );
 }
 
 #[tokio::test]
