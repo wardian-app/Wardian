@@ -431,10 +431,11 @@ async fn commit_spawn_registration(
                         && config.agent_class == expected_class
                         && config.folder == expected_folder
                         && config.resume_session == expected_resume
+                        // The Codex fresh marker belongs to live capture provenance.
+                        // Both launch paths prove the saved identity through resume_session.
                         && match &saved_model {
-                            // Codex's fresh marker is runtime-only. Exact
-                            // saved resume and model prove this recovery row.
                             Some(model) => config.model.as_ref() == Some(model),
+                            None if expected_provider == "codex" => true,
                             None => config.fresh_provider_session_id == expected_fresh,
                         }
                 })
@@ -545,6 +546,133 @@ fn safe_launch_error(error: &str) -> &'static str {
 mod tests {
     use super::*;
     use wardian_core::agent_spawn::AgentSpawnState;
+
+    #[tokio::test]
+    async fn ordinary_codex_spawn_registers_after_the_observer_expires() {
+        use crate::control::test_support::TestWardianHome;
+        use wardian_core::{
+            agent_spawn::{self, AgentSpawnRequest},
+            db::{self, AgentUpsert},
+            models::AgentConfig,
+        };
+
+        let home = TestWardianHome::new_async().await;
+        let state = AppState::new();
+        let agent_id = agent_spawn::new_operation_id();
+        let native_id = agent_spawn::new_operation_id();
+        let operation_id = agent_spawn::new_operation_id();
+        let config = AgentConfig {
+            session_id: agent_id.clone(),
+            session_name: "late-codex-fixture".into(),
+            agent_class: "Coder".into(),
+            provider: "codex".into(),
+            folder: home.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let request = AgentSpawnRequest {
+            name: Some(config.session_name.clone()),
+            class: config.agent_class.clone(),
+            provider: config.provider.clone(),
+            workspace: Some(config.folder.clone()),
+            model: None,
+            reasoning_effort: None,
+        };
+        agent_spawn::admit(&operation_id, &request, &agent_id, None).unwrap();
+        let attempt = agent_spawn::claim_queued(&operation_id)
+            .unwrap()
+            .unwrap()
+            .attempt_id
+            .unwrap();
+        assert!(agent_spawn::set_prepared_identity(
+            &operation_id,
+            &attempt,
+            &config.agent_class,
+            &config.folder,
+        )
+        .unwrap());
+        assert!(agent_spawn::mark_launching(&operation_id, &attempt).unwrap());
+        assert!(
+            agent_spawn::record_provider_session_id(&operation_id, &attempt, &native_id).unwrap()
+        );
+
+        assert_eq!(
+            observe_before_deadline(tokio::time::Instant::now(), std::future::pending::<()>())
+                .await
+                .unwrap_err()
+                .code(),
+            "wait_timeout"
+        );
+        let launching = agent_spawn::get(&operation_id).unwrap().unwrap();
+        assert_eq!(launching.state, AgentSpawnState::Launching);
+        assert_eq!(launching.attempt_id.as_deref(), Some(attempt.as_str()));
+
+        let mut config = config;
+        crate::manager::apply_provider_identity("codex", &mut config, &native_id).unwrap();
+        assert_eq!(
+            config.fresh_provider_session_id.as_deref(),
+            Some(native_id.as_str())
+        );
+        let mut active = crate::restored_agent_without_process(
+            config.clone(),
+            "Idle",
+            String::new(),
+            None,
+            None,
+        );
+        active.runtime_generation = Some(42);
+        let registration = RegisteredAgentSpawn {
+            config: config.clone(),
+            config_handle: active.config.clone(),
+            runtime_generation: active.runtime_generation,
+            recovery: None,
+        };
+        state.agents.lock().await.insert(agent_id.clone(), active);
+        db::upsert_agent(&AgentUpsert {
+            session_id: &agent_id,
+            session_name: &config.session_name,
+            description: "",
+            agent_class: &config.agent_class,
+            provider: &config.provider,
+            workspace: Some(&config.folder),
+            project: None,
+            is_off: false,
+            created_at: None,
+        })
+        .unwrap();
+
+        let mut wrong = config.clone();
+        wrong.resume_session = Some(agent_spawn::new_operation_id());
+        crate::manager::try_save_state_snapshot(&[wrong]).unwrap();
+        assert!(
+            !commit_spawn_registration(&state, &registration, None, &operation_id, &attempt).await
+        );
+        crate::manager::try_save_state_snapshot(std::slice::from_ref(&config)).unwrap();
+        let saved = persisted_roster().unwrap().pop().unwrap();
+        assert_eq!(saved.resume_session.as_deref(), Some(native_id.as_str()));
+        assert_eq!(saved.fresh_provider_session_id, None);
+        assert!(
+            commit_spawn_registration(&state, &registration, None, &operation_id, &attempt).await
+        );
+
+        let (registered, timed_out, _) = wait_for_operation(&operation_id, 5_000).await.unwrap();
+        assert!(!timed_out);
+        assert_eq!(registered.state, AgentSpawnState::Registered);
+        assert_eq!(registered.attempt_id.as_deref(), Some(attempt.as_str()));
+        assert_eq!(
+            registered.provider_session_id.as_deref(),
+            Some(native_id.as_str())
+        );
+        assert_eq!(registered.error_code, None);
+        let claim: (String, String) = db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT owner_kind,owner_id FROM agent_name_claims WHERE session_name=?1",
+                [&config.session_name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+        assert_eq!(claim, ("agent".into(), agent_id));
+    }
 
     #[test]
     fn preflight_diagnostics_never_persist_paths_or_provider_output() {
