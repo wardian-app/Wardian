@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AgentChatDetail, AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types";
 import { CommittedTurn } from "./CommittedTurn";
 import { InboundMessageRow } from "./InboundMessageRow";
-import { inboundMessage } from "./inboundMessages";
+import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
 import { TurnWork } from "./TurnWork";
 import { utf8Window } from "./chatReadState";
 import {
@@ -273,7 +273,9 @@ export function MessageRow({
   // A clipped preview with saved detail can still be a delivery; its full text decides.
   const inbound = role === "user" ? inboundMessage(event.text, hasChatBodyDetails(event)) : null;
   if (inbound) return <InboundMessageRow event={event} message={inbound} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
-  const text = event.text?.trimEnd() || event.title || "";
+  // A paste that is the whole message shows as its own text, not Claude Code's tags.
+  const source = role === "user" && event.text ? unwrapPastedContent(event.text, hasChatBodyDetails(event)) : event.text;
+  const text = source?.trimEnd() || event.title || "";
   const isAssistant = role === "assistant";
   const isCardRole = role === "system" || role === "tool";
   const content = <>{text ? (
