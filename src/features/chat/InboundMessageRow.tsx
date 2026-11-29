@@ -1,34 +1,18 @@
 import { ChevronRight, Info, MessageSquare } from "lucide-react";
 import { useState } from "react";
-import type { AgentChatDetail, AgentChatEvent } from "../../types";
+import type { AgentChatEvent } from "../../types";
 import { useAgentNameStore } from "../agents/useAgentNameStore";
 import { ChatRowActions } from "../grid/chatCopy";
 import { ChatMarkdown, type ChatMarkdownLinkHandling } from "../grid/markdown/ChatMarkdown";
 import { ChatEventDetails } from "./ChatTranscriptRows";
+import { loadFullText, type ChatDetailLoader as DetailLoader } from "./chatFullText";
 import { inboundMessage, type DeliveredContext, type InboundMessage } from "./inboundMessages";
 
 const RELATION: Record<string, string> = { message: "Message", notification: "Notification", reply: "Reply", task: "Task" };
 const PREVIEW_CHARS = 600;
-/** Upper bound on a delivery fetched to finish a clipped preview. */
-const FULL_TEXT_BYTES = 256 * 1024;
-
-type DetailLoader = (reference: string) => Promise<AgentChatDetail>;
 
 function useSenderName(sender: string | null) {
   return useAgentNameStore((state) => sender ? state.names[sender] : undefined) ?? "another agent";
-}
-
-/** Read a message's full saved text through its scoped detail reference. */
-async function loadFullText(event: AgentChatEvent, load: DetailLoader): Promise<string> {
-  let next = typeof event.metadata.chat_detail_ref === "string" ? event.metadata.chat_detail_ref : null;
-  let text = "";
-  while (next && text.length < FULL_TEXT_BYTES) {
-    const chunk = await load(next);
-    if (chunk.event_id !== event.id) throw new Error("detail belongs to another message");
-    text += chunk.text;
-    next = chunk.next;
-  }
-  return text;
 }
 
 function Delivered({ message, linkHandling }: { message: DeliveredContext; linkHandling?: ChatMarkdownLinkHandling }) {

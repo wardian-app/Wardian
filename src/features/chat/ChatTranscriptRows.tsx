@@ -5,6 +5,7 @@ import type { AgentChatDetail, AgentChatEvent, AgentChatRole, ChatStepDetail } f
 import { CommittedTurn } from "./CommittedTurn";
 import { InboundMessageRow } from "./InboundMessageRow";
 import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
+import { useFullMessageText } from "./chatFullText";
 import { TurnWork } from "./TurnWork";
 import { utf8Window } from "./chatReadState";
 import {
@@ -273,8 +274,24 @@ export function MessageRow({
   // A clipped preview with saved detail can still be a delivery; its full text decides.
   const inbound = role === "user" ? inboundMessage(event.text, hasChatBodyDetails(event)) : null;
   if (inbound) return <InboundMessageRow event={event} message={inbound} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
+  return <PlainMessageRow event={event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
+}
+
+/** A message as the operator or agent wrote it, shown in full once its clipped preview's saved text loads. */
+function PlainMessageRow({
+  event,
+  linkHandling,
+  onLoadDetail,
+}: {
+  event: AgentChatEvent;
+  linkHandling?: ChatMarkdownLinkHandling;
+  onLoadDetail?: ChatDetailLoader;
+}) {
+  const role = event.role ?? "assistant";
+  const full = useFullMessageText(event, onLoadDetail);
+  const raw = full ?? event.text;
   // A paste that is the whole message shows as its own text, not Claude Code's tags.
-  const source = role === "user" && event.text ? unwrapPastedContent(event.text, hasChatBodyDetails(event)) : event.text;
+  const source = role === "user" && raw ? unwrapPastedContent(raw, full === null && hasChatBodyDetails(event)) : raw;
   const text = source?.trimEnd() || event.title || "";
   const isAssistant = role === "assistant";
   const isCardRole = role === "system" || role === "tool";
@@ -282,7 +299,7 @@ export function MessageRow({
     <ChatMarkdown linkHandling={linkHandling} source={text} />
   ) : (
     <div className="text-[13px] leading-5 text-muted-neutral">No message content</div>
-  )}<ChatEventDetails events={[event]} load={onLoadDetail} /></>;
+  )}{full === null ? <ChatEventDetails events={[event]} load={onLoadDetail} /> : null}</>;
 
   if (isCardRole) {
     return (

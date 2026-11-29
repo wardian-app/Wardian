@@ -14,6 +14,7 @@ import type {
 } from "../../types";
 import { formatAgentStatusLabel } from "../../utils/statusUtils";
 import { ChatTranscriptRow } from "../chat/ChatTranscriptRows";
+import { ChatBodyLoading } from "../chat/chatFullText";
 import { chatReadProgress } from "../chat/chatReadState";
 import { captureChatScrollAnchor, restoreChatScrollAnchor, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
 import { useChatReadingPresentation } from "../chat/useChatReadingPresentation";
@@ -1093,7 +1094,8 @@ function ChatPane({
         if (readingPresentation.retainVisible(rows, scroll)) { prepend.current = snapshot; setSettledPrepend(snapshot); }
       }
     }}>
-      <div className="chat-transcript-list space-y-3">
+      {/* Remote reads are bandwidth-budgeted: a clipped body loads only when asked for. */}
+      <ChatBodyLoading.Provider value="on-demand"><div className="chat-transcript-list space-y-3">
         {error && <div role="alert" className="rounded-md border border-wardian-error px-3 py-2 text-xs text-wardian-error">
           <p>{error}</p>
           <button type="button" onClick={onRetryChat} disabled={loading || loadingOlder}
@@ -1146,7 +1148,7 @@ function ChatPane({
           </div>
         ))}
         <div ref={endRef} aria-hidden="true" />
-      </div>
+      </div></ChatBodyLoading.Provider>
     </section>
   );
 }
