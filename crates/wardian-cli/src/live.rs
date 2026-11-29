@@ -476,6 +476,18 @@ pub fn agent_spawn_recover(
     serde_json::from_value(value).map_err(|error| io::Error::other(error.to_string()))
 }
 
+pub fn agent_spawn_abandon(
+    request: wardian_core::agent_spawn::recovery::abandon::Request,
+) -> io::Result<wardian_core::agent_spawn::recovery::abandon::Receipt> {
+    let runtime = build_runtime()?;
+    let value = timeout_block(
+        &runtime,
+        ControlOperation::AgentSpawnRecover,
+        send_request(ControlRequest::AgentSpawnAbandon { request }),
+    )?;
+    serde_json::from_value(value).map_err(|error| io::Error::other(error.to_string()))
+}
+
 /// Persist the generated idempotency key before the request can reach the app.
 pub fn persist_spawn_submission_receipt(operation_id: &str) -> io::Result<()> {
     let home = wardian_core::paths::wardian_home()

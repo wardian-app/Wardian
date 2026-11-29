@@ -283,7 +283,8 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
             command @ (AgentCommand::Spawn { .. }
             | AgentCommand::SpawnStatus { .. }
             | AgentCommand::SpawnWait { .. }
-            | AgentCommand::SpawnRecover { .. }),
+            | AgentCommand::SpawnRecover { .. }
+            | AgentCommand::SpawnAbandon { .. }),
         ) => agent_spawn::dispatch(command, &args),
         Some(AgentCommand::Update {
             target,
@@ -292,7 +293,7 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
             description,
             model,
             reasoning_effort,
-        }) => handle_agent_update(
+        }) => agent_control::update(
             target,
             class.as_deref(),
             workspace.as_deref(),
@@ -353,28 +354,6 @@ fn handle_agent_delete(target: &str, confirm_name: &str, force: bool) -> Result<
         }))
         .unwrap()
     ))
-}
-
-fn handle_agent_update(
-    target: &str,
-    class: Option<&str>,
-    workspace: Option<&str>,
-    description: Option<&str>,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
-) -> Result<String, CliError> {
-    let response = live::agent_update(
-        target,
-        class,
-        workspace,
-        description,
-        model,
-        reasoning_effort,
-    )
-    .map_err(control_error)?;
-    serde_json::to_string(&response)
-        .map(|json| format!("{json}\n"))
-        .map_err(|e| CliError::generic(e.to_string()))
 }
 
 fn handle_agent_doctor(target: &str) -> Result<String, CliError> {

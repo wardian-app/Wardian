@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod abandon;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -114,7 +116,8 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             original_error_message TEXT,
             accepted_at TEXT NOT NULL
         )",
-    )
+    )?;
+    abandon::migrate(conn)
 }
 
 /// Seal the exact preparation snapshot while the exclusive owner still sees
@@ -306,14 +309,18 @@ fn read_launch_receipt(
     }))
 }
 
-fn read_uncertain(conn: &Connection, request: &Request) -> Result<AgentSpawnPlan, Blocker> {
-    let plan = load_plan_with_conn(conn, &request.operation_id)?.ok_or_else(|| {
+fn read_uncertain(
+    conn: &Connection,
+    operation_id: &str,
+    attempt_id: &str,
+) -> Result<AgentSpawnPlan, Blocker> {
+    let plan = load_plan_with_conn(conn, operation_id)?.ok_or_else(|| {
         Blocker::new(
             "spawn_recovery_operation_missing",
             "The specified spawn operation does not exist.",
         )
     })?;
-    if plan.attempt_id.as_deref() != Some(&request.expected_attempt_id) {
+    if plan.attempt_id.as_deref() != Some(attempt_id) {
         return Err(Blocker::new(
             "spawn_recovery_attempt_changed",
             "The durable attempt no longer matches the expected attempt.",
@@ -333,7 +340,7 @@ fn read_uncertain(conn: &Connection, request: &Request) -> Result<AgentSpawnPlan
     }
     let (original_json, hash): (String, String) = conn.query_row(
         "SELECT request_json, payload_hash FROM agent_spawn_operations WHERE operation_id=?1",
-        [&request.operation_id],
+        [operation_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if format!("{:x}", Sha256::digest(original_json.as_bytes())) != hash {
@@ -345,7 +352,7 @@ fn read_uncertain(conn: &Connection, request: &Request) -> Result<AgentSpawnPlan
     let owned: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_name_claims
          WHERE session_name=?1 AND owner_kind='operation' AND owner_id=?2)",
-        params![plan.operation.agent_name, request.operation_id],
+        params![plan.operation.agent_name, operation_id],
         |row| row.get(0),
     )?;
     if !owned {
@@ -364,7 +371,7 @@ fn read_plan(conn: &Connection, request: &Request) -> Result<AgentSpawnPlan, Blo
             "This route requires finalize-registered.",
         ));
     }
-    let plan = read_uncertain(conn, request)?;
+    let plan = read_uncertain(conn, &request.operation_id, &request.expected_attempt_id)?;
     let summary = crate::db::get_agent_by_session_id_with_conn(conn, &plan.operation.agent_id)?;
     if plan.prepared_workspace.as_deref().is_none_or(str::is_empty)
         || !summary.is_some_and(|row| {
@@ -424,7 +431,7 @@ fn read_launch(conn: &Connection, request: &Request) -> Result<WitnessedLaunch, 
             "The operation already has a committed recovery action.",
         ));
     }
-    let plan = read_uncertain(conn, request)?;
+    let plan = read_uncertain(conn, &request.operation_id, &request.expected_attempt_id)?;
     let launch_context_json = witnessed_launch(conn, &request.operation_id)?;
     if canonical_uuid(&plan.operation.agent_id, "agent id").as_ref() != Ok(&plan.operation.agent_id)
     {

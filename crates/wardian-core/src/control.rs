@@ -105,6 +105,9 @@ pub enum ControlRequest {
     AgentSpawnRecover {
         request: crate::agent_spawn::recovery::Request,
     },
+    AgentSpawnAbandon {
+        request: crate::agent_spawn::recovery::abandon::Request,
+    },
     AgentUpdate {
         target: String,
         class: Option<String>,

@@ -256,12 +256,16 @@ pub(crate) fn resolve_managed_home(home: &Path, agent_id: &str) -> Result<PathBu
 }
 
 /// Resolve an existing profile without creating or preparing the selected agent.
-pub(super) fn resolve_prepared_profile(
+pub(crate) fn resolve_prepared_profile(
     home: &Path,
     agent_id: &str,
 ) -> Result<Option<PathBuf>, String> {
     validate_agent_id(agent_id)?;
-    if !storage::exists(&home.join("agents").join(agent_id).join("habitat"))? {
+    let agent = home.join("agents").join(agent_id);
+    if !storage::exists(&agent.join("habitat"))?
+        && !storage::exists(&agent.join(RECORD))?
+        && !storage::exists(&agent.join(cleanup::DELETING))?
+    {
         return Ok(None);
     }
     resolve_managed_home(home, agent_id).map(Some)

@@ -173,6 +173,16 @@ pub(super) async fn dispatch(
             ok_json(&recovered)
         }
 
+        ControlRequest::AgentSpawnAbandon { request } => {
+            let receipt = crate::spawn_operations::recovery::abandon::abandon_spawn(
+                app.state::<AppState>().inner(),
+                request,
+            )
+            .await
+            .map_err(|error| ControlError::coded(error.code, error.message))?;
+            ok_json(&receipt)
+        }
+
         _ => unreachable!("spawn dispatch receives only spawn requests"),
     }
 }

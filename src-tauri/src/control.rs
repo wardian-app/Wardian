@@ -1,4 +1,4 @@
-mod agent_lifecycle;
+pub(crate) mod agent_lifecycle;
 mod agent_spawn;
 mod archive_adoption;
 mod archive_vacancy;
@@ -440,7 +440,8 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
         | ControlRequest::AgentSpawnAsync { .. }
         | ControlRequest::AgentSpawnOperationGet { .. }
         | ControlRequest::AgentSpawnOperationWait { .. }
-        | ControlRequest::AgentSpawnRecover { .. }) => agent_spawn::dispatch(request, app).await,
+        | ControlRequest::AgentSpawnRecover { .. }
+        | ControlRequest::AgentSpawnAbandon { .. }) => agent_spawn::dispatch(request, app).await,
 
         ControlRequest::AgentUpdate {
             target,
@@ -450,9 +451,7 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
             model,
             reasoning_effort,
         } => {
-            let uuid = resolve_target_uuid(app, &target)
-                .await
-                .ok_or_else(|| ControlError::not_found(format!("agent not found: {target}")))?;
+            let uuid = agent_lifecycle::target_uuid(app, &target).await?;
             let home = crate::utils::fs::get_wardian_home()
                 .ok_or_else(|| ControlError::request_failed("Could not locate Wardian home"))?;
             let classes = wardian_core::classes::initialize_classes(&home)
@@ -3658,7 +3657,7 @@ impl ControlError {
         Self::coded("gap_detected", message)
     }
 
-    fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         self.code
     }
 

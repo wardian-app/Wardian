@@ -30,6 +30,28 @@ pub(crate) fn rename(target: &str, new_name: &str) -> Result<String, CliError> {
         .map_err(|error| CliError::generic(error.to_string()))
 }
 
+pub(crate) fn update(
+    target: &str,
+    class: Option<&str>,
+    workspace: Option<&str>,
+    description: Option<&str>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<String, CliError> {
+    let response = live::agent_update(
+        target,
+        class,
+        workspace,
+        description,
+        model,
+        reasoning_effort,
+    )
+    .map_err(control_error)?;
+    serde_json::to_string(&response)
+        .map(|json| format!("{json}\n"))
+        .map_err(|error| CliError::generic(error.to_string()))
+}
+
 /// Only the live desktop may authorize and audit this mutation. Never fall back
 /// to editing leases when the endpoint is unavailable or predates the command.
 pub(crate) fn release_hold(args: &crate::args::ReleaseHoldArgs) -> Result<String, CliError> {

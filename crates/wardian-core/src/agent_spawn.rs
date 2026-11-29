@@ -108,6 +108,8 @@ pub struct AgentSpawnOperation {
     pub state: AgentSpawnState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -788,8 +790,9 @@ pub(crate) fn restore_is_excluded_with_conn(
 ) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_spawn_operations
-         WHERE planned_agent_id = ?1 AND state IN
-         ('queued', 'preparing', 'launching', 'outcome_unknown'))
+         WHERE planned_agent_id = ?1 AND (state IN
+         ('queued', 'preparing', 'launching', 'outcome_unknown')
+         OR error_code = 'spawn_abandoned_by_operator'))
          OR EXISTS(SELECT 1 FROM agent_spawn_operations WHERE planned_agent_id = ?1
              AND first_native_session_id IS NOT NULL AND first_native_published = 0)
          OR EXISTS(SELECT 1 FROM legacy_name_attempts WHERE agent_id = ?1
@@ -798,6 +801,20 @@ pub(crate) fn restore_is_excluded_with_conn(
         params![agent_id],
         |row| row.get(0),
     )
+}
+
+/// Identify the durable operation that keeps an unregistered agent quarantined.
+pub fn uncertain_operation_for_agent_with_conn(
+    conn: &Connection,
+    agent_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT operation_id FROM agent_spawn_operations
+         WHERE planned_agent_id=?1 AND state='outcome_unknown'",
+        [agent_id],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub fn claimed_names() -> Result<HashSet<String>, String> {
@@ -875,7 +892,7 @@ fn load_operation_with_conn(
 ) -> rusqlite::Result<Option<AgentSpawnOperation>> {
     conn.query_row(
         "SELECT operation_id, planned_agent_id, session_name, provider, class,
-                state, created_at, updated_at, error_code, error_message, attempt_id
+                state, created_at, updated_at, error_code, error_message, attempt_id, provider_session_id
          FROM agent_spawn_operations WHERE operation_id = ?1",
         params![operation_id],
         |row| {
@@ -891,6 +908,7 @@ fn load_operation_with_conn(
                 error_code: row.get(8)?,
                 error_message: row.get(9)?,
                 attempt_id: row.get(10)?,
+                provider_session_id: row.get(11)?,
             })
         },
     )

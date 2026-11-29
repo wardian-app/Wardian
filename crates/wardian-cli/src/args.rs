@@ -1510,6 +1510,18 @@ pub enum AgentCommand {
         #[arg(long, value_enum)]
         action: SpawnRecoveryAction,
     },
+    /// Release the name of an exact uncertain Codex spawn after verifying provider absence.
+    SpawnAbandon {
+        operation_id: String,
+        #[arg(long)]
+        expected_attempt: String,
+        /// Required when spawn-status reports a provider session ID.
+        #[arg(long)]
+        expected_provider_session: Option<String>,
+        /// Confirm there is no rollout, indexed session or running provider for this identity.
+        #[arg(long, required = true)]
+        confirm_no_provider_effect: bool,
+    },
     /// Update live agent configuration without restarting the provider process.
     Update {
         /// Agent name or UUID.
@@ -3016,6 +3028,31 @@ mod tests {
                 action: SpawnRecoveryAction::FinalizeRegistered,
             }) if operation_id == operation && expected_attempt == attempt && expected_model == "fixture-model"
         ));
+    }
+
+    #[test]
+    fn spawn_abandon_requires_exact_identity_and_explicit_confirmation() {
+        let args = [
+            "wardian",
+            "agent",
+            "spawn-abandon",
+            "operation",
+            "--expected-attempt",
+            "attempt",
+            "--expected-provider-session",
+            "session",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli =
+            Cli::try_parse_from(args.into_iter().chain(["--confirm-no-provider-effect"])).unwrap();
+        let Command::Agent(args) = cli.command else {
+            panic!()
+        };
+        assert!(matches!(args.command, Some(AgentCommand::SpawnAbandon {
+            operation_id, expected_attempt, expected_provider_session,
+            confirm_no_provider_effect: true,
+        }) if operation_id == "operation" && expected_attempt == "attempt"
+            && expected_provider_session.as_deref() == Some("session")));
     }
 
     #[test]

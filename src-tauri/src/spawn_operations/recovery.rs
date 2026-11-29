@@ -9,6 +9,8 @@ use wardian_core::agent_spawn::recovery::{
 };
 use wardian_core::models::{AgentConfig, TerminalRuntimeState};
 
+pub(crate) mod abandon;
+
 #[cfg(test)]
 mod tests;
 

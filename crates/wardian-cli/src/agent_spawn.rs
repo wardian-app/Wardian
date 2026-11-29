@@ -18,6 +18,23 @@ pub(super) fn dispatch(command: &AgentCommand, args: &AgentArgs) -> Result<Strin
             expected_model,
             action,
         } => handle_agent_spawn_recover(operation_id, expected_attempt, expected_model, *action),
+        AgentCommand::SpawnAbandon {
+            operation_id,
+            expected_attempt,
+            expected_provider_session,
+            confirm_no_provider_effect,
+        } => {
+            let receipt =
+                live::agent_spawn_abandon(wardian_core::agent_spawn::recovery::abandon::Request {
+                    operation_id: operation_id.clone(),
+                    expected_attempt: expected_attempt.clone(),
+                    expected_provider_session: expected_provider_session.clone(),
+                    confirm_no_provider_effect: *confirm_no_provider_effect,
+                })
+                .map_err(control_error)?;
+            serde_json::to_string_pretty(&receipt)
+                .map_err(|error| CliError::generic(error.to_string()))
+        }
         _ => unreachable!("spawn dispatch receives only spawn commands"),
     }
 }
