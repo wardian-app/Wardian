@@ -231,8 +231,9 @@ tool_timeout_sec = 70
 On Windows, set `command = "wardian-mcp"` and keep the same arguments.
 
 Codex can require approval for this tool because it sends a message. A
-background session with `approval_policy = "never"` cannot display that
-approval and may reject the call before Wardian receives it. When the operator
+background session for an Off agent runs with `approval_policy = "never"`: it
+cannot display that approval and rejects the call before Wardian receives it.
+A rejected task reply still settles through Codex's final answer. When the operator
 has authorized messaging for that server, Codex supports an explicit per-tool
 setting:
 

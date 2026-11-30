@@ -244,6 +244,20 @@ fn is_config_layer_metadata(metadata: &Value) -> bool {
     }
 }
 
+/// An Off agent's background owner has no terminal, and Wardian never answers
+/// Codex approval requests. Capture `never` for that generation so Codex
+/// rejects an action that needs approval, including an MCP tool call, instead
+/// of waiting until the delivery times out. Sandbox, reviewer and model
+/// choices are unchanged, and the readback expectation follows these args.
+pub(super) fn unattended_server_args(mut args: Vec<String>) -> Vec<String> {
+    for index in 1..args.len() {
+        if args[index - 1] == "-c" && args[index].starts_with("approval_policy=") {
+            args[index] = "approval_policy=\"never\"".into();
+        }
+    }
+    args
+}
+
 pub(super) struct ExpectedPolicy {
     fields: Vec<(String, String)>,
     windows_sandbox: Option<WindowsSandboxMode>,

@@ -435,6 +435,9 @@ impl CodexSharedOwner {
             None => crate::providers::CodexProvider::new().shared_server_args(&spec.config),
         })
         .map_err(CodexSharedError::unsupported)?;
+        if spec.config.is_off {
+            args = policy::unattended_server_args(args);
+        }
         let needs_reviewer_checkpoint = !spec.config.is_off && spec.config.resume_session.is_some();
         if needs_reviewer_checkpoint {
             // Observe eviction before the ordinary TUI's cold load. Set the
