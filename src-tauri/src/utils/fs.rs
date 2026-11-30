@@ -471,7 +471,54 @@ pub fn build_opencode_runtime_config(include_roots: &[std::path::PathBuf]) -> se
             ),
         );
     }
+    let skill_reads = opencode_skill_read_patterns(include_roots);
+    if !skill_reads.is_empty() {
+        let allowed = skill_reads
+            .into_iter()
+            .map(|pattern| (pattern, serde_json::Value::from("allow")))
+            .collect::<serde_json::Map<_, _>>();
+        config.insert(
+            "permission".to_string(),
+            serde_json::json!({ "external_directory": allowed }),
+        );
+    }
     serde_json::Value::Object(config)
+}
+
+/// OpenCode pre-allows its discovered skill directories as external
+/// directories, but checks a file's real path. Wardian injects skills as
+/// junctions, so reading a skill's own reference files resolves outside that
+/// allowance; a headless run rejects the read and ends the turn. Allow each
+/// managed skill's resolved directory, as OpenCode does for unlinked skills.
+fn opencode_skill_read_patterns(include_roots: &[std::path::PathBuf]) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for root in include_roots {
+        let Ok(entries) = std::fs::read_dir(root.join(".agents").join("skills")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(real) = std::fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !real.is_dir() {
+                continue;
+            }
+            let text = path_to_forward_slash(&real);
+            // Windows canonical paths are verbatim (`\\?\C:\` or `\\?\UNC\`).
+            let text = match text.strip_prefix("//?/") {
+                Some(rest) => match rest.strip_prefix("UNC/") {
+                    Some(share) => format!("//{share}"),
+                    None => rest.to_string(),
+                },
+                None => text,
+            };
+            let pattern = format!("{}/*", text.trim_end_matches('/'));
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+        }
+    }
+    patterns
 }
 
 pub fn sync_opencode_config_dir(
@@ -3837,6 +3884,48 @@ mod tests {
         assert!(projected_system_skill.exists());
         assert!(projected_home.join("skills").join("role-skill").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opencode_runtime_config_allows_reading_linked_skills_at_their_real_path() {
+        let root = unique_temp_dir("opencode-skill-reads");
+        let library_skill = root.join("library").join("skills").join("messaging");
+        std::fs::create_dir_all(library_skill.join("references")).expect("library skill");
+        let common = root.join("common");
+        let skills = common.join(".agents").join("skills");
+        std::fs::create_dir_all(skills.join("local-skill")).expect("local skill");
+        create_directory_link(&library_skill, &skills.join("messaging")).expect("link skill");
+
+        let config = build_opencode_runtime_config(std::slice::from_ref(&common));
+        let allowed = config["permission"]["external_directory"]
+            .as_object()
+            .expect("skill read allowance");
+        let pattern = |path: &Path| {
+            let text = std::fs::canonicalize(path)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = text
+                .strip_prefix("//?/")
+                .map(str::to_string)
+                .unwrap_or(text);
+            format!("{text}/*")
+        };
+        // OpenCode checks the resolved path, so the link's target is allowed.
+        assert_eq!(
+            allowed.get(&pattern(&library_skill)),
+            Some(&serde_json::json!("allow"))
+        );
+        assert_eq!(
+            allowed.get(&pattern(&skills.join("local-skill"))),
+            Some(&serde_json::json!("allow"))
+        );
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed
+            .keys()
+            .all(|key| !key.contains('\\') && !key.starts_with("//?/")));
+        let _ = std::fs::remove_dir(skills.join("messaging"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
