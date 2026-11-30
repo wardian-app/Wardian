@@ -204,6 +204,7 @@ Claude also runs directly in the real target workspace. Wardian does not use a p
 - Fresh Claude spawns use an explicit Wardian-generated `--session-id`.
 - This avoids a bootstrap phase just to discover the provider session ID.
 - Resume launches use `--resume <session_id>` and do not resend `--session-id` or `--name`.
+- Headless runs resume only an identity whose transcript Claude has written. An agent whose first input is headless starts its reserved identity with `--session-id`, as native delivery does.
 - Fresh resume of an existing Wardian agent uses a new transient Claude provider session ID while keeping the Wardian agent ID stable. After launch, Wardian stores the transient Claude ID as the next `resume_session`.
 
 ### Chat observation identity

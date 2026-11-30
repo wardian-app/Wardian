@@ -3340,7 +3340,7 @@ fn reconcile_pi_native_session(
     config.fresh_provider_session_id = Some(resume_session);
 }
 
-fn claude_session_file_exists(session_id: &str) -> bool {
+pub(crate) fn claude_session_file_exists(session_id: &str) -> bool {
     if session_id.is_empty()
         || session_id.contains('/')
         || session_id.contains('\\')
