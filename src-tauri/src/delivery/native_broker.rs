@@ -1004,6 +1004,37 @@ impl NativeDeliveryBroker {
         .await
     }
 
+    /// Close a native record that never crossed the provider boundary because
+    /// its caller delivered the same message through a headless process.
+    /// Without this, `wardian delivery show` reports the abandoned native
+    /// record as queued forever. Records already past dispatch keep their phase.
+    pub async fn retire_for_headless_fallback(
+        &self,
+        interaction_id: &str,
+        native_failure: &str,
+    ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
+        let record = self.get(interaction_id)?;
+        if !matches!(
+            record.phase,
+            NativeDeliveryPhase::Queued | NativeDeliveryPhase::Dispatching
+        ) {
+            return Ok(record);
+        }
+        self.advance(
+            interaction_id,
+            NativeDeliveryPhase::FailedBeforeSubmit,
+            NativeEvidenceSource::WardianQueue,
+            None,
+            None,
+            Some(format!(
+                "native transport unavailable before submission ({native_failure}); \
+                 delivered through a headless provider process instead"
+            )),
+            "headless_fallback",
+        )
+        .await
+    }
+
     pub fn get(&self, interaction_id: &str) -> Result<NativeDeliveryRecord, NativeBrokerError> {
         wardian_core::db::native_delivery(interaction_id)
             .map_err(db_error)?
@@ -4772,6 +4803,48 @@ input.on('line', (line) => {
             .await
             .expect("stop retained actor");
         actor.await.expect("retained actor exit");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn headless_fallback_closes_only_a_record_that_never_crossed_the_provider() {
+        let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let broker = NativeDeliveryBroker::new();
+        broker
+            .admit(test_admission(
+                "fallback-queued",
+                "fallback-key",
+                "off agent",
+            ))
+            .await
+            .expect("admit queued delivery");
+
+        let retired = broker
+            .retire_for_headless_fallback("fallback-queued", "Pi TUI bridge is not ready")
+            .await
+            .expect("retire queued record");
+        assert_eq!(retired.phase, NativeDeliveryPhase::FailedBeforeSubmit);
+        let detail = retired.detail.expect("fallback detail");
+        assert!(detail.contains("Pi TUI bridge is not ready"), "{detail}");
+        assert!(detail.contains("headless provider process"), "{detail}");
+
+        let mut crossed = broker
+            .admit(test_admission(
+                "fallback-crossed",
+                "crossed-key",
+                "uncertain",
+            ))
+            .await
+            .expect("admit crossed delivery");
+        crossed.phase = NativeDeliveryPhase::SubmittedUnconfirmed;
+        wardian_core::db::upsert_native_delivery(&crossed).expect("persist crossed phase");
+        assert_eq!(
+            broker
+                .retire_for_headless_fallback("fallback-crossed", "late")
+                .await
+                .expect("leave crossed record")
+                .phase,
+            NativeDeliveryPhase::SubmittedUnconfirmed
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
