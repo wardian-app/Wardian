@@ -822,3 +822,26 @@ fn policy_rejection_diagnostics_are_bounded_and_whitelisted() {
         assert!(!error.provider_boundary_crossed);
     }
 }
+
+#[test]
+fn unattended_owner_rejects_approvals_instead_of_waiting_for_them() {
+    // An Off agent's background owner has no terminal to approve an action.
+    let args = unattended_server_args(configured_args("workspace-write", "on-request", false));
+    let policy = ExpectedPolicy::from_server_args(&args).unwrap();
+    assert_eq!(
+        policy.tui_permission_args().unwrap(),
+        [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "never"
+        ]
+    );
+    // Only the approval policy changes; full access keeps its bypass form.
+    let full = unattended_server_args(configured_args("danger-full-access", "never", true));
+    assert_eq!(full, configured_args("danger-full-access", "never", true));
+    let read_only = unattended_server_args(configured_args("read-only", "on-request", false));
+    assert!(read_only
+        .windows(2)
+        .any(|pair| pair == ["-c", "sandbox_mode=\"read-only\""]));
+}

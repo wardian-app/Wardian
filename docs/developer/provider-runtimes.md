@@ -548,7 +548,11 @@ Shared local Codex launches capture effective policy once for their runtime
 generation. The ordinary TUI receives direct `--sandbox` and
 `--ask-for-approval` choices, or the equivalent bypass flag, before its first
 thread load. Cold background starts and resumes send the same captured policy
-as explicit per-thread parameters alongside model and reasoning effort.
+as explicit per-thread parameters alongside model and reasoning effort, except
+that an Off agent's background owner captures `never` for approval. Wardian
+never answers approval requests and no terminal is attached, so Codex rejects
+an action that needs approval instead of waiting for the delivery timeout. The
+sandbox is unchanged.
 Supported policies explicitly capture the stock `user` approval-review route.
 Both cold background requests carry that reviewer. The ordinary TUI has no
 direct reviewer override. Initial saved resumes therefore prepare the captured
