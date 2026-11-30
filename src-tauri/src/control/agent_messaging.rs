@@ -1980,6 +1980,12 @@ async fn dispatch_background_task(
     .await;
     delivery.and(information)?;
     if let Ok(result) = result {
+        super::headless_delivery::publish_headless_run_identity(
+            state,
+            &current,
+            result.provider_session_id.as_deref(),
+        )
+        .await;
         record_headless_message_response(state, &current, &claim.record.id, &result.response).await;
         let origin =
             claim
