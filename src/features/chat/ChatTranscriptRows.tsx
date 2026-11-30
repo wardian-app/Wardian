@@ -1,4 +1,4 @@
-import { Check, ChevronRight } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, LoaderCircle } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { AgentChatDetail, AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types";
@@ -153,6 +153,15 @@ export function ChatEventDetails({ events, load }: { events: AgentChatEvent[]; l
   </>;
 }
 
+/** A quiet chevron that continues a clipped body; its label is the tooltip and accessible name. */
+function BodyMoreButton({ busy, label, onClick }: { busy: boolean; label: string; onClick: () => void }) {
+  const Icon = busy ? LoaderCircle : ChevronDown;
+  return <button type="button" aria-label={label} title={label} disabled={busy} onClick={onClick}
+    className="chat-body-more -ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-neutral hover:bg-[var(--color-wardian-card-bg-muted)] hover:text-primary">
+    <Icon className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+  </button>;
+}
+
 function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDetailLoader }) {
   const unavailable = event.metadata.chat_body_unavailable === true;
   const initial = typeof event.metadata.chat_detail_ref === "string" ? event.metadata.chat_detail_ref : null;
@@ -210,7 +219,7 @@ function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDe
   };
   return <div className="px-3 py-1 text-xs text-muted-neutral">
     {opened && (text || !unavailable) ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-primary">{text || "Details are updating."}</pre> : null}
-    {next && load ? <button type="button" className="underline hover:text-primary" disabled={busy} onClick={() => void readMore()}>{busy ? "Loading details..." : text ? "Read more" : "Show full details"}</button>
+    {next && load ? <BodyMoreButton busy={busy} label={busy ? "Loading details..." : text ? "Read more" : "Show full details"} onClick={() => void readMore()} />
       : !unavailable && event.metadata.chat_body_pending === true ? <span>Details are updating.</span> : null}
     {unavailable ? <span role="status" className="ml-2">Saved details are unavailable.</span>
       : error ? <span role="status" className="ml-2">Details are updating. Retry when history is ready.</span> : null}

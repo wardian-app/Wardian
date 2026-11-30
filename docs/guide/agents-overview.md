@@ -118,7 +118,7 @@ interrupted without completion evidence shows **Incomplete** and retains its
 partial output. Replaced sources and privacy changes retract the old view.
 
 Codex custom `exec` calls appear as work steps even when their input is code
-rather than a shell command. Open **Show output** (or **Show full details** in
+rather than a shell command. Open **Show output** (or the chevron below the preview in
 legacy Work logs) on the step to inspect
 the original input alongside the tool's output.
 

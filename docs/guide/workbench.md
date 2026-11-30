@@ -206,8 +206,9 @@ recent messages; submitting a prompt also returns there.
 If an update cannot be confirmed, the current rows and older position remain
 visible with the existing **Retry Chat** action.
 
-Long messages and tool output start with a compact preview. **Show full
-details** opens the first chunk; **Read more** continues through the body.
+Long messages and tool output start with a compact preview. A small chevron
+below it (**Show full details**) opens the first chunk; the chevron that
+remains (**Read more**) continues through the body.
 Opened details retain a bounded text window, so reading a large payload does
 not keep its entire contents in the browser.
 
@@ -216,7 +217,7 @@ The event preview and older history remain available. Detail chunks already
 saved before the file disappeared remain readable.
 
 Tool edits retain compact patch or before/after previews and file-change
-summaries. A truncated input is labelled as a preview; **Show full details**
+summaries. A truncated input is labelled as a preview; its chevron
 opens the original tool arguments. Clear empties the desktop Chat view and
 rejects earlier reads and submission acknowledgements.
 
