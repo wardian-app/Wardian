@@ -679,6 +679,7 @@ OpenCode uses a Wardian habitat as the provider command root when projected cont
 - OpenCode reads `AGENTS.md` natively when it exists in the working tree.
 - Wardian writes a runtime config file to `<habitat>/.opencode/opencode.json` and points OpenCode at it through `OPENCODE_CONFIG` (plus `OPENCODE_CONFIG_DIR`).
 - That injected config adds extra `AGENTS.md` files from Wardian include roots to `instructions`.
+- OpenCode pre-allows its discovered skill directories as external directories, but checks a file's real path. Wardian's injected config therefore allows each managed skill's resolved directory; otherwise reading a junctioned skill's own reference files prompts, and a headless run rejects the read.
 - Skills from Wardian include roots are junctioned into the config dir's `skills/` folder. There is no `skills.paths` config key: OpenCode 1.4.3 dropped it, so Wardian omits any `skills` key entirely.
 
 This is how OpenCode sees Wardian-managed class and agent context without forcing those files into the user repository.
