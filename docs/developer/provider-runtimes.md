@@ -760,6 +760,8 @@ The interactive `regular` TUI stays attached to the PTY. Wardian tails the
 version 3 session JSONL for user messages, assistant stop reasons, tool calls,
 tool results, and definitive completion. Headless automations use `--mode json`;
 `agent_end`, not a transient assistant message, is the final automation boundary.
+A failed Pi turn reports Pi's own `errorMessage`, such as a model the account
+cannot use, instead of a generic missing-answer error.
 
 Startup readiness uses the current generation's visible terminal frame. The Pi
 footer may wrap or truncate a long workspace path; readiness still requires its

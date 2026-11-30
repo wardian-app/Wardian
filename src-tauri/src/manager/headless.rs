@@ -973,6 +973,7 @@ fn normalize_pi_headless_output(
 ) -> Result<serde_json::Value, String> {
     let mut session_id = None;
     let mut response = None;
+    let mut provider_error = None;
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|error| format!("Failed to parse Pi JSON event: {error}. Raw: {output}"))?;
@@ -995,12 +996,27 @@ fn normalize_pi_headless_output(
                 if is_assistant && is_complete {
                     response = pi_message_text(message).or(response);
                 }
+                // Pi ends a failed turn with an assistant message whose stop
+                // reason is `error`; its message is the only useful diagnosis.
+                if is_assistant
+                    && message.get("stopReason").and_then(|value| value.as_str()) == Some("error")
+                {
+                    provider_error = message
+                        .get("errorMessage")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                        .or(provider_error);
+                }
             }
             _ => {}
         }
     }
-    let response =
-        response.ok_or_else(|| "Pi completed without an assistant response".to_string())?;
+    let response = response.ok_or_else(|| match provider_error {
+        Some(error) => format!("Pi reported an error: {error}"),
+        None => "Pi completed without an assistant response".to_string(),
+    })?;
     if output_format == "json" {
         Ok(serde_json::json!({
             "session_id": session_id,
@@ -3978,6 +3994,27 @@ OTHER = 'keep'
         let normalized = normalize_pi_headless_output(output, "json").expect("Pi output");
         assert_eq!(normalized["session_id"], "pi-session");
         assert_eq!(normalized["response"], "Pi final answer");
+    }
+
+    #[test]
+    fn pi_headless_output_reports_the_provider_error_of_a_failed_turn() {
+        // Shape captured from Pi 0.84.2 when the model is not available to the account.
+        let output = concat!(
+            "{\"type\":\"session\",\"id\":\"pi-session\"}\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"Codex error: model is not supported\"}}\n",
+            "{\"type\":\"agent_end\",\"messages\":[]}\n",
+        );
+
+        let error = normalize_pi_headless_output(output, "json").expect_err("failed turn");
+        assert_eq!(
+            error,
+            "Pi reported an error: Codex error: model is not supported"
+        );
+        let silent = "{\"type\":\"session\",\"id\":\"pi-session\"}\n{\"type\":\"agent_end\",\"messages\":[]}\n";
+        assert_eq!(
+            normalize_pi_headless_output(silent, "json").expect_err("no answer"),
+            "Pi completed without an assistant response"
+        );
     }
 
     #[cfg(windows)]
