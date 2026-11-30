@@ -359,8 +359,18 @@ pub(crate) fn headless_provider_args(
             provider_args.push("--print".to_string());
             provider_args.push("--output-format".to_string());
             provider_args.push(output_format.to_string());
-            if let Some(resume_id) = resume_session.filter(|s| !s.trim().is_empty()) {
-                provider_args.push("--resume".to_string());
+            if let Some(resume_id) = resume_session.map(str::trim).filter(|s| !s.is_empty()) {
+                // Wardian assigns Claude's identity up front. An agent whose
+                // first input is headless has no transcript yet, and `--resume`
+                // fails with "No conversation found"; start that identity instead,
+                // as native delivery does.
+                let flag = if crate::delivery::native_broker::claude_session_file_exists(resume_id)
+                {
+                    "--resume"
+                } else {
+                    "--session-id"
+                };
+                provider_args.push(flag.to_string());
                 provider_args.push(resume_id.to_string());
             }
             provider_args.push(prompt.to_string());
@@ -3109,6 +3119,27 @@ mod tests {
 
         assert!(args.contains(&"--print".to_string()));
         assert!(!args.contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn claude_headless_starts_a_reserved_identity_that_has_no_transcript() {
+        let provider = crate::providers::ProviderFactory::resolve("claude").unwrap();
+        // A new random identity: Claude has never written its transcript.
+        let reserved = uuid::Uuid::new_v4().to_string();
+        let args = headless_provider_args(
+            "claude",
+            provider.as_ref(),
+            Path::new("D:/Development/Wardian"),
+            "task",
+            "json",
+            Some(&reserved),
+            None,
+        );
+
+        assert!(!args.contains(&"--resume".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--session-id" && pair[1] == reserved));
     }
 
     #[test]
