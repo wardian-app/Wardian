@@ -24,6 +24,12 @@ pub(crate) fn recover_after_owner_acquired() -> Result<(), String> {
         // excludes restore, including when the stores cannot be read/repaired.
         crate::manager::log_debug(&format!("[WARDIAN] legacy name recovery retained: {error}"));
     }
+    if let Err(error) = recovery::saved::reconcile_before_restore() {
+        crate::manager::log_debug(&format!(
+            "[WARDIAN] saved Codex registrations retained: {}",
+            error.code
+        ));
+    }
     Ok(())
 }
 

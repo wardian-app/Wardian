@@ -617,21 +617,29 @@ loaded. Lifecycle mutations report `spawn_outcome_unknown` for a
 quarantined spawn and identify the operation to inspect. Other unloaded
 saved agents report `agent_not_loaded`.
 
-For a Codex attempt that already reached live registration, the local desktop
-owner can finalize the durable metadata. Supply the exact operation, attempt,
-and configured model from the original operation evidence.
+For a Codex attempt that reached registration, the local desktop owner can
+finalize the durable metadata. Supply the exact operation, attempt, and
+configured model from the original operation evidence.
 
 ```bash
 wardian agent spawn-recover <operation-id> --expected-attempt <attempt-id> --expected-model <model> --action finalize-registered
 ```
 
-For a new finalization, the desktop must still own the same idle native
-runtime and have a matching saved roster, SQLite summary, and name claim. A
-restart keeps saved `outcome_unknown` rows out of automatic restore, so
-installing a build with this command cannot recover an already uncertain
-registration from its saved row. An exact retry of a completed finalization
-returns its audit receipt, including the confirmed model, even after a restart.
-The command preserves the original request and attempt evidence.
+A live finalization verifies the exact idle native runtime. For an ordinary
+Codex spawn left `outcome_unknown` after registration, the desktop can also
+finalize while the agent is off. This requires the unique saved roster entry,
+matching SQLite summary and name claim, a durable attachment recorded during
+that attempt, and the exact rollout in the original Codex projection. If shutdown
+withdrew the attachment, Wardian requires a completed turn near the end of that
+same rollout, after the unconfirmed result and before withdrawal. Bootstrap evidence alone leaves
+quarantine intact. The command leaves the provider stopped and makes the
+recovered agent available to `wardian agent restart`. Startup checks eligible
+saved registrations before
+normal roster restoration and retains quarantine when the proof is incomplete.
+
+An exact retry of a completed finalization returns its audit receipt,
+including the confirmed model. The original request, attempt and provider
+history are preserved.
 
 For a fully prepared Codex attempt interrupted before launch authorization,
 exclusive startup can record the pre-effect evidence required by

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod abandon;
+pub mod saved;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +54,7 @@ pub enum Response {
 
 pub enum Admission {
     Committed(Finalized),
-    NeedsLiveProof(Box<AgentSpawnPlan>),
+    NeedsRegistrationProof(Box<AgentSpawnPlan>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +118,8 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             accepted_at TEXT NOT NULL
         )",
     )?;
-    abandon::migrate(conn)
+    abandon::migrate(conn)?;
+    saved::migrate(conn)
 }
 
 /// Seal the exact preparation snapshot while the exclusive owner still sees
@@ -208,7 +210,7 @@ fn admit_with_conn(conn: &Connection, request: &Request) -> Result<Admission, Bl
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
     let admission = match read_receipt(&tx, request)? {
         Some(receipt) => Admission::Committed(receipt),
-        None => Admission::NeedsLiveProof(Box::new(read_plan(&tx, request)?)),
+        None => Admission::NeedsRegistrationProof(Box::new(read_plan_for(&tx, request, true)?)),
     };
     tx.commit()?;
     Ok(admission)
@@ -227,8 +229,13 @@ fn read_receipt(conn: &Connection, request: &Request) -> Result<Option<Finalized
     // its immutable planned agent ID even after the live agent is removed.
     let stored: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT a.original_attempt_id,a.confirmed_model,o.planned_agent_id
-             FROM agent_spawn_recovery_audit a
+            "WITH audits AS (
+                SELECT operation_id,original_attempt_id,confirmed_model FROM agent_spawn_recovery_audit WHERE operation_id=?1
+                UNION ALL
+                SELECT operation_id,original_attempt_id,confirmed_model FROM agent_spawn_saved_registration_audit WHERE operation_id=?1
+             )
+             SELECT a.original_attempt_id,a.confirmed_model,o.planned_agent_id
+             FROM audits a
              LEFT JOIN agent_spawn_operations o ON o.operation_id=a.operation_id
                AND o.attempt_id=a.original_attempt_id AND o.state='registered' AND o.provider='codex'
              WHERE a.operation_id=?1",
@@ -364,7 +371,11 @@ fn read_uncertain(
     Ok(plan)
 }
 
-fn read_plan(conn: &Connection, request: &Request) -> Result<AgentSpawnPlan, Blocker> {
+fn read_plan_for(
+    conn: &Connection,
+    request: &Request,
+    allow_off_summary: bool,
+) -> Result<AgentSpawnPlan, Blocker> {
     if request.action != Action::FinalizeRegistered {
         return Err(Blocker::new(
             "spawn_recovery_invalid_action",
@@ -379,12 +390,12 @@ fn read_plan(conn: &Connection, request: &Request) -> Result<AgentSpawnPlan, Blo
                 && row.provider.as_deref() == Some("codex")
                 && row.agent_class.as_deref() == Some(&plan.operation.class)
                 && row.workspace == plan.prepared_workspace
-                && !row.is_off
+                && (allow_off_summary || !row.is_off)
         })
     {
         return Err(Blocker::new(
             "spawn_recovery_summary_unverified",
-            "The prepared workspace and enabled SQLite agent identity do not agree.",
+            "The prepared workspace and SQLite agent identity do not agree.",
         ));
     }
     if plan.request.model.as_deref() != Some(&request.expected_model) {
@@ -589,20 +600,7 @@ pub fn finalize_registered(
             "The current registration has no native Codex session.",
         )
     })?;
-    crate::conversation_lease::inspect_leases_locked(|leases| {
-        if crate::conversation_lease::find_active_conflict(
-            leases,
-            &plan.operation.agent_id,
-            session,
-            &chrono::Utc::now().to_rfc3339(),
-        )
-        .is_some()
-        {
-            return Err(Blocker::new(
-                "spawn_recovery_lease_conflict",
-                "A persisted conversation owner conflicts with this recovery.",
-            ));
-        }
+    with_unowned_session(&plan.operation.agent_id, session, || {
         crate::db::get_db_conn(|conn| {
             Ok(finalize_with_conn(
                 conn,
@@ -614,6 +612,29 @@ pub fn finalize_registered(
             ))
         })
         .map_err(|_| storage_unavailable())?
+    })
+}
+
+fn with_unowned_session<T>(
+    agent_id: &str,
+    session: &str,
+    finalize: impl FnOnce() -> Result<T, Blocker>,
+) -> Result<T, Blocker> {
+    crate::conversation_lease::inspect_leases_locked(|leases| {
+        if crate::conversation_lease::find_active_conflict(
+            leases,
+            agent_id,
+            session,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .is_some()
+        {
+            return Err(Blocker::new(
+                "spawn_recovery_lease_conflict",
+                "A persisted conversation owner conflicts with this recovery.",
+            ));
+        }
+        finalize()
     })
     .map_err(|_| {
         Blocker::new(
@@ -635,7 +656,7 @@ fn finalize_with_conn(
     if let Some(receipt) = read_receipt(&tx, request)? {
         return Ok(receipt);
     }
-    let current = read_plan(&tx, request)?;
+    let current = read_plan_for(&tx, request, false)?;
     if current != *expected {
         return Err(Blocker::new(
             "spawn_recovery_intent_changed",
@@ -688,26 +709,13 @@ fn finalize_with_conn(
         ));
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let changed = tx.execute(
-        "UPDATE agent_spawn_operations SET state='registered', updated_at=?3, error_code=NULL, error_message=NULL
-         WHERE operation_id=?1 AND attempt_id=?2 AND state='outcome_unknown'",
-        params![request.operation_id, request.expected_attempt_id, now],
+    commit_registered_claim(
+        &tx,
+        request,
+        &operation.agent_id,
+        &operation.agent_name,
+        &now,
     )?;
-    let promoted = tx.execute(
-        "UPDATE agent_name_claims SET owner_kind='agent', owner_id=?2
-         WHERE session_name=?1 AND owner_kind='operation' AND owner_id=?3",
-        params![
-            operation.agent_name,
-            operation.agent_id,
-            request.operation_id
-        ],
-    )?;
-    if changed != 1 || promoted != 1 {
-        return Err(Blocker::new(
-            "spawn_recovery_claim_changed",
-            "The operation or exact name claim changed before finalization.",
-        ));
-    }
     tx.execute(
         "INSERT INTO agent_spawn_recovery_audit VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
@@ -725,6 +733,32 @@ fn finalize_with_conn(
     let receipt = read_receipt(&tx, request)?.ok_or_else(storage_unavailable)?;
     tx.commit()?;
     Ok(receipt)
+}
+
+fn commit_registered_claim(
+    tx: &Transaction<'_>,
+    request: &Request,
+    agent_id: &str,
+    agent_name: &str,
+    now: &str,
+) -> Result<(), Blocker> {
+    let changed = tx.execute(
+        "UPDATE agent_spawn_operations SET state='registered', updated_at=?3, error_code=NULL, error_message=NULL
+         WHERE operation_id=?1 AND attempt_id=?2 AND state='outcome_unknown'",
+        params![request.operation_id, request.expected_attempt_id, now],
+    )?;
+    let promoted = tx.execute(
+        "UPDATE agent_name_claims SET owner_kind='agent', owner_id=?2
+         WHERE session_name=?1 AND owner_kind='operation' AND owner_id=?3",
+        params![agent_name, agent_id, request.operation_id],
+    )?;
+    if changed != 1 || promoted != 1 {
+        return Err(Blocker::new(
+            "spawn_recovery_claim_changed",
+            "The operation or exact name claim changed before finalization.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
