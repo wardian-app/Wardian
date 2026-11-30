@@ -1,14 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dispatchQueueNotification, playQueueNotificationSound } from "./queueNotifications";
+import { DEFAULT_QUEUE_PREFERENCES } from "./queueFilters";
 import type { QueuePreferences } from "../../types";
 
 const actionPreferences: QueuePreferences = {
-  visible_event_types: {
-    action_needed: true,
-    agent_completed: true,
-    automation_completed: true,
-    automation_failed: true,
-  },
+  visible_event_types: DEFAULT_QUEUE_PREFERENCES.visible_event_types,
+  unread_only: false,
   desktop_notifications: {
     action_needed: true,
     agent_completed: false,

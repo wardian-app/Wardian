@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { InboxView } from "./InboxView";
 import { useQueueStore } from "../store/useQueueStore";
 import { normalizeQueuePreferences } from "../features/queue/queueFilters";
+import { useAgentNameStore } from "../features/agents/useAgentNameStore";
 
 vi.mocked(invoke).mockResolvedValue([]);
 
@@ -367,6 +368,64 @@ describe("InboxView", () => {
     expect(preferences.visible_event_types.agent_completed).toBe(false);
     expect(screen.queryByText("Hidden Agent")).not.toBeInTheDocument();
     expect(screen.getByText("Visible Agent")).toBeInTheDocument();
+  });
+
+  describe("filtering every event kind", () => {
+    const items = () => [
+      { id: "approval", type: "approval_request" as const, timestamp: 5, read: false, notification_title: "Deploy approval", agent_session_id: "agent-a", summary: "Ship it?", approval_choices: ["Yes"], inbox_notification_id: "n1", notification_status: "awaiting_reply" as const },
+      { id: "update", type: "agent_update" as const, timestamp: 4, read: true, notification_title: "Migration update", agent_session_id: "agent-b", summary: "Halfway there.", inbox_notification_id: "n2", notification_status: "completed" as const },
+      { id: "ended", type: "agent_turn_ended" as const, timestamp: 3, read: true, agent_name: "Turn Agent", summary: "Stopped." },
+      { id: "failed", type: "automation_completed" as const, status: "failed" as const, timestamp: 2, read: false, automation_name: "Nightly Release", error: "Signing key expired" },
+    ];
+
+    it("lists every category with its count and hides approvals on request", () => {
+      useQueueStore.setState({ items: items() });
+      render(<InboxView />);
+      fireEvent.click(screen.getByRole("button", { name: /filter inbox events/i }));
+      for (const label of ["Show action required", "Show approvals", "Show agent completions", "Show claude turns ended",
+        "Show agent updates", "Show automation completions", "Show automation failures"]) {
+        expect(screen.getByLabelText(label)).toBeChecked();
+      }
+      fireEvent.click(screen.getByLabelText("Show approvals"));
+      expect(screen.queryByText("Deploy approval")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /filter inbox events/i })).toHaveTextContent("Filter: 6 of 7");
+      // The pending approval is unread, so its absence is announced with a way back.
+      expect(screen.getByRole("status")).toHaveTextContent("1 unread item is hidden by filters.");
+      fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+      expect(screen.getByText("Deploy approval")).toBeInTheDocument();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
+
+    it("shows only unread items", () => {
+      useQueueStore.setState({ items: items() });
+      render(<InboxView />);
+      fireEvent.click(screen.getByRole("button", { name: /filter inbox events/i }));
+      fireEvent.click(screen.getByLabelText("Unread only"));
+      expect(screen.getByRole("button", { name: /filter inbox events/i })).toHaveTextContent("Filter: Unread");
+      expect(screen.getByText("Deploy approval")).toBeInTheDocument();
+      expect(screen.getByText("Nightly Release")).toBeInTheDocument();
+      expect(screen.queryByText("Migration update")).not.toBeInTheDocument();
+      expect(screen.queryByText("Turn Agent")).not.toBeInTheDocument();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
+
+    it("searches titles, text and the sending agent's name", () => {
+      useAgentNameStore.setState({ names: { "agent-b": "Migrator" } });
+      useQueueStore.setState({ items: items() });
+      render(<InboxView />);
+      const search = screen.getByRole("searchbox", { name: "Search Inbox" });
+      fireEvent.change(search, { target: { value: "signing" } });
+      expect(screen.getByText("Nightly Release")).toBeInTheDocument();
+      expect(screen.queryByText("Deploy approval")).not.toBeInTheDocument();
+      fireEvent.change(search, { target: { value: "migrator" } });
+      expect(screen.getByText("Migration update")).toBeInTheDocument();
+      expect(screen.queryByText("Nightly Release")).not.toBeInTheDocument();
+      fireEvent.change(search, { target: { value: "nothing matches" } });
+      expect(screen.getByText("No matching Inbox items.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Show all events" }));
+      expect(search).toHaveValue("");
+      expect(screen.getByText("Turn Agent")).toBeInTheDocument();
+    });
   });
 
   it("places the unread indicator near the card top-left", () => {

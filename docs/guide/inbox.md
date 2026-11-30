@@ -37,14 +37,22 @@ newest 20 cards and load up to 20 older cards as you scroll near the end of the
 list or select **Load older items**. This only limits what is mounted on screen;
 it does not discard Inbox history or change filters, read state, or triage actions.
 
-Use the **Filter** dropdown to choose visible event types:
+Use the **Filter** dropdown to choose which items appear. Every Inbox item
+belongs to exactly one category, and each shows how many items it holds:
 
-- Action needed
-- Agent completions
-- Automation completions
-- Automation failures
+- **Needs you**: Action required, Approvals
+- **Agents**: Agent completions, Claude turns ended, Agent updates
+- **Automations**: Automation completions, Automation failures
 
-Inbox preferences persist under the active Wardian home.
+Select **Unread only** to hide items you have already read. Type in the search
+field to match every word against an item's title, agent or automation name,
+summary, and error. When filters or a search hide unread items, Inbox says how
+many and offers **Show all**, so a pending approval is never silently hidden.
+
+Filter choices persist under the active Wardian home; the search does not. If
+you hid agent completions before Claude turns had their own category, turn-ended
+notices stay hidden too. Desktop and sound alerts are set separately in
+**Settings > Inbox**.
 
 ## Triage Actions
 
@@ -68,7 +76,7 @@ the agent session before taking any further action; Wardian does not resend a
 potentially consequential response automatically, and the item cannot be
 dismissed while its recovery state is unresolved.
 
-The mobile Inbox includes the same triage actions: choose an event filter, tap
+The mobile Inbox includes the same triage actions: choose one of the same filter categories, tap
 an item to acknowledge it, mark all eligible items read, clear reviewed legacy
 items, or dismiss an individual legacy item. Agent action choices and pending
 approval choices remain available on their cards. Use **Open agent** to jump to

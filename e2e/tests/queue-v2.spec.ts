@@ -265,6 +265,13 @@ test.describe("Inbox", () => {
 
     await page.getByRole("button", { name: "Filter Inbox events" }).click();
     await expect(page.getByLabel("Show agent completions")).toBeChecked();
+    await expect(page.getByLabel("Show approvals")).toBeChecked();
+    await expect(page.getByLabel("Show agent updates")).toBeChecked();
+    if (process.env.WARDIAN_INBOX_FILTER_SCREENSHOT) {
+      await page
+        .locator('[data-testid="surface-panel"][data-surface-type="inbox"]')
+        .screenshot({ path: process.env.WARDIAN_INBOX_FILTER_SCREENSHOT, animations: "disabled" });
+    }
     await page.getByLabel("Show agent completions").uncheck();
     await expect(page.getByText("Finished the test summary.")).toBeHidden();
 
