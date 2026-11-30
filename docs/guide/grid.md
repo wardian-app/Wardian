@@ -45,9 +45,9 @@ Messages that Wardian delivers to an agent from another agent appear as **Messag
 
 Each turn shows your message, one collapsed **Worked · N steps** line, and the
 agent's answer. Long answers and prompts load in full; narration inside the
-work summary, and every long message in Remote, keeps a **Show full details** control. Open that line to see the turn's steps and narration. Work logs
+work summary, and every long message in Remote, ends with a small chevron (**Show full details**) that reads the rest. Open that line to see the turn's steps and narration. Work logs
 inside it show tool names and short descriptions; expand one to inspect each
-item, then use **Show output** or that item's **Show full details** to read its
+item, then use **Show output** or that item's chevron to read its
 output. Collapsing the work log hides its details. Structured tool output
 stays inside the item instead of becoming the work-log title.
 

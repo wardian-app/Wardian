@@ -24,7 +24,7 @@ describe("committed turns", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Show output" })[0]);
     await waitFor(() => expect(screen.getByText(/"valid": true/)).toBeVisible());
     expect(load).toHaveBeenCalledExactlyOnceWith("step:read");
-    expect(screen.queryByText("Show full details")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Show full details" })).toBeNull();
     view.rerender(<ChatTranscriptRow {...props} row={{ ...row }} onLoadStepDetail={load} />);
     expect(screen.getByRole("button", { name: /Worked.*2 steps/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("button", { name: "Hide output" })).toHaveAttribute("aria-expanded", "true");

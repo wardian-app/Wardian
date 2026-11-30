@@ -32,7 +32,11 @@ describe("full message text", () => {
     render(row(clipped("answer", "Preview of a long answer"), load));
     await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
     expect(screen.getByText("Preview of a long answer")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Show full details" })).toBeVisible();
+    const more = screen.getByRole("button", { name: "Show full details" });
+    expect(more).toBeVisible();
+    // The control is a quiet icon: its label is a tooltip, not text in the transcript.
+    expect(more).toHaveTextContent(/^$/);
+    expect(more).toHaveAttribute("title", "Show full details");
   });
 
   it("shows a clipped pasted prompt in full without its paste tags", async () => {
