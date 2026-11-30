@@ -170,6 +170,9 @@ pub(super) async fn dispatch(
                 }
             }
             .map_err(|error| ControlError::coded(error.code, error.message))?;
+            if matches!(recovered, Response::Finalized(_)) {
+                let _ = app.emit("agents-updated", ());
+            }
             ok_json(&recovered)
         }
 

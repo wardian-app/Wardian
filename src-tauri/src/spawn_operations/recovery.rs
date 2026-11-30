@@ -10,6 +10,7 @@ use wardian_core::agent_spawn::recovery::{
 use wardian_core::models::{AgentConfig, TerminalRuntimeState};
 
 pub(crate) mod abandon;
+pub(crate) mod saved;
 
 #[cfg(test)]
 mod tests;
@@ -23,7 +24,7 @@ pub(crate) async fn recover(state: &AppState, request: Request) -> Result<Finali
         .map_err(|_| evidence_unavailable())??;
     let plan = match admission {
         Admission::Committed(receipt) => return Ok(receipt),
-        Admission::NeedsLiveProof(plan) => plan,
+        Admission::NeedsRegistrationProof(plan) => plan,
     };
     let agent_id = &plan.operation.agent_id;
     let native_id = plan
@@ -64,6 +65,11 @@ pub(crate) async fn recover(state: &AppState, request: Request) -> Result<Finali
     })
     .await
     .map_err(|_| evidence_unavailable())??;
+    if plan.operation.error_code.as_deref() == Some("launch_outcome_unconfirmed")
+        && saved::runtime_is_off(state, agent_id).await
+    {
+        return saved::recover_off(state, request, saved, agent_id, lifecycle, roster).await;
+    }
     let (config, runtime) = live_registration(state, agent_id, native_id).await?;
     if config.model.as_deref() != Some(&request.expected_model) {
         return Err(Blocker::new(

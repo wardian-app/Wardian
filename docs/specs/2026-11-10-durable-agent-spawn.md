@@ -130,6 +130,22 @@ check the ledger. Queued, preparing, launching, and unknown planned Wardian
 IDs are excluded. A registered ledger row does not create a roster entry if the
 saved roster is absent or incompatible.
 
+Before checking restore exclusion, exclusive startup can finalize an ordinary
+Codex `launch_outcome_unconfirmed` attempt from durable attachment evidence.
+The unique saved identity and SQLite summary must match the prepared attempt,
+which must still own its name claim. The matching native binding must have been
+recorded during that attempt, and the exact rollout must exist in its captured
+projection. An orderly shutdown can overwrite the binding with a later
+withdrawal. That case requires a completed turn on the exact rollout between
+the unconfirmed result and withdrawal. A replacement journal or conflicting
+conversation lease retains quarantine. The same proof is accepted by
+`finalize-registered` for an off
+agent. It commits metadata and a distinct historical-attachment audit without
+claiming a current runtime generation. Manual finalization makes a skipped
+agent addressable while leaving it off. Startup proceeds through ordinary
+restore after finalization. Guarded launches retain their separate lease and
+live-activation requirements.
+
 An explicit Codex abandonment can resolve an unknown attempt without launching
 another one. It binds the operator confirmation and the provider-store check to
 the operation, current attempt and exact native session. If the session ID was

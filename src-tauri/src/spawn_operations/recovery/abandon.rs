@@ -5,7 +5,7 @@ use crate::utils::codex_home;
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use wardian_core::agent_spawn::recovery::{
     abandon::{self, Admission, Plan, Receipt, Request},
     Blocker,
@@ -39,13 +39,27 @@ fn check_provider_authorities(home: &Path, plan: &Plan) -> Result<(), Blocker> {
         // Admission already verified the exclusive-startup pre-effect witness.
         return Ok(());
     };
+    let upstream = captured_upstream(home, &plan.launch_context)?;
+    check_provider_home(&upstream, None, native)?;
+    let agent_id = &plan.spawn.operation.agent_id;
+    if let Some(projected) =
+        codex_home::resolve_prepared_profile(home, agent_id).map_err(|_| unverified())?
+    {
+        if projected != upstream {
+            check_provider_home(&projected, Some(&upstream), native)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read only the original storage authority, without selecting today's CODEX_HOME.
+pub(super) fn captured_upstream(home: &Path, context: &str) -> Result<PathBuf, Blocker> {
     #[derive(Deserialize)]
     struct StorageAuthority {
         wardian_home: std::path::PathBuf,
         upstream: codex_home::UpstreamHome,
     }
-    let authority: StorageAuthority =
-        serde_json::from_str(&plan.launch_context).map_err(|_| unverified())?;
+    let authority: StorageAuthority = serde_json::from_str(context).map_err(|_| unverified())?;
     if authority.wardian_home != fs::canonicalize(home).map_err(|_| unverified())?
         || !authority.upstream.path.is_absolute()
     {
@@ -60,16 +74,7 @@ fn check_provider_authorities(home: &Path, plan: &Plan) -> Result<(), Blocker> {
     if authority.upstream.explicit && upstream != authority.upstream.path {
         return Err(unverified());
     }
-    check_provider_home(&upstream, None, native)?;
-    let agent_id = &plan.spawn.operation.agent_id;
-    if let Some(projected) =
-        codex_home::resolve_prepared_profile(home, agent_id).map_err(|_| unverified())?
-    {
-        if projected != upstream {
-            check_provider_home(&projected, Some(&upstream), native)?;
-        }
-    }
-    Ok(())
+    Ok(upstream)
 }
 
 async fn abandon_with(
@@ -308,17 +313,15 @@ fn scan_rollouts(
     native_id: &str,
     remaining: &mut usize,
 ) -> Result<(), Blocker> {
-    let Some(entries) = read_dir(path)? else {
-        return Ok(());
-    };
-    for entry in entries {
-        consume(remaining)?;
-        let entry = entry.map_err(|_| unverified())?;
-        let metadata = fs::symlink_metadata(entry.path()).map_err(|_| unverified())?;
-        if let Some(stem) = entry.file_name().to_str().and_then(|name| {
-            name.strip_prefix("rollout-")
-                .and_then(|name| name.strip_suffix(".jsonl"))
-        }) {
+    visit_rollouts(path, directories, remaining, &mut |path, _| {
+        if let Some(stem) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                name.strip_prefix("rollout-")
+                    .and_then(|name| name.strip_suffix(".jsonl"))
+            })
+        {
             if stem
                 .split('_')
                 .next()
@@ -328,15 +331,68 @@ fn scan_rollouts(
                 return Err(abandon::provider_effect());
             }
         }
+        Ok(false)
+    })
+    .map(drop)
+}
+
+/// Find positive rollout evidence in the validated live projection. Nested
+/// links are never followed. The ordinary reader verifies the filename and header.
+pub(super) fn find_qualified_rollout(
+    profile: &Path,
+    upstream: &Path,
+    native_id: &str,
+    budget: &mut usize,
+    mut qualifies: impl FnMut(File) -> bool,
+) -> Result<bool, Blocker> {
+    for (name, depth) in [("sessions", 3), ("archived_sessions", 0)] {
+        let mut root = profile.join(name);
+        if fs::symlink_metadata(&root)
+            .is_ok_and(|metadata| crate::utils::fs::is_directory_link(&metadata))
+        {
+            let target = upstream.join(name);
+            if !crate::utils::fs::projected_link_matches_target(&root, &target) {
+                return Err(unverified());
+            }
+            root = target;
+        }
+        if visit_rollouts(&root, depth, budget, &mut |path, metadata| {
+            Ok(metadata.is_file()
+                && !crate::utils::fs::is_directory_link(metadata)
+                && crate::manager::codex::open_matching_codex_rollout(path, native_id)
+                    .is_some_and(&mut qualifies))
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn visit_rollouts(
+    path: &Path,
+    directories: usize,
+    budget: &mut usize,
+    visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<bool, Blocker>,
+) -> Result<bool, Blocker> {
+    let Some(entries) = read_dir(path)? else {
+        return Ok(false);
+    };
+    for entry in entries {
+        consume(budget)?;
+        let path = entry.map_err(|_| unverified())?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|_| unverified())?;
+        if visit(&path, &metadata)? {
+            return Ok(true);
+        }
         if crate::utils::fs::is_directory_link(&metadata) || (metadata.is_dir() && directories == 0)
         {
             return Err(unverified());
         }
-        if metadata.is_dir() {
-            scan_rollouts(&entry.path(), directories - 1, native_id, remaining)?;
+        if metadata.is_dir() && visit_rollouts(&path, directories - 1, budget, visit)? {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn check_thread_database(path: &Path, native_id: &str) -> Result<(), Blocker> {

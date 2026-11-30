@@ -57,6 +57,9 @@ fn preparing_operation(home: &TestWardianHome, name: &str, arm_fence: bool) -> (
     )
 }
 
+#[path = "saved_registration_tests.rs"]
+mod saved_registration;
+
 #[tokio::test]
 async fn uncertain_spawn_status_and_wait_expose_the_same_exact_attempt() {
     let home = TestWardianHome::new_async().await;
@@ -1294,7 +1297,8 @@ mod registered {
         );
         wardian_core::conversation_lease::save_leases(&[]).unwrap();
 
-        let Admission::NeedsLiveProof(plan) = recovery::admit_recovery(&fixture.request).unwrap()
+        let Admission::NeedsRegistrationProof(plan) =
+            recovery::admit_recovery(&fixture.request).unwrap()
         else {
             panic!("a still uncertain operation requires live proof");
         };
