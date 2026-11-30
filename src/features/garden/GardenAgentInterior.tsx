@@ -3,7 +3,13 @@ import type { AgentConfig } from "../../types";
 import { normalizeAgentConfig } from "../agents/configUtils";
 import type { GardenEntityRef } from "./garden.types";
 import type { GardenAutomationInput } from "./gardenProjection";
-import type { GardenSkillGlyph } from "./skillGlyphs";
+import {
+  mineralSkillColor,
+  SKILL_CONVERGENCE_LAYOUT,
+  SKILL_DENSE_THRESHOLD,
+  type GardenSkillGlyph,
+} from "./skillGlyphs";
+import { useGardenTheme } from "./useGardenTheme";
 import { normalizeEntityPath } from "./entityRef";
 import { agentMonogram } from "./agentMonogram";
 import { GardenMemoryMaintenance } from "./GardenMemoryMaintenance";
@@ -30,7 +36,13 @@ export interface GardenAgentInteriorProps {
 function Region({ name, regionKey = name.toLowerCase().replace(/ /g, "-"), heading = true, children, action, count }: { name: string; regionKey?: string; heading?: boolean; children: ReactNode; action?: ReactNode; count?: number }) {
   const id = useId();
   return <section className={`garden-agent-interior-region garden-agent-interior-${regionKey}`} aria-labelledby={heading ? id : undefined} aria-label={heading ? undefined : name}>
-    {heading && <h3 id={id}>{name}{count !== undefined && <span className="garden-region-count" aria-hidden="true">{count}</span>}</h3>}
+    {heading && <div className="garden-agent-interior-region-header">
+      <div className="garden-agent-interior-region-title-group">
+        <span className="garden-agent-interior-region-dot" aria-hidden="true" />
+        <h3 id={id}>{name}</h3>
+      </div>
+      {count !== undefined && <span className="garden-region-count" aria-hidden="true">{count}</span>}
+    </div>}
     <div className="garden-agent-interior-scroll" tabIndex={0} aria-label={`${name} contents`}>{children}</div>
     {action && <div className="garden-agent-interior-primary-action">{action}</div>}
   </section>;
@@ -143,7 +155,10 @@ export function GardenAgentInterior({ agent, status, crown, automations, selecte
   const providerConfig = (normalizedConfig.provider_config ?? {}) as Record<string, unknown>;
   const workspace = agent.git_worktree_folder || agent.folder;
   const workspaceId = normalizeEntityPath(workspace);
+  const theme = useGardenTheme();
   const routines = automations.filter((automation) => automation.agentIds?.includes(agent.session_id));
+  const skillDensityClass = crown.length > SKILL_DENSE_THRESHOLD ? "is-dense" : "is-sparse";
+  const memoryDensityClass = (contents.memories.data?.length ?? 0) > 12 ? "is-dense" : "is-sparse";
 
   const record = (ref: GardenEntityRef, title: string, detail?: ReactNode, glyph?: GardenSkillGlyph, mark?: ReactNode) => <div className={`garden-agent-interior-record garden-object-${ref.kind}${glyph ? " garden-agent-interior-skill" : ""}`} key={`${ref.kind}:${ref.id}`}>
     <button type="button" data-garden-ref={`${ref.kind}:${ref.id}`} className="garden-agent-interior-select" aria-label={typeof detail === "string" ? `${title} ${detail}` : undefined} title={typeof detail === "string" ? `${title} · ${detail}` : title} aria-pressed={selectedKey === `${ref.kind}:${ref.id}`} onClick={() => onSelect(ref)} onDoubleClick={(event) => { event.stopPropagation(); onEnter(ref); }}
@@ -151,7 +166,7 @@ export function GardenAgentInterior({ agent, status, crown, automations, selecte
         if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); onEnter(ref); }
         if (event.key === " ") event.stopPropagation();
       }}>
-      {glyph && <i className="garden-agent-interior-glyph" aria-hidden="true" style={{ "--garden-skill-hue": glyph.hue } as CSSProperties}><b>{glyph.monogram}</b></i>}
+      {glyph && <i className="garden-agent-interior-glyph" aria-hidden="true" data-provenance={glyph.provenance} data-copied={glyph.copied ? "true" : undefined} style={{ "--garden-skill-hue": glyph.hue, "--garden-skill-color": mineralSkillColor(glyph.hue, theme.isDark) } as CSSProperties}><b>{glyph.monogram}</b></i>}
       {!glyph && ref.kind !== "identity" && <i className={`garden-object-mark garden-object-mark-${ref.kind}`} aria-hidden="true">{mark ?? (ref.kind === "memory"
         ? <svg viewBox="0 0 34 26" focusable="false"><path d="M3 19C3 8 14 3 30 3C30 16 21 23 8 23C5 23 3 22 3 19Z" /><path className="garden-memory-vein" d="M8 19L25 8" /></svg>
         : ref.kind === "agent" ? agentMonogram(title) : ref.kind === "workspace" ? "⌁" : "")}</i>}
@@ -160,10 +175,17 @@ export function GardenAgentInterior({ agent, status, crown, automations, selecte
   </div>;
 
   return <div className="garden-agent-interior" onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
+    <div className="garden-agent-reticle" aria-hidden="true" />
+    <svg className="garden-agent-conduits" viewBox="0 0 900 900" aria-hidden="true">
+      <line x1="324" y1="272" x2="306" y2="272" stroke="var(--color-garden-heather)" strokeWidth="1.2" strokeDasharray="3 3" strokeOpacity="0.45" />
+      <line x1="324" y1="524" x2="306" y2="524" stroke="var(--color-garden-slate)" strokeWidth="1.2" strokeDasharray="3 3" strokeOpacity="0.45" />
+      <line x1="576" y1="405" x2="594" y2="405" stroke="var(--color-garden-ochre)" strokeWidth="1.2" strokeDasharray="3 3" strokeOpacity="0.45" />
+      <line x1="450" y1="648" x2="450" y2="666" stroke="var(--color-garden-verdigris)" strokeWidth="1.2" strokeDasharray="3 3" strokeOpacity="0.45" />
+    </svg>
     <Region name="Identity" action={<button type="button" className="garden-agent-interior-action" onClick={() => onOpenAgent(agent.session_id)}>Open agent session</button>}>
       <div className="garden-agent-interior-sigil" aria-hidden="true">{agentMonogram(agent.session_name)}</div>
       {record({ kind: "identity", id: agent.session_id }, agent.session_name,
-        <>{agent.agent_class} · {agent.provider || "Provider unspecified"}{agent.model ? ` · ${agent.model}` : ""}<br />{status}</>)}
+        <>{agent.agent_class} · {agent.provider || "Provider unspecified"}{agent.model ? ` · ${agent.model}` : ""}<br /><span className="garden-identity-status-pill"><i aria-hidden="true" />{status}</span></>)}
       <details className="garden-agent-interior-disclosure">
       <summary>Configured permissions</summary>
       {agent.description && <p>{agent.description}</p>}
@@ -172,7 +194,14 @@ export function GardenAgentInterior({ agent, status, crown, automations, selecte
       </details>
     </Region>
     <Region name="Skills" regionKey="capabilities" count={crown.length}>
-      <div className="garden-object-grid garden-skill-objects">{crown.length ? crown.map((skill) => record({ kind: "skill", id: skill.entryRef }, skill.label,
+      <div
+        className={`garden-object-grid garden-skill-objects ${skillDensityClass}`}
+        style={{
+          "--skill-row-sparse-h": `${SKILL_CONVERGENCE_LAYOUT.sparseRowHeightPx}px`,
+          "--skill-row-dense-h": `${SKILL_CONVERGENCE_LAYOUT.denseRowHeightPx}px`,
+          "--skill-glyph-size": `${SKILL_CONVERGENCE_LAYOUT.glyphSizePx}px`,
+        } as CSSProperties}
+      >{crown.length ? crown.map((skill) => record({ kind: "skill", id: skill.entryRef }, skill.label,
         `${skill.provenance === "class" ? "Class-inherited" : skill.provenance === "global" ? "Global" : "Direct"} · ${skill.copied ? "Copied; does not sync" : "Linked"}`, skill))
         : <p>No deployed skills in this projection.</p>}</div>
     </Region>
@@ -188,9 +217,11 @@ export function GardenAgentInterior({ agent, status, crown, automations, selecte
         {([false, true] as const).map((workspaceBound) => {
           const records = contents.memories.data?.filter((memory) => memory.kind === kind && (memory.workspace !== null) === workspaceBound) ?? [];
           return records.length > 0 && <div key={String(workspaceBound)} className="garden-agent-interior-scope">
-            <h5>{workspaceBound ? "Workspace-bound" : "Agent-wide"}</h5>
-            <span className="garden-collection-count garden-memory-scope-count">{records.length} {records.length === 1 ? "memory" : "memories"}</span>
-            <div className="garden-object-grid garden-memory-objects">{records.map((memory) =>
+            <div className="garden-scope-header">
+              <h5>{workspaceBound ? "Workspace-bound" : "Agent-wide"}</h5>
+              <span className="garden-collection-count garden-memory-scope-count">{records.length} {records.length === 1 ? "memory" : "memories"}</span>
+            </div>
+            <div className={`garden-object-grid garden-memory-objects ${memoryDensityClass}`}>{records.map((memory) =>
               record({ kind: "memory", id: memory.memory_id }, memory.text, `Revision ${memory.revision}`)
             )}</div>
           </div>;

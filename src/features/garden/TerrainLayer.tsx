@@ -140,9 +140,8 @@ const TerrainCellShape: React.FC<{
 }> = ({ cell, labelVisible, scale, theme, paint, selected, highlighted, onSelectPath, onOpenPath }) => {
   const { rect } = cell;
   const fill = cell.depth === 0 ? theme.ground : cell.isDir ? theme.groundDir : theme.groundFile;
-  // Crisp material edges remain screen-sized while the authored footprint is fixed.
-  const cornerRadius = Math.min(Math.min(rect.width, rect.height) * .08, (cell.isDir ? 8 : 3) / scale);
-  const showLabel = labelVisible && terrainLabel(cell, scale) !== null;
+    const cornerRadius = Math.min(Math.min(rect.width, rect.height) * .08, (cell.isDir ? 7 : 4) / scale);
+    const showLabel = labelVisible && terrainLabel(cell, scale) !== null;
 
   return (
     <>
@@ -181,23 +180,38 @@ const TerrainCellShape: React.FC<{
         // `attributed` strokes solid and `inferred` dashed: the change-review
         // spec makes that discriminant load-bearing, and a visual difference is
         // read where a badge in a tooltip is not.
-        <Rect
-          x={rect.x}
-          y={rect.y}
-          width={rect.width}
-          height={rect.height}
-          fill={theme.change[paint.kind]}
-          // A folder whose children are drawn has already said this in more
-          // detail; painting both at full strength would stack two washes and
-          // put depth in the channel that carries churn.
-          opacity={changeAlpha(paint, cell.isDir && !cell.truncated)}
-          stroke={theme.change[paint.kind]}
-          strokeWidth={cell.depth === 0 ? 1.5 : 0.75}
-          dash={paint.evidence === "inferred" ? [4, 3] : undefined}
-          cornerRadius={cornerRadius}
-          perfectDrawEnabled={false}
-          listening={false}
-        />
+        <>
+          <Rect
+            x={rect.x}
+            y={rect.y}
+            width={rect.width}
+            height={rect.height}
+            fill={theme.change[paint.kind]}
+            // A folder whose children are drawn has already said this in more
+            // detail; painting both at full strength would stack two washes and
+            // put depth in the channel that carries churn.
+            opacity={changeAlpha(paint, cell.isDir && !cell.truncated)}
+            stroke={theme.change[paint.kind]}
+            strokeWidth={(cell.depth === 0 ? 1.35 : 0.85) / scale}
+            dash={paint.evidence === "inferred" ? [4 / scale, 3 / scale] : undefined}
+            cornerRadius={cornerRadius}
+            perfectDrawEnabled={false}
+            listening={false}
+          />
+          {rect.height * scale >= 16 && (
+            <Rect
+              x={rect.x + 1 / scale}
+              y={rect.y + Math.min(4 / scale, rect.height * 0.15)}
+              width={Math.min(3 / scale, rect.width * 0.08)}
+              height={Math.max(0, rect.height - Math.min(8 / scale, rect.height * 0.3))}
+              fill={theme.change[paint.kind]}
+              opacity={paint.reviewed ? 0.32 : 0.85}
+              cornerRadius={1.5 / scale}
+              perfectDrawEnabled={false}
+              listening={false}
+            />
+          )}
+        </>
       )}
       {(selected || highlighted) && (
         <Rect

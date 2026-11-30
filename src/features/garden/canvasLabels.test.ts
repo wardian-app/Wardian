@@ -68,7 +68,7 @@ describe("canvas label collision geometry", () => {
     expect(ordinary[0].x + ordinary[0].width - 100).toBeCloseTo(100 - ordinary[2].x);
     const scale = 7;
     const moved = crownLabels(unit, scale)[1];
-    const migration = crownConvergence(crownPositions(3)[1], 1, revealBetween(scale, 4, 10));
+    const migration = crownConvergence(crownPositions(3)[1], 1, revealBetween(scale, 4, 10), 3);
     expect(moved.x).toBeCloseTo(100 + migration.x - 6 / scale);
     expect(moved.y).toBeCloseTo(200 + migration.y - 6.5 - 4 / scale - 72 / scale);
     expect(moved.width).toBeCloseTo(12 / scale);

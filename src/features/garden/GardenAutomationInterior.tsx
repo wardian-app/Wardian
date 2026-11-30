@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import type { GardenEntityRef } from "./garden.types";
 import type { SituatedAutomationInput } from "./automationProjection";
 import type { AgentConfig } from "../../types";
@@ -43,9 +44,17 @@ export function GardenAutomationInterior({ automation, agents, selectedKey, onSe
       <div className="garden-run-stages">{lane.stages.map((stage, index) => {
         const node = (automation.runEvidence.find((run) => run.summary.run_id === lane.runId)?.detail?.blueprint ?? automation.blueprint)?.nodes.find((item) => item.id === stage.nodeId);
         const ref: GardenEntityRef = { kind: "stage", id: JSON.stringify([lane.runId, stage.nodeId]) };
-        return <button className="garden-organelle garden-stage-object" data-garden-ref={`stage:${ref.id}`} key={`${stage.nodeId}:${index}`} aria-pressed={selectedKey === `stage:${ref.id}`} onClick={() => onSelect(ref)} onDoubleClick={() => onEnter(ref)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); onEnter(ref); } }}>
-          <i className="garden-stage-node" aria-hidden="true" style={{ borderColor: automationRunStatusColor(stage.status ?? "none") }}>{index + 1}</i><strong>{node?.name ?? stage.nodeId}</strong><span>{stage.status ?? "Scheduled"}</span><span className="garden-stage-owner">{stage.agentId ? agents.find((agent) => agent.session_id === stage.agentId)?.session_name ?? stage.agentId : stage.temporaryProvider ? `Temporary · ${stage.temporaryProvider}` : stage.role ? `Unresolved role · ${stage.role}` : "Engine"}</span>
-        </button>;
+        return <Fragment key={`${stage.nodeId}:${index}`}>
+          {index > 0 && <span className="garden-stage-arrow" aria-hidden="true">→</span>}
+          <button className="garden-organelle garden-stage-object" data-garden-ref={`stage:${ref.id}`} aria-pressed={selectedKey === `stage:${ref.id}`} onClick={() => onSelect(ref)} onDoubleClick={() => onEnter(ref)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); onEnter(ref); } }}>
+            <i className="garden-stage-node" aria-hidden="true" style={{ borderColor: automationRunStatusColor(stage.status ?? "none") }}>{index + 1}</i>
+            <span className="garden-stage-copy">
+              <strong>{node?.name ?? stage.nodeId}</strong>
+              <span>{stage.status ?? "Scheduled"}</span>
+              <span className="garden-stage-owner">{stage.agentId ? agents.find((agent) => agent.session_id === stage.agentId)?.session_name ?? stage.agentId : stage.temporaryProvider ? `Temporary · ${stage.temporaryProvider}` : stage.role ? `Unresolved role · ${stage.role}` : "Engine"}</span>
+            </span>
+          </button>
+        </Fragment>;
       })}</div>
       {lane.stages.length === 0 && <p>Stage definition unavailable for this run.</p>}
       {lane.runId !== "schedule" && onInspectRun && <button className="garden-agent-interior-action" onClick={() => onInspectRun(automation.blueprintId, lane.runId)}>Inspect run evidence</button>}

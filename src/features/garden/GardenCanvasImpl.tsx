@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { collectCanvasLabels, resolveCanvasLabels } from "./canvasLabels";
-import { Group, Layer, Stage } from "react-konva";
+import { Circle, Group, Layer, Shape, Stage } from "react-konva";
 import { revealBetween } from "./gardenSpatialZoom";
 import type Konva from "konva";
 import { AgentUnit, AGENT_UNIT_NAME } from "./AgentUnit";
@@ -9,7 +9,7 @@ import { canvasWorldViewport, pointInCanvasViewport, rectInCanvasViewport, route
 import { crownPositions, CROWN_CAP } from "./skillGlyphs";
 import { DistrictLayer } from "./DistrictLayer";
 import { AutomationRoutesLayer } from "./AutomationRoutesLayer";
-import { agentDistrict, agentLabelWidths, districtBand, districtPopulations, situatedRoutes, type DistrictBand } from "./canvasHierarchy";
+import { agentDistrict, agentLabelWidths, districtBand, districtPopulations, routeVisibilityPolyline, situatedRoutes, type DistrictBand } from "./canvasHierarchy";
 import type { GardenAutomationInput } from "./gardenProjection";
 import type { GardenCamera } from "./garden.types";
 import { GardenContextMenu } from "./GardenContextMenu";
@@ -145,7 +145,7 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
   const routes = useMemo(() => situatedRoutes(automationProjections, agentUnits, districts), [automationProjections, agentUnits, districts]);
   const paintViewport = canvasWorldViewport({ scale, position: cameraPosition }, size);
   const visibleRoutes = routes.filter((route) => (continuousZoom || route.points.some((point) => [...districts].some(([id, district]) => bands.get(id) === "workstream" && Math.hypot(point.x - district.origin.x, point.y - district.origin.y) <= district.radius)) || (districts.size === 0 && scale >= 0.7))
-    && (routeInCanvasViewport(route.points.length === 1 ? [route.points[0], route.anchor] : route.points, paintViewport)
+    && (routeInCanvasViewport(routeVisibilityPolyline(route.points, route.anchor), paintViewport)
       || pointInCanvasViewport(route.anchor, paintViewport, 200 / scale)
       || route.presentation.markers.some((marker) => pointInCanvasViewport(marker.position, paintViewport, 200 / scale))));
   const visibleTerrainCells = (terrainCells ?? []).filter((cell) => (continuousZoom || bands.get(cell.districtId) === "workstream") &&
@@ -612,6 +612,45 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
         }}
       >
         <Layer ref={layerRef}>
+          <Group listening={false} opacity={continuousZoom ? 1 - revealBetween(scale, 4, 14) : 1}>
+            <Shape
+              listening={false}
+              perfectDrawEnabled={false}
+              sceneFunc={(context) => {
+                if (!paintViewport) return;
+                const step = scale < 0.5 ? 240 : scale < 1.8 ? 96 : 48;
+                const startX = Math.floor(paintViewport.x / step) * step;
+                const endX = paintViewport.x + paintViewport.width;
+                const startY = Math.floor(paintViewport.y / step) * step;
+                const endY = paintViewport.y + paintViewport.height;
+                const cols = Math.ceil((endX - startX) / step);
+                const rows = Math.ceil((endY - startY) / step);
+                if (cols * rows > 400) return;
+                context.fillStyle = theme.gridDot;
+                const r = 1 / scale;
+                for (let gx = startX; gx <= endX; gx += step) {
+                  for (let gy = startY; gy <= endY; gy += step) {
+                    context.beginPath();
+                    context.arc(gx, gy, r, 0, Math.PI * 2);
+                    context.fill();
+                  }
+                }
+              }}
+            />
+            {districts.size > 1 && [420, 840, 1260].map((ringR) => (
+              <Circle
+                key={ringR}
+                x={0}
+                y={0}
+                radius={ringR}
+                stroke={theme.latticeRing}
+                strokeWidth={1 / scale}
+                dash={[6 / scale, 6 / scale]}
+                listening={false}
+                perfectDrawEnabled={false}
+              />
+            ))}
+          </Group>
           <Group opacity={continuousZoom ? 1 - revealBetween(scale, 4, 18) * .96 : 1}>
           <DistrictLayer visibleLabelIds={visibleLabelIds} viewport={paintViewport} continuousZoom={continuousZoom} districts={districts} labels={districtLabels} populations={populations} bands={bands} scale={scale} selectedKey={keyboardKey ?? selectedKey} theme={theme}
             onSelect={(id) => onSelect({ kind: "district", id })} onOpen={(id) => enterObject({ kind: "district", id })} />

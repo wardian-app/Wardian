@@ -46,31 +46,38 @@ export const AttributionLayer: React.FC<AttributionLayerProps> = React.memo(
     if (threads.length === 0) return null;
     return (
       <>
-        {threads.map((thread) => (
-          <React.Fragment key={thread.key}>
-            <Line
-              points={[thread.from.x, thread.from.y, thread.to.x, thread.to.y]}
-              stroke={theme.selection}
-              strokeWidth={1}
-              opacity={0.55}
-              listening={false}
-              perfectDrawEnabled={false}
-            />
-            {/* A thread lands on a cell's geometric centre, and a cell's only
-                visual anchor is a label at its top-left — so a line into a large
-                folder ends in blank space and reads as going nowhere. The
-                terminator says the line arrived. */}
-            <Circle
-              x={thread.to.x}
-              y={thread.to.y}
-              radius={THREAD_TERMINATOR_RADIUS}
-              fill={theme.selection}
-              opacity={0.75}
-              listening={false}
-              perfectDrawEnabled={false}
-            />
-          </React.Fragment>
-        ))}
+        {threads.map((thread) => {
+          const midX = (thread.from.x + thread.to.x) / 2;
+          const midY = (thread.from.y + thread.to.y) / 2 - 22;
+          return (
+            <React.Fragment key={thread.key}>
+              <Line
+                points={[thread.from.x, thread.from.y, midX, midY, thread.to.x, thread.to.y]}
+                tension={0.48}
+                stroke={theme.selection}
+                strokeWidth={1.35}
+                opacity={0.72}
+                listening={false}
+                perfectDrawEnabled={false}
+              />
+              {/* A thread lands on a cell's geometric centre, and a cell's only
+                  visual anchor is a label at its top-left — so a line into a large
+                  folder ends in blank space and reads as going nowhere. The
+                  terminator says the line arrived. */}
+              <Circle
+                x={thread.to.x}
+                y={thread.to.y}
+                radius={THREAD_TERMINATOR_RADIUS + 1}
+                fill={theme.elevated}
+                stroke={theme.selection}
+                strokeWidth={1.5}
+                opacity={0.9}
+                listening={false}
+                perfectDrawEnabled={false}
+              />
+            </React.Fragment>
+          );
+        })}
       </>
     );
   },

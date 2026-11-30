@@ -86,18 +86,102 @@ export function radialAttachmentPosition(base: GardenPosition, slot: number): Ga
   return { x: base.x + Math.cos(angle) * radius, y: base.y + Math.sin(angle) * radius };
 }
 
-/** Shared participant routes fan across their midpoint in both directions. */
+/** Shared participant routes fan cleanly in distinct arcs around their midpoint. */
 function sharedRouteAnchor(points: readonly GardenPosition[], slot: number): GardenPosition {
   const first = points[0];
   const second = points[1];
+  const dx = second.x - first.x;
+  const dy = second.y - first.y;
   const midpoint = { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
-  if (slot === 0) return midpoint;
-  const length = Math.hypot(second.x - first.x, second.y - first.y) || 1;
-  const distance = Math.ceil(slot / 2) * 28 * (slot % 2 ? 1 : -1);
+  const length = Math.hypot(dx, dy);
+  if (length === 0) return midpoint;
+  let distance: number;
+  if (points.length === 2 && length > 44) {
+    // Anchor slot 0 on a gentle bow and step sibling slots out by >= 28u on alternating sides.
+    const baseBow = Math.min(34, length * 0.14);
+    distance = slot % 2 === 1
+      ? -Math.ceil(slot / 2) * 28
+      : baseBow + (slot / 2) * 28;
+  } else {
+    distance = slot === 0 ? 0 : Math.ceil(slot / 2) * 28 * (slot % 2 ? 1 : -1);
+  }
   return {
-    x: midpoint.x - (second.y - first.y) / length * distance,
-    y: midpoint.y + (second.x - first.x) / length * distance,
+    x: midpoint.x - (dy / length) * distance,
+    y: midpoint.y + (dx / length) * distance,
   };
+}
+
+/** Shared cardinal spline tension for multi-agent automation routes. */
+export const ROUTE_TENSION = 0.45;
+
+/** Endpoints clipped clear of agent medallions, threaded through `anchor` for two-agent arcs. */
+export function routePathPoints(points: readonly GardenPosition[], anchor: GardenPosition): GardenPosition[] {
+  const path = points.length === 1 ? [points[0], anchor] : points;
+  if (path.length === 2) {
+    const [from, to] = path;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 44) {
+      const startTrim = 19 / len;
+      const endTrim = points.length === 1 ? 0 : 19 / len;
+      const start = { x: from.x + dx * startTrim, y: from.y + dy * startTrim };
+      const end = { x: to.x - dx * endTrim, y: to.y - dy * endTrim };
+      return points.length === 1 ? [start, end] : [start, anchor, end];
+    }
+  }
+  return [...path];
+}
+
+/** Polyline sampling Konva's cardinal tension spline so curved arcs never cull off-chord. */
+export function routeVisibilityPolyline(
+  points: readonly GardenPosition[],
+  anchor: GardenPosition,
+  tension = ROUTE_TENSION,
+): GardenPosition[] {
+  const control = routePathPoints(points, anchor);
+  if (points.length < 2 || control.length < 3 || tension === 0) return control;
+  const handles: Array<{ left: GardenPosition; right: GardenPosition }> = [];
+  for (let i = 1; i < control.length - 1; i += 1) {
+    const p0 = control[i - 1], p1 = control[i], p2 = control[i + 1];
+    const d01 = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    const d12 = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const total = d01 + d12 || 1;
+    const fa = (tension * d01) / total;
+    const fb = (tension * d12) / total;
+    handles.push({
+      left: { x: p1.x - fa * (p2.x - p0.x), y: p1.y - fa * (p2.y - p0.y) },
+      right: { x: p1.x + fb * (p2.x - p0.x), y: p1.y + fb * (p2.y - p0.y) },
+    });
+  }
+  const sampled: GardenPosition[] = [control[0]];
+  const quadSample = (a: GardenPosition, b: GardenPosition, c: GardenPosition) => {
+    for (let step = 1; step <= 6; step += 1) {
+      const t = step / 6;
+      const u = 1 - t;
+      sampled.push({
+        x: u * u * a.x + 2 * u * t * b.x + t * t * c.x,
+        y: u * u * a.y + 2 * u * t * b.y + t * t * c.y,
+      });
+    }
+  };
+  const cubicSample = (a: GardenPosition, b: GardenPosition, c: GardenPosition, d: GardenPosition) => {
+    for (let step = 1; step <= 6; step += 1) {
+      const t = step / 6;
+      const u = 1 - t;
+      sampled.push({
+        x: u * u * u * a.x + 3 * u * u * t * b.x + 3 * u * t * t * c.x + t * t * t * d.x,
+        y: u * u * u * a.y + 3 * u * u * t * b.y + 3 * u * t * t * c.y + t * t * t * d.y,
+      });
+    }
+  };
+  quadSample(control[0], handles[0].left, control[1]);
+  for (let i = 1; i < control.length - 2; i += 1) {
+    cubicSample(control[i], handles[i - 1].right, handles[i].left, control[i + 1]);
+  }
+  const lastH = handles[handles.length - 1];
+  quadSample(control[control.length - 2], lastH.right, control[control.length - 1]);
+  return sampled;
 }
 
 /** Associations are location. Missing participants never manufacture a route. */
