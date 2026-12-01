@@ -13,23 +13,47 @@ const observe = async (task) => { try { await task(); } catch { /* Unavailable, 
 // Claude's capability scanner follows $ only into module-scope declarations.
 // Keep API helpers here, with explicit per-registration state rather than a
 // module-global outbox that could mix separate registrations.
-async function flush($, state) {
-  const { key, binding, captured } = state;
-  const pending = (await $.store.get(key)) ?? [];
-  if (!Array.isArray(pending)) return;
-  for (const receipt of captured.values()) {
-    if (!pending.some((item) => item.turn_id === receipt.turn_id)) pending.push(receipt);
+// Claude Code keeps a plugin's `$.store` in ONE file shared by every launch of
+// this mod, across all agents and processes. A torn write by any of them makes
+// every later read throw ("store file ... is malformed"). The in-memory map is
+// therefore authoritative within this process, and the store is best-effort
+// durability across a plugin reload: neither a failed read nor a failed write
+// may keep a captured receipt from reaching its per-launch notice file.
+async function readStored($, key) {
+  try {
+    const stored = await $.store.get(key);
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
   }
-  // Keep the in-memory copy if the durable store rejects, so a later timer
-  // can retry without re-running a prompt or reconstructing an answer.
-  await $.store.set(key, pending);
+}
+
+async function persist($, key, pending) {
+  try {
+    await $.store.set(key, [...pending.values()]);
+  } catch { /* Unavailable store; memory and notice files still carry the receipt. */ }
+}
+
+async function flush($, state) {
+  const { key, binding, captured, pending } = state;
+  for (const receipt of await readStored($, key)) {
+    if (safeId(receipt?.turn_id) && !pending.has(receipt.turn_id)) pending.set(receipt.turn_id, receipt);
+  }
+  for (const receipt of captured.values()) {
+    if (!pending.has(receipt.turn_id)) pending.set(receipt.turn_id, receipt);
+  }
   captured.clear();
-  const remaining = [];
-  for (const receipt of pending) {
-    if (receipt.launch_id !== binding.launch_id || !safeId(receipt.turn_id)) continue;
+  await persist($, key, pending);
+  for (const receipt of [...pending.values()]) {
+    if (receipt.launch_id !== binding.launch_id || !safeId(receipt.turn_id)) {
+      pending.delete(receipt.turn_id);
+      continue;
+    }
     const path = `${binding.directory}/notice-${receipt.turn_id}`;
-    if (await $.fs.exists(`${path}.ack`)) continue;
-    remaining.push(receipt);
+    if (await $.fs.exists(`${path}.ack`)) {
+      pending.delete(receipt.turn_id);
+      continue;
+    }
     const text = JSON.stringify(receipt);
     // $.fs.write is not atomic. The backend requires a complete validated
     // JSON record; retries repair torn files without changing the receipt.
@@ -37,7 +61,7 @@ async function flush($, state) {
       await $.fs.write(`${path}.json`, text);
     }
   }
-  await $.store.set(key, remaining);
+  await persist($, key, pending);
 }
 
 async function initialize($, state) {
@@ -59,7 +83,7 @@ export function register(on) {
   const binding = wardianBridge;
   const key = `outbox:${binding.launch_id}`;
   const state = {
-    binding, key, prompts: new Set(), turns: new Map(), captured: new Map(),
+    binding, key, prompts: new Set(), turns: new Map(), captured: new Map(), pending: new Map(),
     serial: Promise.resolve(), initialized: false,
   };
   const { prompts, turns, captured } = state;
