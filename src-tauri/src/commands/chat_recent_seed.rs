@@ -16,6 +16,8 @@ use super::chat::AgentArchiveCaptureSnapshot;
 #[cfg(test)]
 use super::provider_log_acquisition::native_file_identity;
 use super::provider_log_acquisition::ProviderLogNativeIdentity;
+#[cfg(test)]
+use crate::delivery::claude_mod::{ChatPromptReceipts, PROMPT_STATUS};
 
 pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

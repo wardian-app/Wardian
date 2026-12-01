@@ -88,6 +88,10 @@ and deduplicate them under the existing provenance rules.
 
 ### Archive-backed Chat reads
 
+The retired Claude pre-capture prompt bridge remains covered by compatibility
+fixtures. Desktop and Remote Chat use the archive reader for prompt history,
+with active submission feedback in the composer.
+
 Desktop and Remote Chat read the conversation archive directly. The per-agent
 catalog and owned manifests bind the eligible conversation scope. An in-memory
 index retains byte positions, row identity proofs and turn ranges. Recent,
