@@ -192,6 +192,12 @@ whether this desktop appears signed into Tailscale, whether Tailscale Serve
 forwards the HTTPS origin to Wardian's loopback port, and whether the HTTPS
 gateway responds.
 
+If Wardian cannot bind the loopback port, Remote Access shows **Retrying** and
+reports the bind error in the setup checks and Inbox. Wardian retries after one
+second and increases the delay up to 30 seconds. Free the configured port or
+save a different port to restore access. If you change ports, update the
+Tailscale Serve forwarding rule to match.
+
 Wardian does not automatically change Tailscale Serve, Funnel, certificate,
 firewall, or admin-console settings. If the checklist reports a missing
 forwarding rule, review the suggested command before running it.

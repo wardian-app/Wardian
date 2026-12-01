@@ -1,11 +1,18 @@
 //! One joined remote listener per desktop runtime.
 use super::models::RemoteGatewayConfig;
 use axum::Router;
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::{
+    net::TcpListener,
     sync::{watch, Mutex},
     task::JoinHandle,
 };
+
+const INITIAL_BIND_RETRY: Duration = Duration::from_secs(1);
+const MAX_BIND_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct RemoteListener {
@@ -20,26 +27,35 @@ struct ListenerState {
 
 struct RunningListener {
     config: RemoteGatewayConfig,
+    bind_failure: watch::Receiver<Option<String>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), String>>,
+    notice: Option<JoinHandle<()>>,
 }
 
 impl Drop for RunningListener {
     fn drop(&mut self) {
         // Cancellation of a settings request must not detach an unowned server.
         self.task.abort();
+        if let Some(notice) = &self.notice {
+            notice.abort();
+        }
     }
 }
 
 impl RemoteListener {
-    /// Serialize settings changes, release the previous socket, and bind before
-    /// reporting success. A foreign listener is never terminated or adopted.
-    pub async fn configure(
+    /// Replace the listener. A failed bind owns both recovery and its notice
+    /// until replacement or shutdown joins the task.
+    pub async fn configure<F>(
         &self,
         config: RemoteGatewayConfig,
         addr: SocketAddr,
         router: Router,
-    ) -> Result<(), String> {
+        report_bind_failure: impl FnOnce(String) -> F + Send + 'static,
+    ) -> Result<(), String>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let mut state = self.state.lock().await;
         if state.closed {
             return Err("Remote gateway is shutting down".into());
@@ -56,11 +72,22 @@ impl RemoteListener {
         if !config.enabled {
             return Ok(());
         }
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|error| format!("Remote gateway could not bind {addr}: {error}"))?;
+        let (listener, failure) = match TcpListener::bind(addr).await {
+            Ok(listener) => (Some(listener), None),
+            Err(error) => (None, Some(bind_error(addr, &error))),
+        };
+        let (bind_status, bind_failure) = watch::channel(failure.clone());
         let (stop, mut stopping) = watch::channel(false);
         let task = tokio::spawn(async move {
+            let listener = match listener {
+                Some(listener) => listener,
+                None => tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+                    listener = retry_bind(addr, &bind_status) => listener,
+                },
+            };
+            bind_status.send_replace(None);
             axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stopping.wait_for(|value| *value).await;
@@ -68,8 +95,25 @@ impl RemoteListener {
                 .await
                 .map_err(|error| error.to_string())
         });
-        state.running = Some(RunningListener { config, stop, task });
+        let notice = failure.map(|failure| tokio::spawn(report_bind_failure(failure)));
+        state.running = Some(RunningListener {
+            config,
+            bind_failure,
+            stop,
+            task,
+            notice,
+        });
         Ok(())
+    }
+
+    /// Read the bind failure for the saved configuration's active retry task.
+    pub async fn bind_failure(&self, config: &RemoteGatewayConfig) -> Option<String> {
+        let state = self.state.lock().await;
+        state
+            .running
+            .as_ref()
+            .filter(|running| running.config == *config && !*running.stop.borrow())
+            .and_then(|running| running.bind_failure.borrow().clone())
     }
 
     /// Fence late startup/settings work and join the task that owns the socket.
@@ -80,10 +124,37 @@ impl RemoteListener {
     }
 }
 
+fn bind_error(addr: SocketAddr, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return format!("Loopback port {} is already in use.", addr.port());
+    }
+    format!("Remote gateway could not bind {addr}. {error}")
+}
+
+async fn retry_bind(addr: SocketAddr, status: &watch::Sender<Option<String>>) -> TcpListener {
+    let mut delay = INITIAL_BIND_RETRY;
+    loop {
+        tokio::time::sleep(delay).await;
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return listener,
+            Err(error) => {
+                status.send_replace(Some(bind_error(addr, &error)));
+                delay = (delay * 2).min(MAX_BIND_RETRY);
+            }
+        }
+    }
+}
+
 async fn stop_running(state: &mut ListenerState) -> Result<(), String> {
     let result =
         if let Some(running) = state.running.as_mut() {
             let _ = running.stop.send(true);
+            // Finish the durable local write independently of the HTTP drain
+            // deadline, which only bounds requests held open by clients.
+            if let Some(notice) = &mut running.notice {
+                let _ = notice.await;
+                running.notice = None;
+            }
             // Retain the slot until joined, including if this caller is cancelled.
             let result =
                 match tokio::time::timeout(std::time::Duration::from_secs(2), &mut running.task)
@@ -110,6 +181,8 @@ async fn stop_running(state: &mut ListenerState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn ignore_bind_failure(_: String) {}
 
     fn config(port: u16) -> RemoteGatewayConfig {
         RemoteGatewayConfig {
@@ -138,37 +211,40 @@ mod tests {
         let addr = unused_addr().await;
         let first = config(addr.port());
         runtime
-            .configure(first.clone(), addr, Router::new())
+            .configure(first.clone(), addr, Router::new(), ignore_bind_failure)
             .await
             .unwrap();
         runtime
-            .configure(first.clone(), addr, Router::new())
+            .configure(first.clone(), addr, Router::new(), ignore_bind_failure)
             .await
             .unwrap();
         assert!(tokio::net::TcpListener::bind(addr).await.is_err());
         let mut replacement = first.clone();
         replacement.canonical_origin = "https://new.wardian.example".into();
         runtime
-            .configure(replacement, addr, Router::new())
+            .configure(replacement, addr, Router::new(), ignore_bind_failure)
             .await
             .unwrap();
         assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
         let mut disabled = first.clone();
         disabled.enabled = false;
         runtime
-            .configure(disabled, addr, Router::new())
+            .configure(disabled, addr, Router::new(), ignore_bind_failure)
             .await
             .unwrap();
         let rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
         drop(rebound);
         runtime
-            .configure(first.clone(), addr, Router::new())
+            .configure(first.clone(), addr, Router::new(), ignore_bind_failure)
             .await
             .unwrap();
         runtime.shutdown().await.unwrap();
         runtime.shutdown().await.unwrap();
         let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
-        assert!(runtime.configure(first, addr, Router::new()).await.is_err());
+        assert!(runtime
+            .configure(first, addr, Router::new(), ignore_bind_failure)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -176,19 +252,56 @@ mod tests {
         let runtime = RemoteListener::default();
         let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = foreign.local_addr().unwrap();
-        let error = runtime
-            .configure(config(addr.port()), addr, Router::new())
-            .await
-            .unwrap_err();
-        assert!(error.contains("could not bind"));
-        assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
-        drop(foreign);
+        let settings = config(addr.port());
         runtime
-            .configure(config(addr.port()), addr, Router::new())
+            .configure(settings.clone(), addr, Router::new(), ignore_bind_failure)
             .await
             .unwrap();
+        assert_eq!(
+            runtime.bind_failure(&settings).await.as_deref(),
+            Some(format!("Loopback port {} is already in use.", addr.port()).as_str())
+        );
+        runtime
+            .configure(settings.clone(), addr, Router::new(), |_| async {
+                panic!("An unchanged configuration must reuse the existing retry and notice")
+            })
+            .await
+            .unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+        drop(foreign);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while tokio::net::TcpStream::connect(addr).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the configured gateway should recover without another save");
+        assert_eq!(runtime.bind_failure(&settings).await, None);
         runtime.shutdown().await.unwrap();
         let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_remote_access_cancels_a_pending_bind_retry() {
+        let runtime = RemoteListener::default();
+        let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = foreign.local_addr().unwrap();
+        let mut settings = config(addr.port());
+        runtime
+            .configure(settings.clone(), addr, Router::new(), ignore_bind_failure)
+            .await
+            .unwrap();
+        assert!(runtime.bind_failure(&settings).await.is_some());
+        settings.enabled = false;
+        runtime
+            .configure(settings.clone(), addr, Router::new(), ignore_bind_failure)
+            .await
+            .unwrap();
+        drop(foreign);
+        tokio::time::advance(MAX_BIND_RETRY).await;
+        let _rebound = TcpListener::bind(addr).await.unwrap();
+        settings.enabled = true;
+        assert_eq!(runtime.bind_failure(&settings).await, None);
     }
 
     #[tokio::test]
@@ -197,13 +310,46 @@ mod tests {
         let addr = unused_addr().await;
         let settings = config(addr.port());
         let (a, b) = tokio::join!(
-            runtime.configure(settings.clone(), addr, Router::new()),
-            runtime.configure(settings, addr, Router::new())
+            runtime.configure(settings.clone(), addr, Router::new(), ignore_bind_failure),
+            runtime.configure(settings, addr, Router::new(), ignore_bind_failure)
         );
         a.unwrap();
         b.unwrap();
         runtime.shutdown().await.unwrap();
         let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_joins_a_bind_failure_notice() {
+        let runtime = RemoteListener::default();
+        let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = foreign.local_addr().unwrap();
+        let (started, notification_started) = tokio::sync::oneshot::channel();
+        let (complete, notification_complete) = tokio::sync::oneshot::channel();
+        runtime
+            .configure(
+                config(addr.port()),
+                addr,
+                Router::new(),
+                move |failure| async move {
+                    started.send(failure).unwrap();
+                    notification_complete.await.unwrap();
+                },
+            )
+            .await
+            .unwrap();
+        assert!(notification_started
+            .await
+            .unwrap()
+            .contains("already in use"));
+
+        let shutdown = runtime.shutdown();
+        tokio::pin!(shutdown);
+        assert!(tokio::time::timeout(Duration::from_secs(3), &mut shutdown)
+            .await
+            .is_err());
+        complete.send(()).unwrap();
+        shutdown.await.unwrap();
     }
 
     #[tokio::test]
@@ -231,7 +377,7 @@ mod tests {
             }),
         );
         runtime
-            .configure(first.clone(), addr, router)
+            .configure(first.clone(), addr, router, ignore_bind_failure)
             .await
             .unwrap();
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -246,7 +392,7 @@ mod tests {
         replacement.canonical_origin = "https://new.wardian.example".into();
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(25),
-            runtime.configure(replacement, addr, Router::new())
+            runtime.configure(replacement, addr, Router::new(), ignore_bind_failure)
         )
         .await
         .is_err());
@@ -254,12 +400,15 @@ mod tests {
         // while its in-flight request prevents shutdown from completing.
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(25),
-            runtime.configure(first.clone(), addr, Router::new())
+            runtime.configure(first.clone(), addr, Router::new(), ignore_bind_failure)
         )
         .await
         .is_err());
         finish.notify_one();
-        runtime.configure(first, addr, Router::new()).await.unwrap();
+        runtime
+            .configure(first, addr, Router::new(), ignore_bind_failure)
+            .await
+            .unwrap();
         assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
         runtime.shutdown().await.unwrap();
         let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();

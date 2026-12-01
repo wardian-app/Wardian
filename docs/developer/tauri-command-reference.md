@@ -695,6 +695,7 @@ automation system. Do not add new frontend behavior against those names.
 ## Remote Access (`commands/remote.rs`)
 
 - `load_remote_access_status`
+- `load_remote_gateway_bind_failure` returns the current bind error for the saved gateway, or `null`.
 - `load_remote_gateway_config`
 - `save_remote_gateway_config`
 - `create_remote_pairing_offer`

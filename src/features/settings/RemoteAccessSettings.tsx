@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, KeyRound, QrCode, RefreshCw, Save, ShieldAlert, Smartphone, Trash2, X } from "lucide-react";
 import QRCode from "qrcode";
@@ -67,6 +67,7 @@ const activeRemoteDevices = (records: RemoteDeviceRecord[] | null | undefined): 
 export const RemoteAccessSettings: React.FC = () => {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [config, setConfig] = useState<RemoteGatewayConfig | null>(null);
+  const [gatewayBindStatus, setGatewayBindStatus] = useState<{ config: RemoteGatewayConfig; failure: string | null } | null>(null);
   const [setupCheck, setSetupCheck] = useState<RemoteSetupCheckResult | null>(null);
   const [devices, setDevices] = useState<RemoteDeviceRecord[]>([]);
   const [pendingPairings, setPendingPairings] = useState<RemotePendingPairingRequest[]>([]);
@@ -83,14 +84,18 @@ export const RemoteAccessSettings: React.FC = () => {
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [reviewingPairingId, setReviewingPairingId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const setupCheckRequest = useRef(0);
 
   const refreshSetupCheck = useCallback(async (delayMs = 0) => {
+    const request = ++setupCheckRequest.current;
     if (delayMs > 0) {
       await new Promise((resolve) => window.setTimeout(resolve, delayMs));
     }
     try {
-      setSetupCheck(await invoke<RemoteSetupCheckResult>("load_remote_setup_check"));
+      const result = await invoke<RemoteSetupCheckResult>("load_remote_setup_check");
+      if (request === setupCheckRequest.current) setSetupCheck(result);
     } catch (err) {
+      if (request !== setupCheckRequest.current) return;
       setSetupCheck(null);
       setError((current) => current || `Unable to load remote setup checks: ${String(err)}`);
     }
@@ -139,6 +144,29 @@ export const RemoteAccessSettings: React.FC = () => {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!config?.enabled) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const refreshBindStatus = async () => {
+      try {
+        const failure = (await invoke<string | null>("load_remote_gateway_bind_failure")) ?? null;
+        if (cancelled) return;
+        setGatewayBindStatus((current) => current?.config === config && current.failure === failure
+          ? current : { config, failure });
+      } catch {
+        // Retain the last bind status until the desktop can answer again.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(() => void refreshBindStatus(), 2_000);
+      }
+    };
+    void refreshBindStatus();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [config]);
 
   useEffect(() => {
     if (!pairing) return;
@@ -301,13 +329,20 @@ export const RemoteAccessSettings: React.FC = () => {
     }
   };
 
-  const remoteReady = status === "enabled";
+  const currentBindStatus = gatewayBindStatus?.config === config ? gatewayBindStatus : null;
+  const bindFailure = currentBindStatus?.failure ?? null;
+  const setupBindFailure = setupCheck?.checks.find((entry) => entry.id === "local_gateway_bind")?.message ?? null;
+  const setupMatchesBindStatus = !setupCheck || !currentBindStatus || setupBindFailure === bindFailure;
+  useEffect(() => {
+    if (!setupMatchesBindStatus) void refreshSetupCheck();
+  }, [bindFailure, refreshSetupCheck, setupBindFailure, setupMatchesBindStatus]);
+  const remoteReady = status === "enabled" && !bindFailure;
   const originLabel = config?.canonical_origin || "Not configured";
   const loopbackLabel = config ? `${config.loopback_host}:${config.loopback_port}` : "Not configured";
   const statusLabel =
-    status === "enabled" ? "Enabled" : status === "needs_repair" ? "Needs repair" : status === "disabled" ? "Disabled" : "Loading";
+    bindFailure ? "Retrying" : status === "enabled" ? "Enabled" : status === "needs_repair" ? "Needs repair" : status === "disabled" ? "Disabled" : "Loading";
   const statusClass =
-    status === "enabled" ? "mt-1 text-wardian-success" : status === "needs_repair" ? "mt-1 text-wardian-warning" : "mt-1 text-muted-neutral";
+    bindFailure || status === "needs_repair" ? "mt-1 text-wardian-warning" : remoteReady ? "mt-1 text-wardian-success" : "mt-1 text-muted-neutral";
   const setupNeedsAction = setupCheck?.overall_status === "needs_action";
   const setupStatusLabel = (entryStatus: RemoteSetupCheck["status"]) => {
     switch (entryStatus) {
@@ -420,7 +455,13 @@ export const RemoteAccessSettings: React.FC = () => {
         </div>
       </dl>
 
-      {config?.enabled && setupCheck ? (
+      {bindFailure ? (
+        <p role="alert" className="mt-3 text-xs leading-relaxed text-wardian-warning">
+          {bindFailure} Wardian will retry automatically.
+        </p>
+      ) : null}
+
+      {config?.enabled && setupCheck && setupMatchesBindStatus ? (
         <div className="mt-4 border-t border-wardian-border pt-4" aria-label="Remote setup checks">
           <div
             className={`flex items-start gap-2 text-xs leading-relaxed ${
