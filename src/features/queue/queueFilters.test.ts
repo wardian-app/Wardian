@@ -29,15 +29,13 @@ const preferences: QueuePreferences = {
 };
 
 describe("queueFilters", () => {
-  it("native turn-ended notices alert like completions but filter on their own", () => {
+  it("native turn-ended notices alert and filter like completions", () => {
     const item: QueueItem = { id: "ended", type: "agent_turn_ended", timestamp: 1, read: false };
     expect(queueEventTypeForItem(item)).toBe("agent_completed");
-    expect(queueFilterCategoryForItem(item)).toBe("agent_turn_ended");
+    expect(queueFilterCategoryForItem(item)).toBe("agent_completed");
+    expect(queueItemIsVisible(item, preferences)).toBe(true);
     expect(queueItemIsVisible(item, { ...preferences, visible_event_types: {
       ...preferences.visible_event_types, agent_completed: false,
-    } })).toBe(true);
-    expect(queueItemIsVisible(item, { ...preferences, visible_event_types: {
-      ...preferences.visible_event_types, agent_turn_ended: false,
     } })).toBe(false);
   });
 
@@ -64,14 +62,13 @@ describe("queueFilters", () => {
     expect(queueItemIsVisible({ id: "n", type: "action_needed", timestamp: 1, read: false }, unread)).toBe(true);
   });
 
-  it("migrates saved filters: turn-ended notices inherit agent completions; updates and approvals stay visible", () => {
-    const migrated = normalizeQueuePreferences({ visible_event_types: { agent_completed: false } });
-    expect(migrated.visible_event_types).toMatchObject({
-      agent_completed: false, agent_turn_ended: false, agent_update: true, approval_request: true,
+  it("keeps saved choices, defaults updates and approvals to visible, and ignores a retired turn-ended choice", () => {
+    const migrated = normalizeQueuePreferences({ visible_event_types: { agent_completed: false, agent_turn_ended: true } });
+    expect(migrated.visible_event_types).toEqual({
+      action_needed: true, approval_request: true, agent_completed: false, agent_update: true,
+      automation_completed: true, automation_failed: true,
     });
     expect(migrated.unread_only).toBe(false);
-    expect(normalizeQueuePreferences({ visible_event_types: { agent_completed: false, agent_turn_ended: true } })
-      .visible_event_types.agent_turn_ended).toBe(true);
   });
 
   it("matches every search word across title, names, summary and error", () => {

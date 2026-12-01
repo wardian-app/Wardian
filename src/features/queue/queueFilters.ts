@@ -17,7 +17,7 @@ export const QUEUE_EVENT_TYPES: QueueEventType[] = [
 /** Inbox filter categories in display order, grouped by who the item is from or for. */
 export const QUEUE_FILTER_GROUPS: readonly { label: string; categories: readonly QueueFilterCategory[] }[] = [
   { label: "Needs you", categories: ["action_needed", "approval_request"] },
-  { label: "Agents", categories: ["agent_completed", "agent_turn_ended", "agent_update"] },
+  { label: "Agents", categories: ["agent_completed", "agent_update"] },
   { label: "Automations", categories: ["automation_completed", "automation_failed"] },
 ];
 
@@ -26,7 +26,6 @@ export const QUEUE_FILTER_CATEGORIES: readonly QueueFilterCategory[] = QUEUE_FIL
 export const QUEUE_FILTER_LABELS: Record<QueueFilterCategory, string> = {
   ...QUEUE_EVENT_LABELS,
   approval_request: "Approvals",
-  agent_turn_ended: "Claude turns ended",
   agent_update: "Agent updates",
 };
 
@@ -62,15 +61,12 @@ function normalizeEventRecord(value: unknown, fallback: Record<QueueEventType, b
   }, { ...fallback });
 }
 
-/**
- * Filter visibility for every category. Claude turn-ended notices used to
- * share the agent-completions filter, so a saved choice carries over to them.
- */
+/** Filter visibility for every category; a choice for a retired category is ignored. */
 function normalizeVisibleCategories(value: unknown): Record<QueueFilterCategory, boolean> {
   const source = value && typeof value === "object" ? value as Partial<Record<QueueFilterCategory, unknown>> : {};
   const visible = { ...ALL_CATEGORIES_VISIBLE };
   for (const category of QUEUE_FILTER_CATEGORIES) {
-    const saved = source[category] ?? (category === "agent_turn_ended" ? source.agent_completed : undefined);
+    const saved = source[category];
     if (typeof saved === "boolean") visible[category] = saved;
   }
   return visible;
@@ -107,7 +103,9 @@ export function queueEventTypeForItem(item: QueueItem): QueueEventType {
 }
 
 export function queueFilterCategoryForItem(item: QueueItem): QueueFilterCategory {
-  if (item.type === "approval_request" || item.type === "agent_update" || item.type === "agent_turn_ended") return item.type;
+  // A Claude turn-ended notice is how an interactive Claude turn finishes; it
+  // filters with completions while its card keeps "Outcome unverified".
+  if (item.type === "approval_request" || item.type === "agent_update") return item.type;
   return queueEventTypeForItem(item);
 }
 

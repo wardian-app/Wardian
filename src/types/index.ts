@@ -470,7 +470,7 @@ export interface AgentStatusUpdate {
 export type QueueEventType = "action_needed" | "agent_completed" | "automation_completed" | "automation_failed";
 
 /** Inbox filter category. Every Inbox item belongs to exactly one. */
-export type QueueFilterCategory = QueueEventType | "approval_request" | "agent_update" | "agent_turn_ended";
+export type QueueFilterCategory = QueueEventType | "approval_request" | "agent_update";
 
 export interface QueuePreferences {
     visible_event_types: Record<QueueFilterCategory, boolean>;
