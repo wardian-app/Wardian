@@ -16,9 +16,13 @@ function fixture() {
   let providerSession = "provider-session";
   let failWrite = false;
   let failStore = false;
+  let failStoreRead = false;
   const $ = {
     store: {
-      get: async (key) => structuredClone(store.get(key)),
+      get: async (key) => {
+        if (failStoreRead) throw new Error("store file is malformed (JSON Parse error: Unrecognized token)");
+        return structuredClone(store.get(key));
+      },
       set: async (key, value) => {
         if (failStore) throw new Error("durable store unavailable");
         store.set(key, structuredClone(value));
@@ -52,6 +56,7 @@ function fixture() {
     files, store, dispatch, submit, start, complete,
     failWrite: (value) => { failWrite = value; },
     failStore: (value) => { failStore = value; },
+    failStoreRead: (value) => { failStoreRead = value; },
     providerSession: (value) => { providerSession = value; },
     tick: async () => { for (const callback of timers) await callback(); },
     receipts: () => [...files].filter(([path]) => path.includes("/notice-") && path.endsWith(".json"))
@@ -160,17 +165,37 @@ test("file failure retries the stored receipt without prompting again", async ()
   assert.equal(f.receipts()[0].answer, "Captured before disk failed");
 });
 
-test("store failure keeps a memory snapshot for the next durable retry", async () => {
+test("a store that rejects writes still publishes the notice and saves it once it recovers", async () => {
   const f = fixture();
   await f.dispatch("session.start", {});
   await f.submit("A prompt");
   await f.start("turn-A", "A prompt");
   f.failStore(true);
-  await f.complete("turn-A", "Captured before store failed");
-  assert.deepEqual(f.receipts(), []);
+  await f.complete("turn-A", "Captured while the store failed");
+  assert.equal(f.receipts()[0].answer, "Captured while the store failed");
   f.failStore(false);
   await f.tick();
-  assert.equal(f.receipts()[0].answer, "Captured before store failed");
+  assert.equal([...f.store.values()][0][0].answer, "Captured while the store failed");
+});
+
+test("an unreadable shared store cannot block notices for later turns", async () => {
+  // Claude Code shares one store file across every launch of this mod; a torn
+  // write by another process left it malformed, and every read threw.
+  const f = fixture();
+  f.failStoreRead(true);
+  await f.dispatch("session.start", {});
+  for (const turn of ["turn-A", "turn-B"]) {
+    await f.submit(`Prompt ${turn}`);
+    await f.start(turn, `Prompt ${turn}`);
+    await f.complete(turn, `Answer ${turn}`);
+  }
+  await f.tick();
+  assert.deepEqual(f.receipts().map((receipt) => receipt.answer), ["Answer turn-A", "Answer turn-B"]);
+  f.files.set("/owned/receipts/notice-turn-A.ack", "{}");
+  await f.tick();
+  f.failStoreRead(false);
+  await f.tick();
+  assert.deepEqual([...f.store.values()][0].map((receipt) => receipt.turn_id), ["turn-B"]);
 });
 
 test("only a backend acknowledgement retires the durable outbox", async () => {
