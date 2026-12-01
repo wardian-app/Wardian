@@ -382,18 +382,28 @@ describe("InboxView", () => {
       useQueueStore.setState({ items: items() });
       render(<InboxView />);
       fireEvent.click(screen.getByRole("button", { name: /filter inbox events/i }));
-      for (const label of ["Show action required", "Show approvals", "Show agent completions", "Show claude turns ended",
+      for (const label of ["Show action required", "Show approvals", "Show agent completions",
         "Show agent updates", "Show automation completions", "Show automation failures"]) {
         expect(screen.getByLabelText(label)).toBeChecked();
       }
       fireEvent.click(screen.getByLabelText("Show approvals"));
       expect(screen.queryByText("Deploy approval")).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /filter inbox events/i })).toHaveTextContent("Filter: 6 of 7");
+      expect(screen.getByRole("button", { name: /filter inbox events/i })).toHaveTextContent("Filter: 5 of 6");
       // The pending approval is unread, so its absence is announced with a way back.
       expect(screen.getByRole("status")).toHaveTextContent("1 unread item is hidden by filters.");
       fireEvent.click(screen.getByRole("button", { name: "Show all" }));
       expect(screen.getByText("Deploy approval")).toBeInTheDocument();
       expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
+
+    it("filters Claude turn-ended notices with agent completions", () => {
+      useQueueStore.setState({ items: items() });
+      render(<InboxView />);
+      expect(screen.getByText("Turn Agent")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /filter inbox events/i }));
+      expect(screen.queryByLabelText("Show claude turns ended")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByLabelText("Show agent completions"));
+      expect(screen.queryByText("Turn Agent")).not.toBeInTheDocument();
     });
 
     it("shows only unread items", () => {

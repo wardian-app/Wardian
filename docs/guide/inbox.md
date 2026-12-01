@@ -41,7 +41,7 @@ Use the **Filter** dropdown to choose which items appear. Every Inbox item
 belongs to exactly one category, and each shows how many items it holds:
 
 - **Needs you**: Action required, Approvals
-- **Agents**: Agent completions, Claude turns ended, Agent updates
+- **Agents**: Agent completions (including Claude turn-ended notices), Agent updates
 - **Automations**: Automation completions, Automation failures
 
 Select **Unread only** to hide items you have already read. Type in the search
@@ -49,10 +49,8 @@ field to match every word against an item's title, agent or automation name,
 summary, and error. When filters or a search hide unread items, Inbox says how
 many and offers **Show all**, so a pending approval is never silently hidden.
 
-Filter choices persist under the active Wardian home; the search does not. If
-you hid agent completions before Claude turns had their own category, turn-ended
-notices stay hidden too. Desktop and sound alerts are set separately in
-**Settings > Inbox**.
+Filter choices persist under the active Wardian home; the search does not.
+Desktop and sound alerts are set separately in **Settings > Inbox**.
 
 ## Triage Actions
 
