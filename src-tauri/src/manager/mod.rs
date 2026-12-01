@@ -10,6 +10,7 @@ mod codex_terminal_theme;
 #[cfg(any(windows, test))]
 mod conpty_startup;
 pub(crate) mod headless;
+pub(crate) mod headless_identity;
 pub(crate) mod opencode;
 pub(crate) mod pi_receipt;
 pub(crate) mod roster_io;

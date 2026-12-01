@@ -340,7 +340,22 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                             }
                             // Native negotiation/startup failed before the
                             // provider message boundary. The explicit reduced
-                            // headless fallback remains safe here.
+                            // headless fallback remains safe here; close the
+                            // abandoned native record so it does not read as queued.
+                            if let Err(error) = state
+                                .native_delivery
+                                .retire_for_headless_fallback(&interaction_id, &failure.message)
+                                .await
+                            {
+                                if error.code
+                                    != wardian_core::native_transport::NativeDeliveryErrorCode::NotFound
+                                {
+                                    crate::utils::logging::log_debug(&format!(
+                                        "[Wardian] native record {interaction_id} stayed open before headless fallback: {}",
+                                        error.message
+                                    ));
+                                }
+                            }
                         }
                     }
                 }

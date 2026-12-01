@@ -14,6 +14,7 @@ vi.mock("react-konva", () => ({
     />
   ),
   Rect: (p: any) => <div data-konva="rect" data-fill={p.fill} />,
+  Line: () => null,
   Text: (p: any) => (
     <div data-konva="text" data-fill={p.fill} data-font={p.fontFamily} data-size={p.fontSize} data-width={p.width} data-wrap={p.wrap} data-ellipsis={p.ellipsis}>
       {p.text}

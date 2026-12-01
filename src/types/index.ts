@@ -466,10 +466,16 @@ export interface AgentStatusUpdate {
     current_status: string;
 }
 
+/** Inbox alert class: the event types that can raise a desktop or sound alert. */
 export type QueueEventType = "action_needed" | "agent_completed" | "automation_completed" | "automation_failed";
 
+/** Inbox filter category. Every Inbox item belongs to exactly one. */
+export type QueueFilterCategory = QueueEventType | "approval_request" | "agent_update";
+
 export interface QueuePreferences {
-    visible_event_types: Record<QueueEventType, boolean>;
+    visible_event_types: Record<QueueFilterCategory, boolean>;
+    /** Show only unread items. */
+    unread_only: boolean;
     desktop_notifications: Record<QueueEventType, boolean>;
     sound_notifications: Record<QueueEventType, boolean>;
     sound_volume: number;

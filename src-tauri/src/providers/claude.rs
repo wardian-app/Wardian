@@ -413,15 +413,11 @@ impl AgentProvider for ClaudeProvider {
     }
 
     fn parse_output(&self, line: &str) -> Option<AgentEvent> {
-        let trimmed = line.trim();
-        if trimmed.contains("Do you want to proceed?")
-            || trimmed.contains("Allow reading from")
-            || trimmed.contains("requires approval")
-        {
-            return Some(AgentEvent::ActionRequired { message: "".into() });
-        }
-
-        let parsed: serde_json::Value = serde_json::from_str(line).ok()?;
+        // Permission prompts arrive as structured `permission_request` records
+        // and through the PermissionRequest hook every interactive Claude spawn
+        // installs. Terminal text is the agent's own output, which can quote or
+        // paraphrase a prompt, so it never marks action required.
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok()?;
         let msg_type = parsed.get("type")?.as_str()?;
 
         // Example Claude stream-json mapping:
@@ -633,6 +629,33 @@ SET dp0=%~dp0
                 session_id: "abc-123".into(),
                 timestamp: Some("2026-01-01T00:00:00Z".into()),
             }
+        );
+    }
+
+    #[test]
+    fn terminal_text_never_marks_action_required() {
+        let p = make_provider();
+        for line in [
+            "Do you want to proceed?",
+            "│ Do you want to proceed?                │",
+            "This command requires approval before it can run, so I used a read-only check.",
+            "This command requires approval",
+            "  Allow reading from D:/workspace/other?",
+            "$ python - <<'EOF' ... text: \"Do you want to proceed?\",",
+        ] {
+            assert_eq!(p.parse_output(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn transcript_records_quoting_a_prompt_are_not_permission_requests() {
+        let p = make_provider();
+        let line = serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [
+            { "type": "tool_use", "name": "Bash", "input": { "command": "echo 'Do you want to proceed? requires approval'" } }
+        ] } }).to_string();
+        assert_ne!(
+            p.parse_output(&line),
+            Some(AgentEvent::ActionRequired { message: "".into() })
         );
     }
 

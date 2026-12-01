@@ -213,7 +213,10 @@ resolve approvals inside the composition.
 - **`0` or `f`** to fit the whole map into view.
 
 The current zoom level is shown in the footer controls, next to buttons
-for zooming, **Fit**, and **?**. Open **?** for mouse and keyboard instructions;
+for zooming, **Fit**, and **?**. The breadcrumb strip shows your current scale
+band (**Habitat**, **Focus**, **Workstream**, **Composition**, or **Record**),
+and **Legend** opens a quick key for status colors, skill provenance rings, and
+workspace ground bars. Open **?** for mouse and keyboard instructions;
 close it to reclaim the reading space. Navigation, selection, help, and data
 notices reserve space outside the map so they do not cover its objects.
 Crowded map labels are shortened or hidden while their objects remain selectable.

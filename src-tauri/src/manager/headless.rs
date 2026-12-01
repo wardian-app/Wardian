@@ -359,8 +359,18 @@ pub(crate) fn headless_provider_args(
             provider_args.push("--print".to_string());
             provider_args.push("--output-format".to_string());
             provider_args.push(output_format.to_string());
-            if let Some(resume_id) = resume_session.filter(|s| !s.trim().is_empty()) {
-                provider_args.push("--resume".to_string());
+            if let Some(resume_id) = resume_session.map(str::trim).filter(|s| !s.is_empty()) {
+                // Wardian assigns Claude's identity up front. An agent whose
+                // first input is headless has no transcript yet, and `--resume`
+                // fails with "No conversation found"; start that identity instead,
+                // as native delivery does.
+                let flag = if crate::delivery::native_broker::claude_session_file_exists(resume_id)
+                {
+                    "--resume"
+                } else {
+                    "--session-id"
+                };
+                provider_args.push(flag.to_string());
                 provider_args.push(resume_id.to_string());
             }
             provider_args.push(prompt.to_string());
@@ -973,6 +983,7 @@ fn normalize_pi_headless_output(
 ) -> Result<serde_json::Value, String> {
     let mut session_id = None;
     let mut response = None;
+    let mut provider_error = None;
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|error| format!("Failed to parse Pi JSON event: {error}. Raw: {output}"))?;
@@ -995,12 +1006,27 @@ fn normalize_pi_headless_output(
                 if is_assistant && is_complete {
                     response = pi_message_text(message).or(response);
                 }
+                // Pi ends a failed turn with an assistant message whose stop
+                // reason is `error`; its message is the only useful diagnosis.
+                if is_assistant
+                    && message.get("stopReason").and_then(|value| value.as_str()) == Some("error")
+                {
+                    provider_error = message
+                        .get("errorMessage")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                        .or(provider_error);
+                }
             }
             _ => {}
         }
     }
-    let response =
-        response.ok_or_else(|| "Pi completed without an assistant response".to_string())?;
+    let response = response.ok_or_else(|| match provider_error {
+        Some(error) => format!("Pi reported an error: {error}"),
+        None => "Pi completed without an assistant response".to_string(),
+    })?;
     if output_format == "json" {
         Ok(serde_json::json!({
             "session_id": session_id,
@@ -1342,7 +1368,7 @@ pub async fn obtain_session_id(
     agent_class: Option<&str>,
     config: Option<&AgentConfig>,
 ) -> Result<String, String> {
-    obtain_session_id_inner(cwd, agent_class, config, None, None).await
+    obtain_session_id_inner(cwd, agent_class, config, None, None, None).await
 }
 
 pub(crate) async fn obtain_session_id_with_codex_context(
@@ -1351,6 +1377,7 @@ pub(crate) async fn obtain_session_id_with_codex_context(
     config: Option<&AgentConfig>,
     codex_launch_context: &crate::utils::codex_home::CodexLaunchContext,
     operation: Option<(&str, &str)>,
+    recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
 ) -> Result<String, String> {
     obtain_session_id_inner(
         cwd,
@@ -1358,6 +1385,7 @@ pub(crate) async fn obtain_session_id_with_codex_context(
         config,
         Some(codex_launch_context),
         operation,
+        recovery_heartbeat,
     )
     .await
 }
@@ -1368,7 +1396,9 @@ async fn obtain_session_id_inner(
     config: Option<&AgentConfig>,
     codex_launch_context: Option<&crate::utils::codex_home::CodexLaunchContext>,
     operation: Option<(&str, &str)>,
+    recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
 ) -> Result<String, String> {
+    use wardian_core::conversation_lease::CodexRecoveryLeaseScope;
     let provider_name = config.map(|c| c.provider.as_str()).unwrap_or("claude");
     let provider = ProviderFactory::resolve(provider_name)?;
     crate::providers::readiness::ensure_provider_available_for_launch(provider_name)?;
@@ -1388,6 +1418,15 @@ async fn obtain_session_id_inner(
             let Some(session_id) = bootstrap_session_id else {
                 return Err("Codex bootstrap identity is missing".to_string());
             };
+            if let Some(heartbeat) = recovery_heartbeat {
+                heartbeat.ensure_codex_recovery_scope(
+                    "prepare Codex recovery rollout",
+                    CodexRecoveryLeaseScope::Exact {
+                        agent_id: session_id,
+                        native_id: "",
+                    },
+                )?;
+            }
             let habitat = prepare_habitat_workspace(cwd, class_name, session_id)?;
             let wardian_home = get_wardian_home().ok_or("Could not find Wardian home")?;
             let _preparation =
@@ -1412,7 +1451,17 @@ async fn obtain_session_id_inner(
         let agent_codex_home =
             crate::utils::codex_home::resolve_managed_home(&wardian_home, agent_id)?;
 
-        match materialize_codex_session_rollout(&agent_codex_home, cwd) {
+        let materialized = if let Some(heartbeat) = recovery_heartbeat {
+            heartbeat.with_exact_codex_recovery_effect(
+                "materialize Codex recovery rollout",
+                agent_id,
+                "",
+                || materialize_codex_session_rollout(&agent_codex_home, cwd),
+            )?
+        } else {
+            materialize_codex_session_rollout(&agent_codex_home, cwd)
+        };
+        match materialized {
                 Ok(session_id) => {
                     let mut identity_config = config.cloned().unwrap_or_else(|| AgentConfig {
                         provider: provider_name.to_string(),
@@ -1422,10 +1471,14 @@ async fn obtain_session_id_inner(
                     log_debug("[WARDIAN-DEBUG] Materialized a fresh local Codex session rollout.");
                     return Ok(session_id);
                 }
+                Err(error) if recovery_heartbeat.is_some() => return Err(error),
                 Err(error) => log_debug(&format!(
                     "[WARDIAN-DEBUG] Codex session rollout materialization unavailable; using legacy bootstrap: {error}"
                 )),
             }
+    }
+    if recovery_heartbeat.is_some() {
+        return Err("Guarded recovery requires local Codex rollout materialization".into());
     }
     let codex_bootstrap = if provider_name == "codex" {
         let wardian_home = get_wardian_home().ok_or("Could not find Wardian home")?;
@@ -3069,6 +3122,27 @@ mod tests {
     }
 
     #[test]
+    fn claude_headless_starts_a_reserved_identity_that_has_no_transcript() {
+        let provider = crate::providers::ProviderFactory::resolve("claude").unwrap();
+        // A new random identity: Claude has never written its transcript.
+        let reserved = uuid::Uuid::new_v4().to_string();
+        let args = headless_provider_args(
+            "claude",
+            provider.as_ref(),
+            Path::new("D:/Development/Wardian"),
+            "task",
+            "json",
+            Some(&reserved),
+            None,
+        );
+
+        assert!(!args.contains(&"--resume".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--session-id" && pair[1] == reserved));
+    }
+
+    #[test]
     fn codex_managed_instructions_survive_disabled_memory_and_inherited_launches() {
         let test_home = TestWardianHome::new();
         let workspace = tempfile::tempdir().unwrap();
@@ -3951,6 +4025,27 @@ OTHER = 'keep'
         let normalized = normalize_pi_headless_output(output, "json").expect("Pi output");
         assert_eq!(normalized["session_id"], "pi-session");
         assert_eq!(normalized["response"], "Pi final answer");
+    }
+
+    #[test]
+    fn pi_headless_output_reports_the_provider_error_of_a_failed_turn() {
+        // Shape captured from Pi 0.84.2 when the model is not available to the account.
+        let output = concat!(
+            "{\"type\":\"session\",\"id\":\"pi-session\"}\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"Codex error: model is not supported\"}}\n",
+            "{\"type\":\"agent_end\",\"messages\":[]}\n",
+        );
+
+        let error = normalize_pi_headless_output(output, "json").expect_err("failed turn");
+        assert_eq!(
+            error,
+            "Pi reported an error: Codex error: model is not supported"
+        );
+        let silent = "{\"type\":\"session\",\"id\":\"pi-session\"}\n{\"type\":\"agent_end\",\"messages\":[]}\n";
+        assert_eq!(
+            normalize_pi_headless_output(silent, "json").expect_err("no answer"),
+            "Pi completed without an assistant response"
+        );
     }
 
     #[cfg(windows)]

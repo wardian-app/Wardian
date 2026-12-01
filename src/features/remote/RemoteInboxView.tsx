@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Bot, CheckCheck, ChevronDown, ChevronUp, Filter, GitBranch, Inbox, Terminal, Trash2, X } from "lucide-react";
-import type { QueueItem } from "../../types";
+import type { QueueFilterCategory, QueueItem } from "../../types";
+import { QUEUE_FILTER_CATEGORIES, QUEUE_FILTER_LABELS, queueFilterCategoryForItem } from "../queue/queueFilters";
 import { parseQueueActionChoices, type QueueActionChoice } from "../queue/actionChoices";
 import { ProviderQuestionDetails } from "../queue/ProviderQuestionDetails";
 import {
@@ -14,18 +15,13 @@ import { isClearableLegacyCompletion, providerChoiceAcknowledgementUnresolved } 
 import { useLazyQueueItems } from "../queue/useLazyQueueItems";
 import { useRemoteStore } from "./useRemoteStore";
 
-type RemoteInboxFilter = "all" | QueueItem["type"] | "automation_failed";
+type RemoteInboxFilter = "all" | QueueFilterCategory;
 const REMOTE_INBOX_FILTER_KEY = "wardian.remote.inboxFilter";
 
+/** The same categories as desktop Inbox, one at a time. */
 const filterOptions: readonly { value: RemoteInboxFilter; label: string }[] = [
   { value: "all", label: "All events" },
-  { value: "action_needed", label: "Action needed" },
-  { value: "agent_completed", label: "Agent completions" },
-  { value: "agent_turn_ended", label: "Claude turns ended" },
-  { value: "agent_update", label: "Agent updates" },
-  { value: "approval_request", label: "Approvals" },
-  { value: "automation_completed", label: "Automation completions" },
-  { value: "automation_failed", label: "Automation failures" },
+  ...QUEUE_FILTER_CATEGORIES.map((category) => ({ value: category, label: QUEUE_FILTER_LABELS[category] })),
 ];
 
 function storedFilter(): RemoteInboxFilter {
@@ -49,9 +45,7 @@ function relativeTime(ts: number): string {
 }
 
 function matchesFilter(item: QueueItem, filter: RemoteInboxFilter) {
-  if (filter === "all") return true;
-  if (filter === "automation_failed") return item.type === "automation_completed" && item.status === "failed";
-  return item.type === filter;
+  return filter === "all" || queueFilterCategoryForItem(item) === filter;
 }
 
 interface RemoteInboxCardProps {

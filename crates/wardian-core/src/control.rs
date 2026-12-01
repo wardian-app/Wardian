@@ -102,6 +102,12 @@ pub enum ControlRequest {
         operation_id: String,
         timeout_ms: u64,
     },
+    AgentSpawnRecover {
+        request: crate::agent_spawn::recovery::Request,
+    },
+    AgentSpawnAbandon {
+        request: crate::agent_spawn::recovery::abandon::Request,
+    },
     AgentUpdate {
         target: String,
         class: Option<String>,

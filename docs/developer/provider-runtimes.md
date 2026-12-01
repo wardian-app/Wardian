@@ -18,10 +18,11 @@ a prompt is recorded as committed only after its Inbox item is persisted.
 - Headless execution and interactive execution use the same provider-specific assumptions where possible. Differences should stay explicit in `manager.rs` instead of being hidden in frontend state.
 - Provider-native instruction discovery matters more than Wardian's abstract model. The backend adapts Wardian's files and directories to each CLI instead of expecting the CLI to understand Wardian directly.
 - Automation Agent nodes expose one run mode: `ephemeral`, `inherit_fresh`, or `inherit_resume`. Provider resume flags are emitted only for `inherit_resume`.
+- A successful headless run of an Off OpenCode or Pi agent publishes the provider conversation it created or confirmed, so the next headless message and `current` automations resume it. Agents whose sessions start fresh keep starting fresh. Antigravity identity is tracked separately in #1891.
 - `inherit_fresh` clones the selected agent's runtime configuration and scoped read context, but writes automation artifacts under an automation-run session ID and clears provider resume state.
 - Automation-spawned fresh runs skip interactive startup prompts. The automation node prompt is the first provider input.
 - Regular visible agents use the global `Regular agent sessions` setting unless the agent config sets `session_persistence` to `fresh` or `resume`. The agent-level `default` value inherits the global setting.
-- The regular-agent context menu **New Session** action archives the closing provider log before forcing a fresh provider launch. It clears both the backend PTY output buffer and frontend terminal scrollback cache while retaining the Wardian agent, habitat, and saved history. If the archive cannot be updated safely, replacement stops and Wardian shows the failure detail. A repeated request while a New Session is running for the same agent is refused at once with an explanatory message, and every outcome (finished, failed, or refused) is written to `<wardian-home>/wardian_debug.log`.
+- The regular-agent context menu **New Session** action archives the closing provider log before forcing a fresh provider launch. It clears both the backend PTY output buffer and frontend terminal scrollback cache while retaining the Wardian agent, habitat, and saved history. If the archive cannot be updated safely, replacement stops and Wardian shows the failure detail. A repeated request while a New Session is running for the same agent is refused at once with an explanatory message, and every outcome (finished, failed, or refused) is written to `<wardian-home>/wardian_debug.log`. Debug log entries begin with a UTC RFC 3339 timestamp with millisecond precision (for example, `2026-10-11T12:34:56.789Z`), followed by the original message. The log rotates to `wardian_debug.log.old` before the next append once it reaches 16 MiB.
 - Claude provider-log archive ownership prefers the exact raw-line observation ID. A legacy alias can recover an older row only when no exact owner exists; multiple alias owners fail closed, preserving their distinct history rows and source positions instead of joining them by matching prompt text. Other providers retain their provider-specific alias reconciliation.
 - Fallback JSONL events without a proven native per-event ID include their absolute source-row byte offset in the stable archive ID. Turn and request IDs can group several rows, so they do not qualify on their own. Identical rows at different offsets remain distinct across forward acquisition and full-tail projection; retries of the same row keep the same ID. Older pending capture states recover missing offsets by reverse-counting at most 16 MiB of source rows and validating the original raw line and row boundary. Capture fails closed without cursor advancement when that proof is unavailable. Existing Codex user-mirror identity remains turn- or sequence-bound, and fallback events do not claim ambiguous pre-offset hashes as legacy aliases.
 - Retrying the same unbound watch observation preserves its first published fallback source cursor, including after reopening the archive. Provider events can change the observation's display sequence without changing its source identity. Explicit cursors and native log provenance still require an exact source match.
@@ -204,6 +205,7 @@ Claude also runs directly in the real target workspace. Wardian does not use a p
 - Fresh Claude spawns use an explicit Wardian-generated `--session-id`.
 - This avoids a bootstrap phase just to discover the provider session ID.
 - Resume launches use `--resume <session_id>` and do not resend `--session-id` or `--name`.
+- Headless runs resume only an identity whose transcript Claude has written. An agent whose first input is headless starts its reserved identity with `--session-id`, as native delivery does.
 - Fresh resume of an existing Wardian agent uses a new transient Claude provider session ID while keeping the Wardian agent ID stable. After launch, Wardian stores the transient Claude ID as the next `resume_session`.
 
 ### Chat observation identity
@@ -546,7 +548,11 @@ Shared local Codex launches capture effective policy once for their runtime
 generation. The ordinary TUI receives direct `--sandbox` and
 `--ask-for-approval` choices, or the equivalent bypass flag, before its first
 thread load. Cold background starts and resumes send the same captured policy
-as explicit per-thread parameters alongside model and reasoning effort.
+as explicit per-thread parameters alongside model and reasoning effort, except
+that an Off agent's background owner captures `never` for approval. Wardian
+never answers approval requests and no terminal is attached, so Codex rejects
+an action that needs approval instead of waiting for the delivery timeout. The
+sandbox is unchanged.
 Supported policies explicitly capture the stock `user` approval-review route.
 Both cold background requests carry that reviewer. The ordinary TUI has no
 direct reviewer override. Initial saved resumes therefore prepare the captured
@@ -679,6 +685,7 @@ OpenCode uses a Wardian habitat as the provider command root when projected cont
 - OpenCode reads `AGENTS.md` natively when it exists in the working tree.
 - Wardian writes a runtime config file to `<habitat>/.opencode/opencode.json` and points OpenCode at it through `OPENCODE_CONFIG` (plus `OPENCODE_CONFIG_DIR`).
 - That injected config adds extra `AGENTS.md` files from Wardian include roots to `instructions`.
+- OpenCode pre-allows its discovered skill directories as external directories, but checks a file's real path. Wardian's injected config therefore allows each managed skill's resolved directory; otherwise reading a junctioned skill's own reference files prompts, and a headless run rejects the read.
 - Skills from Wardian include roots are junctioned into the config dir's `skills/` folder. There is no `skills.paths` config key: OpenCode 1.4.3 dropped it, so Wardian omits any `skills` key entirely.
 
 This is how OpenCode sees Wardian-managed class and agent context without forcing those files into the user repository.
@@ -760,6 +767,8 @@ The interactive `regular` TUI stays attached to the PTY. Wardian tails the
 version 3 session JSONL for user messages, assistant stop reasons, tool calls,
 tool results, and definitive completion. Headless automations use `--mode json`;
 `agent_end`, not a transient assistant message, is the final automation boundary.
+A failed Pi turn reports Pi's own `errorMessage`, such as a model the account
+cannot use, instead of a generic missing-answer error.
 
 Startup readiness uses the current generation's visible terminal frame. The Pi
 footer may wrap or truncate a long workspace path; readiness still requires its

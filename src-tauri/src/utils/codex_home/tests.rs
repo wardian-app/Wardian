@@ -27,6 +27,17 @@ fn startup_observation_absent_home_does_not_create_preparation_lock() {
 }
 
 #[test]
+fn spawn_abandon_does_not_treat_a_missing_habitat_as_an_absent_compact_profile() {
+    let fixture = Fixture::new();
+    let _guard = acquire_preparation(&fixture.home, "agent").unwrap();
+    let target = fixture.prepare();
+    let habitat = fixture.source.parent().unwrap();
+    std::fs::rename(habitat, habitat.with_file_name("retired-habitat")).unwrap();
+    assert!(target.join("unknown/nested/state.bin").is_file());
+    assert!(resolve_prepared_profile(&fixture.home, "agent").is_err());
+}
+
+#[test]
 fn startup_observation_revalidates_mapping_under_preparation_gate() {
     let fixture = Fixture::new();
     let advisory = resolve_managed_home(&fixture.home, "agent").unwrap();

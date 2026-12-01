@@ -1,9 +1,17 @@
 import { useMemo, useState } from "react";
-import { Bot, ChevronDown, ChevronUp, GitBranch, ListFilter, Terminal, Trash2 } from "lucide-react";
+import { Bot, ChevronDown, ChevronUp, GitBranch, ListFilter, Search, Terminal, Trash2, X } from "lucide-react";
 import { useQueueStore } from "../store/useQueueStore";
-import type { QueueItem } from "../types";
+import type { QueueFilterCategory, QueueItem } from "../types";
+import { useAgentNameStore } from "../features/agents/useAgentNameStore";
 import { DocsLink } from "../components/DocsLink";
-import { QUEUE_EVENT_LABELS, QUEUE_EVENT_TYPES, queueItemIsVisible } from "../features/queue/queueFilters";
+import {
+  QUEUE_FILTER_CATEGORIES,
+  QUEUE_FILTER_GROUPS,
+  QUEUE_FILTER_LABELS,
+  queueFilterCategoryForItem,
+  queueItemIsVisible,
+  queueItemMatchesSearch,
+} from "../features/queue/queueFilters";
 import { parseQueueActionChoices, type QueueActionChoice } from "../features/queue/actionChoices";
 import { ProviderQuestionDetails } from "../features/queue/ProviderQuestionDetails";
 import {
@@ -271,20 +279,22 @@ function QueueCard({ item, onOpenAgent, onSendAgentPrompt }: QueueCardProps) {
 interface QueueControlsProps {
   hasItems: boolean;
   hasReadItems: boolean;
+  counts: Record<QueueFilterCategory, number>;
   markAllRead: () => void;
   clearRead: () => void;
 }
 
-function QueueControls({ hasItems, hasReadItems, markAllRead, clearRead }: QueueControlsProps) {
+function QueueControls({ hasItems, hasReadItems, counts, markAllRead, clearRead }: QueueControlsProps) {
   const preferences = useQueueStore((s) => s.preferences);
   const setEventVisible = useQueueStore((s) => s.setEventVisible);
+  const setUnreadOnly = useQueueStore((s) => s.setUnreadOnly);
+  const showAllEvents = useQueueStore((s) => s.showAllEvents);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const visibleCount = QUEUE_EVENT_TYPES.filter((eventType) => preferences.visible_event_types[eventType]).length;
-  const filterLabel = visibleCount === QUEUE_EVENT_TYPES.length
-    ? "All events"
-    : visibleCount === 0
-      ? "None"
-      : `${visibleCount} shown`;
+  const visibleCount = QUEUE_FILTER_CATEGORIES.filter((category) => preferences.visible_event_types[category]).length;
+  const allCategories = visibleCount === QUEUE_FILTER_CATEGORIES.length;
+  const categoryLabel = allCategories ? "All events" : visibleCount === 0 ? "None" : `${visibleCount} of ${QUEUE_FILTER_CATEGORIES.length}`;
+  const filterLabel = preferences.unread_only ? (allCategories ? "Unread" : `${categoryLabel}, unread`) : categoryLabel;
+  const filtered = !allCategories || preferences.unread_only;
 
   return (
     <div className="flex items-center justify-between gap-2">
@@ -304,22 +314,47 @@ function QueueControls({ hasItems, hasReadItems, markAllRead, clearRead }: Queue
               <ChevronDown className="h-3 w-3" aria-hidden="true" />
             </button>
             {filtersOpen && (
-              <div className="absolute right-0 top-8 z-20 w-56 rounded-md border border-wardian-border bg-wardian-bg p-2 shadow-xl">
-                {QUEUE_EVENT_TYPES.map((eventType) => (
-                  <label
-                    key={`show-${eventType}`}
-                    className="flex items-center gap-2 rounded px-2 py-1.5 text-[12px] font-medium text-muted-neutral transition-colors hover:bg-wardian-card-bg-muted hover:text-primary"
-                  >
-                    <input
-                      type="checkbox"
-                      aria-label={`Show ${QUEUE_EVENT_LABELS[eventType].toLowerCase()}`}
-                      checked={preferences.visible_event_types[eventType]}
-                      onChange={(event) => setEventVisible(eventType, event.target.checked)}
-                      className="h-3 w-3 accent-[var(--color-wardian-accent)]"
-                    />
-                    {QUEUE_EVENT_LABELS[eventType]}
-                  </label>
+              <div className="absolute right-0 top-8 z-20 w-60 rounded-md border border-wardian-border bg-wardian-bg p-2 shadow-xl">
+                <label className="flex items-center gap-2 rounded px-2 py-1.5 text-[12px] font-medium text-muted-neutral transition-colors hover:bg-wardian-card-bg-muted hover:text-primary">
+                  <input
+                    type="checkbox"
+                    aria-label="Unread only"
+                    checked={preferences.unread_only}
+                    onChange={(event) => setUnreadOnly(event.target.checked)}
+                    className="h-3 w-3 accent-[var(--color-wardian-accent)]"
+                  />
+                  Unread only
+                </label>
+                {QUEUE_FILTER_GROUPS.map((group) => (
+                  <fieldset key={group.label} className="mt-1 border-t border-wardian-border pt-1">
+                    <legend className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wide text-muted-neutral">{group.label}</legend>
+                    {group.categories.map((category) => (
+                      <label
+                        key={`show-${category}`}
+                        className="flex items-center gap-2 rounded px-2 py-1.5 text-[12px] font-medium text-muted-neutral transition-colors hover:bg-wardian-card-bg-muted hover:text-primary"
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Show ${QUEUE_FILTER_LABELS[category].toLowerCase()}`}
+                          checked={preferences.visible_event_types[category]}
+                          onChange={(event) => setEventVisible(category, event.target.checked)}
+                          className="h-3 w-3 accent-[var(--color-wardian-accent)]"
+                        />
+                        <span className="min-w-0 flex-1">{QUEUE_FILTER_LABELS[category]}</span>
+                        <span className="text-[11px] tabular-nums text-muted-neutral" aria-hidden="true">{counts[category]}</span>
+                      </label>
+                    ))}
+                  </fieldset>
                 ))}
+                {filtered && (
+                  <button
+                    type="button"
+                    onClick={showAllEvents}
+                    className="mt-1 w-full border-t border-wardian-border px-2 pt-2 pb-1 text-left text-[12px] font-semibold text-muted-neutral hover:text-primary"
+                  >
+                    Show all events
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -344,6 +379,33 @@ function QueueControls({ hasItems, hasReadItems, markAllRead, clearRead }: Queue
   );
 }
 
+function InboxSearch({ query, onChange }: { query: string; onChange: (query: string) => void }) {
+  return (
+    <div className="relative">
+      <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-neutral" aria-hidden="true" />
+      <input
+        type="search"
+        aria-label="Search Inbox"
+        placeholder="Search by agent, automation or text"
+        value={query}
+        onChange={(event) => onChange(event.target.value)}
+        className="h-8 w-full rounded-md border border-wardian-border bg-wardian-card-bg-muted pl-7 pr-7 text-[12px] text-primary placeholder:text-muted-neutral focus:outline-none focus:ring-1 focus:ring-[var(--color-wardian-accent)]"
+      />
+      {query && (
+        <button
+          type="button"
+          aria-label="Clear search"
+          title="Clear search"
+          onClick={() => onChange("")}
+          className="absolute right-1 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-muted-neutral hover:text-primary"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export interface InboxViewProps {
   onOpenAgent?: (sessionId: string) => void;
   onSendAgentPrompt?: (sessionId: string, prompt: string, itemId: string) => Promise<void> | void;
@@ -358,16 +420,38 @@ export function InboxView({ onOpenAgent, onSendAgentPrompt }: InboxViewProps) {
   const preferences = useQueueStore((s) => s.preferences);
   const markAllRead = useQueueStore((s) => s.markAllRead);
   const clearRead = useQueueStore((s) => s.clearRead);
+  const showAllEvents = useQueueStore((s) => s.showAllEvents);
+  const agentNames = useAgentNameStore((s) => s.names);
+  const [query, setQuery] = useState("");
   const hasReadItems = items.some((item) => item.read && isClearableLegacyCompletion(item));
-  const visibleItems = useMemo(
-    () => items.filter((item) => queueItemIsVisible(item, preferences)),
-    [items, preferences],
-  );
+  const counts = useMemo(() => {
+    const counts = Object.fromEntries(QUEUE_FILTER_CATEGORIES.map((category) => [category, 0])) as Record<QueueFilterCategory, number>;
+    for (const item of items) counts[queueFilterCategoryForItem(item)] += 1;
+    return counts;
+  }, [items]);
+  const { visibleItems, hiddenUnread } = useMemo(() => {
+    const visibleItems: QueueItem[] = [];
+    let hiddenUnread = 0;
+    for (const item of items) {
+      const name = item.agent_session_id ? agentNames[item.agent_session_id] : undefined;
+      if (queueItemIsVisible(item, preferences) && queueItemMatchesSearch(item, query, name)) visibleItems.push(item);
+      else if (!item.read) hiddenUnread += 1;
+    }
+    return { visibleItems, hiddenUnread };
+  }, [items, preferences, query, agentNames]);
+  const showEverything = () => { setQuery(""); showAllEvents(); };
   const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems);
 
   return (
     <div className="queue-view flex flex-col h-full min-h-0 p-4 gap-4">
-      <QueueControls hasItems={items.length > 0} hasReadItems={hasReadItems} markAllRead={markAllRead} clearRead={clearRead} />
+      <QueueControls hasItems={items.length > 0} hasReadItems={hasReadItems} counts={counts} markAllRead={markAllRead} clearRead={clearRead} />
+      {items.length > 0 && <InboxSearch query={query} onChange={setQuery} />}
+      {hiddenUnread > 0 && (
+        <p role="status" className="-mt-2 text-xs text-muted-neutral">
+          {hiddenUnread} unread {hiddenUnread === 1 ? "item is" : "items are"} hidden by filters.{" "}
+          <button type="button" className="font-semibold underline hover:text-primary" onClick={showEverything}>Show all</button>
+        </p>
+      )}
 
       {inboxNotificationsTruncated && (
         <p role="status" className="text-xs text-[var(--color-wardian-warning)]">
@@ -395,7 +479,10 @@ export function InboxView({ onOpenAgent, onSendAgentPrompt }: InboxViewProps) {
         </div>
       ) : visibleItems.length === 0 ? (
         <div className="flex-1 flex items-center justify-center">
-          <p className="text-sm font-semibold text-primary">No matching Inbox items.</p>
+          <div className="text-center">
+            <p className="text-sm font-semibold text-primary">No matching Inbox items.</p>
+            <button type="button" className="mt-2 text-xs font-semibold text-muted-neutral underline hover:text-primary" onClick={showEverything}>Show all events</button>
+          </div>
         </div>
       ) : (
         <div

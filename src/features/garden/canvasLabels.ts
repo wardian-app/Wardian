@@ -120,7 +120,7 @@ export function crownLabels(unit: GardenAgentUnit, scale: number, selected = fal
   const result: CanvasLabel[] = [];
   for (const [index, glyph] of shown.entries()) {
     const reveal = crownReveal(scale, index);
-    const migration = crownConvergence(positions[index], index, convergence);
+    const migration = crownConvergence(positions[index], index, convergence, unit.crown.length);
     if (reveal.opacity <= 0 || reveal.labelOpacity * migration.labelOpacity <= 0) continue;
     const position = { x: unit.position.x + migration.x, y: unit.position.y + migration.y };
     result.push({ id: crownLabelId(unit.ref.id, glyph.entryRef), priority: selected ? 100 : 55,

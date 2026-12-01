@@ -42,6 +42,11 @@ wardian delivery show <interaction-id>
 wardian delivery capabilities <agent-name-or-uuid>
 ```
 
+When an Off agent's native transport is unavailable before submission (an
+OpenCode HTTP owner and a Pi TUI bridge both need a live agent), the message is
+delivered by a headless provider process and the native record ends as
+`failed_before_submit`, with a detail naming that fallback.
+
 Historical native-delivery evidence is distinct from a canonical task receipt.
 Never automatically retry uncertain submission. A task is complete only when
 its authorized recipient records a correlated reply; native acceptance and

@@ -1403,6 +1403,12 @@ pub struct ArchiveVacancyArgs {
     pub approval_text: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SpawnRecoveryAction {
+    FinalizeRegistered,
+    LaunchIfAbsent,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
     /// Show one agent, or the managed session when no target is supplied.
@@ -1493,6 +1499,28 @@ pub enum AgentCommand {
         operation_id: String,
         #[arg(long, default_value = "60s")]
         timeout: String,
+    },
+    /// Ask the current desktop owner to recover an exact uncertain Codex spawn.
+    SpawnRecover {
+        operation_id: String,
+        #[arg(long)]
+        expected_attempt: String,
+        #[arg(long)]
+        expected_model: String,
+        #[arg(long, value_enum)]
+        action: SpawnRecoveryAction,
+    },
+    /// Release the name of an exact uncertain Codex spawn after verifying provider absence.
+    SpawnAbandon {
+        operation_id: String,
+        #[arg(long)]
+        expected_attempt: String,
+        /// Required when spawn-status reports a provider session ID.
+        #[arg(long)]
+        expected_provider_session: Option<String>,
+        /// Confirm there is no rollout, indexed session or running provider for this identity.
+        #[arg(long, required = true)]
+        confirm_no_provider_effect: bool,
     },
     /// Update live agent configuration without restarting the provider process.
     Update {
@@ -2967,6 +2995,64 @@ mod tests {
             Some(AgentCommand::SpawnWait { operation_id: ref parsed, ref timeout })
                 if parsed == operation_id && timeout == "12s"
         ));
+    }
+
+    #[test]
+    fn spawn_recovery_requires_action_attempt_and_exact_model_arguments() {
+        let operation = "b060d2ae-270d-4adc-a373-cbb2802d9c70";
+        let attempt = "b060d2ae-270d-4adc-a373-cbb2802d9c71";
+        let required = ["wardian", "agent", "spawn-recover", operation];
+        let flags = [
+            ["--action", "finalize-registered"],
+            ["--expected-attempt", attempt],
+            ["--expected-model", "fixture-model"],
+        ];
+        for missing in 0..flags.len() {
+            let args = required.into_iter().chain(
+                flags
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != missing)
+                    .flat_map(|(_, pair)| pair.iter().copied()),
+            );
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let cli =
+            Cli::try_parse_from(required.into_iter().chain(flags.into_iter().flatten())).unwrap();
+        let Command::Agent(args) = cli.command else {
+            panic!()
+        };
+        assert!(matches!(args.command,
+            Some(AgentCommand::SpawnRecover {
+                operation_id, expected_attempt, expected_model,
+                action: SpawnRecoveryAction::FinalizeRegistered,
+            }) if operation_id == operation && expected_attempt == attempt && expected_model == "fixture-model"
+        ));
+    }
+
+    #[test]
+    fn spawn_abandon_requires_exact_identity_and_explicit_confirmation() {
+        let args = [
+            "wardian",
+            "agent",
+            "spawn-abandon",
+            "operation",
+            "--expected-attempt",
+            "attempt",
+            "--expected-provider-session",
+            "session",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli =
+            Cli::try_parse_from(args.into_iter().chain(["--confirm-no-provider-effect"])).unwrap();
+        let Command::Agent(args) = cli.command else {
+            panic!()
+        };
+        assert!(matches!(args.command, Some(AgentCommand::SpawnAbandon {
+            operation_id, expected_attempt, expected_provider_session,
+            confirm_no_provider_effect: true,
+        }) if operation_id == "operation" && expected_attempt == "attempt"
+            && expected_provider_session.as_deref() == Some("session")));
     }
 
     #[test]

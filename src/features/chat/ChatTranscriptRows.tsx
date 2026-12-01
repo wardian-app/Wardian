@@ -1,8 +1,12 @@
-import { Check, ChevronRight } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, LoaderCircle } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { AgentChatDetail, AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types";
 import { CommittedTurn } from "./CommittedTurn";
+import { InboundMessageRow } from "./InboundMessageRow";
+import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
+import { useFullMessageText } from "./chatFullText";
+import { TurnWork } from "./TurnWork";
 import { utf8Window } from "./chatReadState";
 import {
   classifyActivityLanguage,
@@ -115,6 +119,9 @@ export function ChatTranscriptRow({
   if (row.kind === "committed_turn") return <CommittedTurn row={row} agentIsWorking={agentIsWorking} isSubmitting={isSubmitting}
     linkHandling={linkHandling} onApprovalSubmit={onApprovalSubmit} onOpenFile={onOpenFile} liveApprovalId={liveApprovalId}
     onLoadDetail={onLoadDetail} onLoadStepDetail={onLoadStepDetail} workExpansion={workExpansion} detailsDisabled={detailsDisabled} />;
+  if (row.kind === "turn_work") return <TurnWork row={row} agentIsWorking={agentIsWorking} isSubmitting={isSubmitting}
+    linkHandling={linkHandling} onApprovalSubmit={onApprovalSubmit} onOpenFile={onOpenFile} liveApprovalId={liveApprovalId}
+    onLoadDetail={onLoadDetail} onLoadStepDetail={onLoadStepDetail} workExpansion={workExpansion} detailsDisabled={detailsDisabled} />;
   if (row.kind === "turn_change_summary") return <TurnChangeCard onOpenFile={onOpenFile} row={row} />;
   return row.kind === "work_group" ? <WorkGroupRow agentIsWorking={agentIsWorking} onLoadDetail={onLoadDetail} row={row} workExpansion={workExpansion} />
     : row.event.kind === "memory" ? <MemoryRow event={row.event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />
@@ -137,13 +144,22 @@ function hasChatBodyDetails(event: AgentChatEvent): boolean {
   return typeof event.metadata.chat_detail_ref === "string" || event.metadata.chat_body_pending === true || event.metadata.chat_body_unavailable === true;
 }
 
-function ChatEventDetails({ events, load }: { events: AgentChatEvent[]; load?: ChatDetailLoader }) {
+export function ChatEventDetails({ events, load }: { events: AgentChatEvent[]; load?: ChatDetailLoader }) {
   return <>
     {events.filter(hasChatBodyDetails).map((event) => {
       const displayKey = typeof event.metadata.chat_display_key === "string" ? event.metadata.chat_display_key : event.id;
       return <ChatBodyDetails event={event} key={JSON.stringify([displayKey, chatBodyCacheIdentity(event)])} load={load} />;
     })}
   </>;
+}
+
+/** A quiet chevron that continues a clipped body; its label is the tooltip and accessible name. */
+function BodyMoreButton({ busy, label, onClick }: { busy: boolean; label: string; onClick: () => void }) {
+  const Icon = busy ? LoaderCircle : ChevronDown;
+  return <button type="button" aria-label={label} title={label} disabled={busy} onClick={onClick}
+    className="chat-body-more -ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-neutral hover:bg-[var(--color-wardian-card-bg-muted)] hover:text-primary">
+    <Icon className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+  </button>;
 }
 
 function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDetailLoader }) {
@@ -203,7 +219,7 @@ function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDe
   };
   return <div className="px-3 py-1 text-xs text-muted-neutral">
     {opened && (text || !unavailable) ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-primary">{text || "Details are updating."}</pre> : null}
-    {next && load ? <button type="button" className="underline hover:text-primary" disabled={busy} onClick={() => void readMore()}>{busy ? "Loading details..." : text ? "Read more" : "Show full details"}</button>
+    {next && load ? <BodyMoreButton busy={busy} label={busy ? "Loading details..." : text ? "Read more" : "Show full details"} onClick={() => void readMore()} />
       : !unavailable && event.metadata.chat_body_pending === true ? <span>Details are updating.</span> : null}
     {unavailable ? <span role="status" className="ml-2">Saved details are unavailable.</span>
       : error ? <span role="status" className="ml-2">Details are updating. Retry when history is ready.</span> : null}
@@ -264,14 +280,35 @@ export function MessageRow({
   onLoadDetail?: ChatDetailLoader;
 }) {
   const role = event.role ?? "assistant";
-  const text = event.text?.trimEnd() || event.title || "";
+  // A clipped preview with saved detail can still be a delivery; its full text decides.
+  const inbound = role === "user" ? inboundMessage(event.text, hasChatBodyDetails(event)) : null;
+  if (inbound) return <InboundMessageRow event={event} message={inbound} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
+  return <PlainMessageRow event={event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
+}
+
+/** A message as the operator or agent wrote it, shown in full once its clipped preview's saved text loads. */
+function PlainMessageRow({
+  event,
+  linkHandling,
+  onLoadDetail,
+}: {
+  event: AgentChatEvent;
+  linkHandling?: ChatMarkdownLinkHandling;
+  onLoadDetail?: ChatDetailLoader;
+}) {
+  const role = event.role ?? "assistant";
+  const full = useFullMessageText(event, onLoadDetail);
+  const raw = full ?? event.text;
+  // A paste that is the whole message shows as its own text, not Claude Code's tags.
+  const source = role === "user" && raw ? unwrapPastedContent(raw, full === null && hasChatBodyDetails(event)) : raw;
+  const text = source?.trimEnd() || event.title || "";
   const isAssistant = role === "assistant";
   const isCardRole = role === "system" || role === "tool";
   const content = <>{text ? (
     <ChatMarkdown linkHandling={linkHandling} source={text} />
   ) : (
     <div className="text-[13px] leading-5 text-muted-neutral">No message content</div>
-  )}<ChatEventDetails events={[event]} load={onLoadDetail} /></>;
+  )}{full === null ? <ChatEventDetails events={[event]} load={onLoadDetail} /> : null}</>;
 
   if (isCardRole) {
     return (

@@ -569,8 +569,9 @@ Every CLI spawn uses a durable operation key. The default command waits up to
 60 seconds for registration and preserves the normal agent JSON output. Use
 `--wait-timeout <duration>` to choose a shorter observation window. If the wait
 ends first, the error includes the operation key and a `spawn-status` command.
-`spawn-status` reads the current operation; `spawn-wait` observes it for up to
-60 seconds. `--async` returns the operation receipt immediately.
+`spawn-status` reads the current operation. `spawn-wait` observes it for up to
+60 seconds. Both include `operation.attempt_id` once an attempt exists.
+`--async` returns the operation receipt immediately.
 
 Reuse `--operation-id <uuid>` with the same provider, class, name, workspace,
 model, and reasoning effort when retrying an uncertain submission. The key is
@@ -592,6 +593,68 @@ roster discrepancy; it does not promise provider input readiness.
 `outcome_unknown` means Wardian could not prove whether launch completed. Check
 the roster and operation status before taking further action; a new key would
 create a separate spawn.
+
+If an uncertain Codex launch left no provider effect, use `spawn-status` to
+read its exact `attempt_id` and `provider_session_id`. Verify that neither a
+running Codex session nor a saved rollout or indexed thread exists for that
+provider session, then ask the local desktop owner to abandon that attempt.
+
+```bash
+wardian agent spawn-abandon <operation-id> --expected-attempt <attempt-id> --expected-provider-session <provider-session-id> --confirm-no-provider-effect
+```
+
+Wardian checks the managed and upstream Codex stores, and refuses when it
+finds evidence or cannot complete the check. If `spawn-status` has no provider
+session ID, omit `--expected-provider-session`. Wardian then requires an exact
+startup record proving the attempt stopped before launching. After abandonment, the original
+operation remains visible as `failed` with `spawn_abandoned_by_operator`.
+The reserved name is available for a new spawn and the unregistered roster
+entry is removed. Provider files and interaction history are preserved. An
+identical request returns the original audit receipt.
+
+List and show can display a saved agent that the current desktop has not
+loaded. Lifecycle mutations report `spawn_outcome_unknown` for a
+quarantined spawn and identify the operation to inspect. Other unloaded
+saved agents report `agent_not_loaded`.
+
+For a Codex attempt that reached registration, the local desktop owner can
+finalize the durable metadata. Supply the exact operation, attempt, and
+configured model from the original operation evidence.
+
+```bash
+wardian agent spawn-recover <operation-id> --expected-attempt <attempt-id> --expected-model <model> --action finalize-registered
+```
+
+A live finalization verifies the exact idle native runtime. For an ordinary
+Codex spawn left `outcome_unknown` after registration, the desktop can also
+finalize while the agent is off. This requires the unique saved roster entry,
+matching SQLite summary and name claim, a durable attachment recorded during
+that attempt, and the exact rollout in the original Codex projection. If shutdown
+withdrew the attachment, Wardian requires a completed turn near the end of that
+same rollout, after the unconfirmed result and before withdrawal. Bootstrap evidence alone leaves
+quarantine intact. The command leaves the provider stopped and makes the
+recovered agent available to `wardian agent restart`. Startup checks eligible
+saved registrations before
+normal roster restoration and retains quarantine when the proof is incomplete.
+
+An exact retry of a completed finalization returns its audit receipt,
+including the confirmed model. The original request, attempt and provider
+history are preserved.
+
+For a fully prepared Codex attempt interrupted before launch authorization,
+exclusive startup can record the pre-effect evidence required by
+`launch-if-absent`. Use the same operation ID and the interrupted attempt ID.
+Supply the exact model for the new attempt.
+
+```bash
+wardian agent spawn-recover <operation-id> --expected-attempt <attempt-id> --expected-model <model> --action launch-if-absent
+```
+
+A successful response reports an `accepted_attempt_id` and `effective_model`.
+Use `spawn-status` to check registration. If the acceptance reply was lost,
+repeat the original action, attempt ID, and model to retrieve the same receipt.
+A witnessed operation can launch once, and startup never replays an interrupted
+recovery attempt. Legacy uncertain attempts and occupied identities stay blocked.
 
 Legacy spawn, clone, or rename can report `[agent-name-ownership-pending]`
 after publication. The error includes the stable agent and attempt IDs. Keep

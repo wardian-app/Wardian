@@ -97,9 +97,14 @@ by the final answer, in both desktop and Remote Chat. Open the summary to see
 ordered steps and muted narration, then **Show output** on a step to inspect
 its input and retained output. JSON is formatted only inside that detail.
 Long output stays in a bounded scrolling area; **Earlier output not shown**
-marks a clipped tail. Counts marked **at least** are incomplete. Older history,
-unproven turn membership, other providers, and previews without a proven saved
-conversation retain the existing Work log presentation.
+marks a clipped tail. Counts marked **at least** are incomplete.
+
+Every other turn reads the same way: your message, one collapsed
+**Worked · N steps** line, then the agent's last message as the answer. Open
+that line to see the turn's steps, Work logs and muted narration in order.
+**Working** marks a turn whose latest row is still a step. **Earlier work**
+marks steps whose prompt is on an older page. Approvals stay visible outside
+the summary.
 
 Chat opens with the available recent messages while turn qualification runs
 later. Running agents keep the composer available before the turn view appears.
@@ -113,7 +118,7 @@ interrupted without completion evidence shows **Incomplete** and retains its
 partial output. Replaced sources and privacy changes retract the old view.
 
 Codex custom `exec` calls appear as work steps even when their input is code
-rather than a shell command. Open **Show output** (or **Show full details** in
+rather than a shell command. Open **Show output** (or the chevron below the preview in
 legacy Work logs) on the step to inspect
 the original input alongside the tool's output.
 
@@ -173,6 +178,14 @@ notice provides a **Retry** action.
 - Use the card menu for agent lifecycle actions. These actions affect the runtime; closing the Agents tab does not.
 
 Auto adds columns only when the pane can support their preferred working width and permits vertical overflow. Below that threshold it switches to a one-column roster without hiding agents. Grid always honors the user's chosen tracks and row sizing instead of silently changing the user's arrangement.
+
+## Resource Sampling Gaps
+
+If process sampling temporarily cannot finish, an agent retains its last sampled
+CPU, memory, and uptime for display. These values can be stale during the gap;
+they do not establish whether the process is alive. Fresh sampling resumes
+updates automatically. Replacement sessions do not inherit the previous
+runtime's resource values.
 
 ## Important Boundaries
 

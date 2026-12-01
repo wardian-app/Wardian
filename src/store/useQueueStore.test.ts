@@ -69,10 +69,13 @@ describe("useQueueStore - preferences", () => {
 
     expect(preferences.visible_event_types).toEqual({
       action_needed: true,
+      approval_request: true,
       agent_completed: true,
+      agent_update: true,
       automation_completed: true,
       automation_failed: true,
     });
+    expect(preferences.unread_only).toBe(false);
     expect(preferences.desktop_notifications).toEqual({
       action_needed: true,
       agent_completed: false,
@@ -105,7 +108,9 @@ describe("useQueueStore - preferences", () => {
 
     expect(useQueueStore.getState().preferences.visible_event_types).toEqual({
       action_needed: true,
+      approval_request: true,
       agent_completed: false,
+      agent_update: true,
       automation_completed: true,
       automation_failed: true,
     });
@@ -126,6 +131,17 @@ describe("useQueueStore - preferences", () => {
     expect(preferences.sound_notifications.action_needed).toBe(false);
     expect(preferences.sound_volume).toBe(0.75);
     expect(mockInvoke).toHaveBeenCalledWith("save_queue_preferences", { preferences });
+  });
+
+  it("persists the unread-only filter and resets every filter on show all", () => {
+    useQueueStore.getState().setEventVisible("approval_request", false);
+    useQueueStore.getState().setUnreadOnly(true);
+    expect(useQueueStore.getState().preferences).toMatchObject({ unread_only: true, visible_event_types: { approval_request: false } });
+    useQueueStore.getState().showAllEvents();
+    const { preferences } = useQueueStore.getState();
+    expect(preferences.unread_only).toBe(false);
+    expect(Object.values(preferences.visible_event_types).every(Boolean)).toBe(true);
+    expect(mockInvoke).toHaveBeenLastCalledWith("save_queue_preferences", { preferences });
   });
 
   it("clamps persisted sound volume preference changes", () => {

@@ -36,6 +36,9 @@ history browsing and disable message, approval, interrupt, and model changes.
 The history model picker and an Off agent's configuration show the saved model
 or provider default until you choose **Choose model**. That explicit action
 discovers available models; opening history or selecting an Off agent does not.
+When you activate **Choose model** with the keyboard, focus moves to the model
+selector once discovery finishes. If you move elsewhere while it loads, your
+new focus stays where you left it.
 
 ## Work with Tabs and Panes
 
@@ -194,9 +197,8 @@ another page. History can continue updating in the background while recent
 messages remain visible. On first open, submitted messages remain visible while
 Chat waits for its first usable history page.
 
-Explicit full-history inspection still returns the complete recorded
-conversation. Background turn-completion evidence also continues to use full
-transcripts while Chat opens and pages through its recent window.
+Explicit full-history inspection returns the recorded conversation. Background
+turn completion follows capture progress independently of opening Chat.
 
 Older pages replace the newer end once the loaded window reaches its limit.
 Updates preserve the older rows you are reading. **Jump to latest** returns to
@@ -204,8 +206,9 @@ recent messages; submitting a prompt also returns there.
 If an update cannot be confirmed, the current rows and older position remain
 visible with the existing **Retry Chat** action.
 
-Long messages and tool output start with a compact preview. **Show full
-details** opens the first chunk; **Read more** continues through the body.
+Long messages and tool output start with a compact preview. A small chevron
+below it (**Show full details**) opens the first chunk; the chevron that
+remains (**Read more**) continues through the body.
 Opened details retain a bounded text window, so reading a large payload does
 not keep its entire contents in the browser.
 
@@ -214,18 +217,19 @@ The event preview and older history remain available. Detail chunks already
 saved before the file disappeared remain readable.
 
 Tool edits retain compact patch or before/after previews and file-change
-summaries. A truncated input is labelled as a preview; **Show full details**
+summaries. A truncated input is labelled as a preview; its chevron
 opens the original tool arguments. Clear empties the desktop Chat view and
 rejects earlier reads and submission acknowledgements.
 
-Chat is a view of the backend-owned archive and admitted provider source.
-Loading and updating this view does not resend prompts or require an archive
-repair command. A submitted prompt remains visible until its exact committed
-archive row is confirmed. Identical text alone cannot confirm it.
+Chat reads the conversation archive and its owned artifacts. A submitted
+prompt remains visible until its exact committed archive row is confirmed.
+Identical text alone cannot confirm it. Turning off conversation logging
+stops new capture while keeping previously authorized archive history
+readable.
 
-When an owned provider source is reconciled, older captured messages retain
-their original entries. If source ownership cannot be verified, history can
-remain updating while recent admitted messages stay visible.
+When an owned provider source is reconciled, older captured messages keep
+their original entries. If Wardian cannot verify a source or artifact, it
+reports the unavailable history and keeps the archive files in place.
 
 ### Terminal ownership
 

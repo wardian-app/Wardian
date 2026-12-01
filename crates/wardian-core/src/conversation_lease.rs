@@ -60,6 +60,19 @@ impl ConversationLease {
             acquisition_id: self.acquisition_id.clone(),
         }
     }
+
+    /// Matches immutable lifecycle ownership. Heartbeats may change the expiry.
+    pub fn same_lifecycle_transition_acquisition(&self, expected: &Self) -> bool {
+        self.mode == "lifecycle_transition"
+            && self.owner_kind == expected.owner_kind
+            && self.owner_id == expected.owner_id
+            && self.acquisition_id == expected.acquisition_id
+            && self.started_at == expected.started_at
+            && self.agent_id == expected.agent_id
+            && self.provider == expected.provider
+            && self.resume_session == expected.resume_session
+            && self.owner_node_id == expected.owner_node_id
+    }
 }
 
 /// Releases a persisted lease when its owning operation ends or is cancelled.
@@ -378,6 +391,18 @@ pub fn load_leases_checked() -> Result<Vec<ConversationLease>, String> {
     Ok(file.leases)
 }
 
+/// Run a read-only inspection while the ordinary cross-process lease writers
+/// are excluded. The callback must not acquire a conversation lease.
+pub(crate) fn inspect_leases_locked<T>(
+    inspect: impl FnOnce(&[ConversationLease]) -> T,
+) -> Result<T, String> {
+    let _process_guard = LEASE_FILE_LOCK
+        .lock()
+        .map_err(|_| "conversation lease lock poisoned".to_string())?;
+    let _file_guard = acquire_lease_file_lock()?;
+    Ok(inspect(&load_leases_checked()?))
+}
+
 pub fn save_leases(leases: &[ConversationLease]) -> std::io::Result<()> {
     let path = lease_path()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no wardian home"))?;
@@ -400,6 +425,93 @@ pub fn try_acquire_lease(
     lease: ConversationLease,
     now_rfc3339: &str,
 ) -> Result<ConversationLeaseAcquireOutcome, String> {
+    try_acquire_lease_inner(lease, now_rfc3339, None, |_| false)
+}
+
+/// Acquires a startup restore lease, reclaiming only a structurally valid
+/// provider-spawn transition for the same agent whose owning Wardian process
+/// is confirmed gone. The liveness callback runs while both lease locks are
+/// held and must not access the lease store.
+pub fn try_acquire_restore_lease(
+    lease: ConversationLease,
+    now_rfc3339: &str,
+    expected_transition: Option<&ConversationLease>,
+    mut process_is_gone: impl FnMut(u32) -> bool,
+) -> Result<ConversationLeaseAcquireOutcome, String> {
+    if reclaimable_provider_spawn_pid(&lease).is_none() {
+        return Err("restore lease must have a valid provider-spawn owner identity".to_string());
+    }
+    try_acquire_lease_inner(lease, now_rfc3339, expected_transition, |pid| {
+        process_is_gone(pid)
+    })
+}
+
+/// Prunes expired ordinary leases while retaining expired clear acquisitions
+/// that still fence an in-flight retry, and uncertain previous-provider holds
+/// that require operator verification.
+pub fn prune_expired_leases_persisted(now_rfc3339: &str) -> Result<usize, String> {
+    let now = parse_rfc3339_utc(now_rfc3339)
+        .ok_or_else(|| "invalid conversation lease pruning time".to_string())?;
+    let _process_guard = LEASE_FILE_LOCK
+        .lock()
+        .map_err(|_| "conversation lease lock poisoned".to_string())?;
+    let _file_guard = acquire_lease_file_lock()?;
+    let mut leases = load_leases_checked()?;
+    let removed = prune_expired_lease_records(&mut leases, now);
+    if removed > 0 {
+        save_leases(&leases)
+            .map_err(|error| format!("failed to save pruned conversation leases: {error}"))?;
+    }
+    Ok(removed)
+}
+
+/// Rejects a retargeted or replaced transition, including a newer retained
+/// clear, even if it expired before this locked acquisition.
+pub fn try_acquire_lease_after_lifecycle_transition(
+    lease: ConversationLease,
+    now_rfc3339: &str,
+    expected: &ConversationLease,
+) -> Result<ConversationLeaseAcquireOutcome, String> {
+    try_acquire_lease_inner(lease, now_rfc3339, Some(expected), |_| false)
+}
+
+/// Finds a changed acquisition for the observed operation or a strictly newer
+/// local clear for the same agent. An expired clear can still supersede the
+/// retry intent. Its timestamp establishes ordering only.
+pub fn find_changed_lifecycle_acquisition<'a>(
+    leases: &'a [ConversationLease],
+    expected: &ConversationLease,
+) -> Option<&'a ConversationLease> {
+    let expected_clear_start = local_clear_started_at(expected);
+    leases.iter().find(|lease| {
+        if lease.owner_kind == expected.owner_kind && lease.owner_id == expected.owner_id {
+            return !lease.same_lifecycle_transition_acquisition(expected);
+        }
+        lease.agent_id == expected.agent_id
+            && expected_clear_start.is_some_and(|expected_start| {
+                local_clear_started_at(lease).is_some_and(|start| start > expected_start)
+            })
+    })
+}
+
+fn local_clear_started_at(lease: &ConversationLease) -> Option<chrono::DateTime<chrono::Utc>> {
+    if lease.mode != "lifecycle_transition"
+        || lease.owner_kind != "agent_lifecycle"
+        || lease.owner_node_id.is_some()
+        || lease.acquisition_id.trim().is_empty()
+    {
+        return None;
+    }
+    uuid::Uuid::parse_str(lease.owner_id.strip_prefix("clear:")?).ok()?;
+    parse_rfc3339_utc(&lease.started_at)
+}
+
+fn try_acquire_lease_inner(
+    lease: ConversationLease,
+    now_rfc3339: &str,
+    expected_transition: Option<&ConversationLease>,
+    mut process_is_gone: impl FnMut(u32) -> bool,
+) -> Result<ConversationLeaseAcquireOutcome, String> {
     if lease.acquisition_id.trim().is_empty() {
         return Err("conversation lease acquisition id is required".to_string());
     }
@@ -409,16 +521,89 @@ pub fn try_acquire_lease(
         .map_err(|_| "conversation lease lock poisoned".to_string())?;
     let _file_guard = acquire_lease_file_lock()?;
     let mut leases = load_leases_checked()?;
-    if let Some(conflict) =
-        find_active_conflict(&leases, &lease.agent_id, &lease.resume_session, now_rfc3339)
+    let now = parse_rfc3339_utc(now_rfc3339).unwrap_or_else(chrono::Utc::now);
+    let mut changed = prune_expired_lease_records(&mut leases, now) > 0;
+    if let Some(conflict) = expected_transition
+        .and_then(|expected| find_changed_lifecycle_acquisition(&leases, expected))
     {
+        if changed {
+            save_leases(&leases)
+                .map_err(|error| format!("failed to save pruned conversation leases: {error}"))?;
+        }
         return Ok(ConversationLeaseAcquireOutcome::Conflict(Box::new(
             conflict.clone(),
         )));
     }
+    while let Some(conflict) =
+        find_active_conflict(&leases, &lease.agent_id, &lease.resume_session, now_rfc3339)
+    {
+        if conflict.agent_id != lease.agent_id {
+            if changed {
+                save_leases(&leases).map_err(|error| {
+                    format!("failed to save pruned conversation leases: {error}")
+                })?;
+            }
+            return Ok(ConversationLeaseAcquireOutcome::Conflict(Box::new(
+                conflict.clone(),
+            )));
+        }
+        let Some(pid) = reclaimable_provider_spawn_pid(conflict) else {
+            if changed {
+                save_leases(&leases).map_err(|error| {
+                    format!("failed to save pruned conversation leases: {error}")
+                })?;
+            }
+            return Ok(ConversationLeaseAcquireOutcome::Conflict(Box::new(
+                conflict.clone(),
+            )));
+        };
+        if !process_is_gone(pid) {
+            if changed {
+                save_leases(&leases).map_err(|error| {
+                    format!("failed to save pruned conversation leases: {error}")
+                })?;
+            }
+            return Ok(ConversationLeaseAcquireOutcome::Conflict(Box::new(
+                conflict.clone(),
+            )));
+        }
+        let Some(index) = leases.iter().position(|lease| lease == conflict) else {
+            return Err("conversation lease changed during locked reclaim".to_string());
+        };
+        leases.remove(index);
+        changed = true;
+    }
     add_or_replace_owner(&mut leases, lease);
     save_leases(&leases).map_err(|error| format!("failed to save conversation lease: {error}"))?;
     Ok(ConversationLeaseAcquireOutcome::Acquired)
+}
+
+fn reclaimable_provider_spawn_pid(lease: &ConversationLease) -> Option<u32> {
+    if lease.owner_kind != "provider_spawn"
+        || lease.mode != "lifecycle_transition"
+        || lease.owner_node_id.is_some()
+        || uuid::Uuid::parse_str(&lease.acquisition_id).is_err()
+    {
+        return None;
+    }
+    let (pid, instance_id) = lease.owner_id.split_once(':')?;
+    let pid = pid.parse::<u32>().ok().filter(|pid| *pid != 0)?;
+    uuid::Uuid::parse_str(instance_id).ok()?;
+    Some(pid)
+}
+
+fn prune_expired_lease_records(
+    leases: &mut Vec<ConversationLease>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    let original_len = leases.len();
+    leases.retain(|lease| {
+        if lease.mode == "uncertain_previous_provider" || local_clear_started_at(lease).is_some() {
+            return true;
+        }
+        parse_rfc3339_utc(&lease.expires_at).is_none_or(|expires_at| expires_at > now)
+    });
+    original_len - leases.len()
 }
 
 pub fn acquire_lease(lease: ConversationLease, now_rfc3339: &str) -> Result<(), String> {
@@ -494,6 +679,112 @@ pub fn renew_lease_owner_persisted(
     save_leases(&leases)
         .map_err(|error| format!("failed to save conversation lease renewal: {error}"))?;
     Ok(true)
+}
+
+/// The witnessed launch can change native scope once, from empty to its new
+/// rollout. Clock and conflict checks share the file-locked renewal.
+pub enum CodexRecoveryLeaseScope<'a> {
+    Current,
+    Exact {
+        agent_id: &'a str,
+        native_id: &'a str,
+    },
+    Attach {
+        agent_id: &'a str,
+        native_id: &'a str,
+    },
+}
+
+pub fn refresh_codex_recovery_lease_persisted(
+    owner: &ConversationLeaseOwner,
+    duration: chrono::Duration,
+    scope: CodexRecoveryLeaseScope<'_>,
+) -> Result<bool, String> {
+    let _process_guard = LEASE_FILE_LOCK
+        .lock()
+        .map_err(|_| "conversation lease lock poisoned".to_string())?;
+    let _file_guard = acquire_lease_file_lock()?;
+    let mut leases = load_leases_checked()?;
+    let now = chrono::Utc::now();
+    let Some((index, target)) = active_codex_recovery_lease(&leases, owner, scope, now) else {
+        return Ok(false);
+    };
+    let target = target.to_owned();
+    let lease = &mut leases[index];
+    lease.resume_session = target;
+    lease.heartbeat_at = now.to_rfc3339();
+    lease.expires_at = (now + duration).to_rfc3339();
+    save_leases(&leases)
+        .map_err(|error| format!("failed to save Codex recovery lease refresh: {error}"))?;
+    Ok(true)
+}
+
+/// Fence synchronous publication until its commit. The callback must not
+/// acquire a conversation lease.
+pub fn with_exact_codex_recovery_lease<T>(
+    owner: &ConversationLeaseOwner,
+    agent_id: &str,
+    native_id: &str,
+    publish: impl FnOnce(chrono::DateTime<chrono::Utc>) -> T,
+) -> Result<Option<T>, String> {
+    inspect_leases_locked(|leases| {
+        active_codex_recovery_lease(
+            leases,
+            owner,
+            CodexRecoveryLeaseScope::Exact {
+                agent_id,
+                native_id,
+            },
+            chrono::Utc::now(),
+        )
+        .and_then(|(index, _)| parse_rfc3339_utc(&leases[index].expires_at))
+        .map(publish)
+    })
+}
+
+fn active_codex_recovery_lease<'a>(
+    leases: &'a [ConversationLease],
+    owner: &ConversationLeaseOwner,
+    scope: CodexRecoveryLeaseScope<'a>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(usize, &'a str)> {
+    let index = leases
+        .iter()
+        .position(|lease| lease_matches_owner(lease, owner))?;
+    let current = &leases[index];
+    if current.owner_kind != "agent_lifecycle"
+        || current.mode != "lifecycle_transition"
+        || current.provider != "codex"
+        || !parse_rfc3339_utc(&current.expires_at).is_some_and(|expiry| expiry > now)
+    {
+        return None;
+    }
+    let target = match scope {
+        CodexRecoveryLeaseScope::Current => current.resume_session.as_str(),
+        CodexRecoveryLeaseScope::Exact {
+            agent_id,
+            native_id,
+        } if current.agent_id == agent_id && current.resume_session == native_id => native_id,
+        CodexRecoveryLeaseScope::Attach {
+            agent_id,
+            native_id,
+        } if current.agent_id == agent_id
+            && current.resume_session.is_empty()
+            && !native_id.is_empty() =>
+        {
+            native_id
+        }
+        _ => return None,
+    };
+    if leases.iter().enumerate().any(|(other_index, other)| {
+        other_index != index
+            && (lease_conflicts(other, &current.agent_id, target, now)
+                || (other.mode == "uncertain_previous_provider"
+                    && other.agent_id == current.agent_id))
+    }) {
+        return None;
+    }
+    Some((index, target))
 }
 
 /// Atomically retarget an exact active lifecycle acquisition to the provider
@@ -600,6 +891,25 @@ pub fn validate_provider_spawn_lease_persisted(
 mod tests {
     use super::*;
 
+    struct WardianHomeEnv(Option<std::ffi::OsString>);
+
+    impl WardianHomeEnv {
+        fn set(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("WARDIAN_HOME");
+            std::env::set_var("WARDIAN_HOME", path);
+            Self(previous)
+        }
+    }
+
+    impl Drop for WardianHomeEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(home) => std::env::set_var("WARDIAN_HOME", home),
+                None => std::env::remove_var("WARDIAN_HOME"),
+            }
+        }
+    }
+
     fn lease(agent_id: &str, resume_session: &str) -> ConversationLease {
         ConversationLease {
             agent_id: agent_id.to_string(),
@@ -635,6 +945,156 @@ mod tests {
         let leases = vec![lease("agent-1", "resume-1")];
         let conflict = find_active_conflict(&leases, "agent-1", "resume-1", "2026-06-01T00:11:00Z");
         assert!(conflict.is_none());
+    }
+
+    #[test]
+    fn startup_prunes_expired_leases_but_keeps_retry_fences_and_holds() {
+        let _guard = crate::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = WardianHomeEnv::set(dir.path());
+
+        let mut expired_spawn = lease("agent-old", "resume-old");
+        expired_spawn.owner_kind = "provider_spawn".into();
+        expired_spawn.owner_id = format!("12345:{}", uuid::Uuid::new_v4());
+        expired_spawn.acquisition_id = uuid::Uuid::new_v4().to_string();
+        expired_spawn.mode = "lifecycle_transition".into();
+        expired_spawn.expires_at = "2026-06-01T00:04:00Z".into();
+
+        let mut expired_clear = lease("agent-clear", "resume-clear");
+        expired_clear.owner_kind = "agent_lifecycle".into();
+        expired_clear.owner_id = format!("clear:{}", uuid::Uuid::new_v4());
+        expired_clear.acquisition_id = uuid::Uuid::new_v4().to_string();
+        expired_clear.owner_node_id = None;
+        expired_clear.mode = "lifecycle_transition".into();
+        expired_clear.expires_at = "2026-06-01T00:04:00Z".into();
+
+        let mut old_hold = lease("agent-held", "resume-held");
+        old_hold.owner_kind = "prior_provider_hold".into();
+        old_hold.owner_id = "hold-owner".into();
+        old_hold.acquisition_id = uuid::Uuid::new_v4().to_string();
+        old_hold.mode = "uncertain_previous_provider".into();
+        old_hold.expires_at = "2026-06-01T00:04:00Z".into();
+
+        let mut still_active = lease("agent-active", "resume-active");
+        still_active.owner_id = "active-owner".into();
+        still_active.acquisition_id = uuid::Uuid::new_v4().to_string();
+        still_active.expires_at = "2026-06-01T00:10:00Z".into();
+
+        let mut expires_after_startup_prune = lease("agent-later", "resume-later");
+        expires_after_startup_prune.owner_id = "later-owner".into();
+        expires_after_startup_prune.acquisition_id = uuid::Uuid::new_v4().to_string();
+        expires_after_startup_prune.expires_at = "2026-06-01T00:05:30Z".into();
+
+        save_leases(&[
+            expired_spawn.clone(),
+            expired_clear.clone(),
+            old_hold.clone(),
+            still_active.clone(),
+            expires_after_startup_prune.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            prune_expired_leases_persisted("2026-06-01T00:05:00Z").unwrap(),
+            1
+        );
+        assert!(load_leases_checked()
+            .unwrap()
+            .contains(&expires_after_startup_prune));
+        let mut next = lease("agent-new", "resume-new");
+        next.owner_id = "new-owner".into();
+        next.acquisition_id = uuid::Uuid::new_v4().to_string();
+        next.started_at = "2026-06-01T00:06:00Z".into();
+        next.heartbeat_at = next.started_at.clone();
+        next.expires_at = "2026-06-01T00:15:00Z".into();
+
+        assert_eq!(
+            try_acquire_lease(next.clone(), "2026-06-01T00:06:00Z").unwrap(),
+            ConversationLeaseAcquireOutcome::Acquired
+        );
+        let leases = load_leases_checked().unwrap();
+        assert!(!leases.contains(&expired_spawn));
+        assert!(!leases.contains(&expires_after_startup_prune));
+        assert!(leases.contains(&expired_clear));
+        assert!(leases.contains(&old_hold));
+        assert!(leases.contains(&still_active));
+        assert!(leases.contains(&next));
+    }
+
+    fn provider_spawn_lease(agent_id: &str, resume_session: &str, pid: u32) -> ConversationLease {
+        let mut lease = lease(agent_id, resume_session);
+        lease.owner_kind = "provider_spawn".into();
+        lease.owner_id = format!("{pid}:{}", uuid::Uuid::new_v4());
+        lease.acquisition_id = uuid::Uuid::new_v4().to_string();
+        lease.owner_node_id = None;
+        lease.mode = "lifecycle_transition".into();
+        lease
+    }
+
+    #[test]
+    fn restore_acquisition_reclaims_only_a_confirmed_dead_provider_spawn_owner() {
+        let _guard = crate::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = WardianHomeEnv::set(dir.path());
+        let stale = provider_spawn_lease("agent-1", "resume-1", 12345);
+        save_leases(std::slice::from_ref(&stale)).unwrap();
+        let incoming = provider_spawn_lease("agent-1", "resume-1", 23456);
+
+        assert_eq!(
+            try_acquire_restore_lease(incoming.clone(), "2026-06-01T00:05:00Z", None, |pid| pid
+                == 12345,)
+            .unwrap(),
+            ConversationLeaseAcquireOutcome::Acquired
+        );
+        let leases = load_leases_checked().unwrap();
+        assert!(!leases.contains(&stale));
+        assert!(leases.contains(&incoming));
+    }
+
+    #[test]
+    fn restore_acquisition_keeps_live_or_unverifiable_owners_fenced() {
+        let _guard = crate::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = WardianHomeEnv::set(dir.path());
+        let stale = provider_spawn_lease("agent-1", "resume-1", 12345);
+        save_leases(std::slice::from_ref(&stale)).unwrap();
+        let incoming = provider_spawn_lease("agent-1", "resume-1", 23456);
+
+        assert_eq!(
+            try_acquire_restore_lease(incoming.clone(), "2026-06-01T00:05:00Z", None, |_| false,)
+                .unwrap(),
+            ConversationLeaseAcquireOutcome::Conflict(Box::new(stale.clone()))
+        );
+        assert_eq!(load_leases_checked().unwrap(), vec![stale.clone()]);
+
+        let mut unverifiable = stale.clone();
+        unverifiable.owner_id = "legacy-provider-owner".into();
+        save_leases(std::slice::from_ref(&unverifiable)).unwrap();
+        let mut liveness_called = false;
+        assert_eq!(
+            try_acquire_restore_lease(incoming, "2026-06-01T00:05:00Z", None, |_| {
+                liveness_called = true;
+                true
+            },)
+            .unwrap(),
+            ConversationLeaseAcquireOutcome::Conflict(Box::new(unverifiable.clone()))
+        );
+        assert!(!liveness_called);
+        assert_eq!(load_leases_checked().unwrap(), vec![unverifiable]);
+
+        let foreign_agent_lease = provider_spawn_lease("agent-other", "shared-resume", 12345);
+        let same_session_restore = provider_spawn_lease("agent-1", "shared-resume", 23456);
+        save_leases(std::slice::from_ref(&foreign_agent_lease)).unwrap();
+        let mut foreign_liveness_called = false;
+        assert_eq!(
+            try_acquire_restore_lease(same_session_restore, "2026-06-01T00:05:00Z", None, |_| {
+                foreign_liveness_called = true;
+                true
+            },)
+            .unwrap(),
+            ConversationLeaseAcquireOutcome::Conflict(Box::new(foreign_agent_lease.clone()))
+        );
+        assert!(!foreign_liveness_called);
+        assert_eq!(load_leases_checked().unwrap(), vec![foreign_agent_lease]);
     }
 
     #[test]

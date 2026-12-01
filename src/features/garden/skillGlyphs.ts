@@ -76,21 +76,85 @@ export function gardenDetailForScale(scale: number): GardenDetail {
   return "near";
 }
 
+import { AGENT_CELL_WIDTH, CELL_WIDTH } from "./gardenSpatialZoom";
+
 /** Smallest arc radius, clear of the agent's 18px status halo. */
 const CROWN_RADIUS = 27;
 export const GLYPH_RADIUS = 6.5;
+export const SKILL_DENSE_THRESHOLD = 4;
 
 /**
- * Move the existing crown glyph into its Capabilities row in cell world space.
+ * Shared 900x900 cell geometry so canvas convergence lands on DOM skill glyphs.
+ * `.garden-spatial-agent` has a 2px border around an 896px padding/content box
+ * (`inset: 0`), mapped onto `AGENT_CELL_WIDTH = 32` world units.
+ */
+export const SKILL_CONVERGENCE_LAYOUT = {
+  plateSizePx: CELL_WIDTH,
+  plateBorderPx: 2,
+  worldSpan: AGENT_CELL_WIDTH,
+  glyphSizePx: 26,
+  sparseRowHeightPx: 46,
+  denseRowHeightPx: 44,
+  gapPx: 6,
+  /** 18% region top + 13px region pad + 28px header + 8px header margin-bottom + 2px scroll pad. */
+  regionTopRatio: 0.18,
+  regionLeftRatio: 0.115,
+  regionWidthRatio: 0.225,
+  regionPadTopPx: 13,
+  regionPadLeftPx: 15,
+  headerTotalPx: 36,
+  scrollPadPx: 2,
+  btnBorderPx: 1,
+  btnPadLeftPx: 8,
+} as const;
+
+export const CONVERGENCE_GLYPH_SCALE =
+  SKILL_CONVERGENCE_LAYOUT.glyphSizePx /
+  ((SKILL_CONVERGENCE_LAYOUT.plateSizePx / SKILL_CONVERGENCE_LAYOUT.worldSpan) * 2 * GLYPH_RADIUS);
+
+/** Target center in agent world coordinates matching `GardenAgentInterior`'s sparse/dense skill layout. */
+export function skillSlotTarget(index: number, skillCount = CROWN_CAP.near): { x: number; y: number } {
+  const L = SKILL_CONVERGENCE_LAYOUT;
+  const contentBoxPx = L.plateSizePx - L.plateBorderPx * 2;
+  const pxPerUnit = L.plateSizePx / L.worldSpan;
+  const halfSpan = L.worldSpan / 2;
+  const regionLeftPx = L.plateBorderPx + contentBoxPx * L.regionLeftRatio;
+  const regionTopPx = L.plateBorderPx + contentBoxPx * L.regionTopRatio;
+  const gridInnerWidthPx = contentBoxPx * L.regionWidthRatio - L.regionPadLeftPx * 2 - L.scrollPadPx * 2;
+  const firstGlyphXPx =
+    regionLeftPx + L.regionPadLeftPx + L.scrollPadPx + L.btnBorderPx + L.btnPadLeftPx + L.glyphSizePx / 2;
+  const gridTopPx = regionTopPx + L.regionPadTopPx + L.headerTotalPx + L.scrollPadPx;
+  const dense = skillCount > SKILL_DENSE_THRESHOLD;
+  const cols = dense ? 2 : 1;
+  const col = index % cols;
+  const row = Math.floor(index / cols);
+  const denseColWidthPx = (gridInnerWidthPx - L.gapPx) / 2;
+  const rowHeight = dense ? L.denseRowHeightPx : L.sparseRowHeightPx;
+  const xPx = firstGlyphXPx + col * (denseColWidthPx + L.gapPx);
+  const yPx = gridTopPx + rowHeight / 2 + row * (rowHeight + L.gapPx);
+  return {
+    x: xPx / pxPerUnit - halfSpan,
+    y: yPx / pxPerUnit - halfSpan,
+  };
+}
+
+/**
+ * Move the existing crown glyph into its Skills slot in cell world space.
  * The caller supplies eased progress; interpolation here stays linear so it
  * matches the DOM handoff. Scale the whole mark, including text and rings.
  */
-export function crownConvergence(position: { x: number; y: number }, index: number, convergence = 0) {
+export function crownConvergence(
+  position: { x: number; y: number },
+  index: number,
+  convergence = 0,
+  skillCount = CROWN_CAP.near,
+) {
   const progress = Number.isFinite(convergence) ? Math.max(0, Math.min(1, convergence)) : 0;
+  const target = skillSlotTarget(index, skillCount);
   return {
-    x: position.x * (1 - progress) + (-9.5 + (index % 3) * 2.4) * progress,
-    y: position.y * (1 - progress) + (-7.4 + Math.floor(index / 3) * 3.25) * progress,
-    glyphScale: 1 * (1 - progress) + 0.085 * progress,
+    x: position.x * (1 - progress) + target.x * progress,
+    y: position.y * (1 - progress) + target.y * progress,
+    glyphScale: 1 * (1 - progress) + CONVERGENCE_GLYPH_SCALE * progress,
     labelOpacity: 1 - progress,
   };
 }
@@ -245,6 +309,31 @@ export interface CrownAgent {
  * at a mid lightness so the monogram can be painted in the *background* colour
  * and stay legible in both themes without a per-theme palette.
  */
+export const MINERAL_PALETTE_LIGHT = [
+  "#3b6e6c",
+  "#8f6922",
+  "#6b5b8c",
+  "#4b6b8a",
+  "#5c7548",
+  "#8f5252",
+] as const;
+
+export const MINERAL_PALETTE_DARK = [
+  "#63a8a5",
+  "#d4a64a",
+  "#a391c9",
+  "#7fa5cc",
+  "#8fb076",
+  "#cc8383",
+] as const;
+
+/** Map a deterministic skill hue onto the restrained mineral ink palette. */
+export function mineralSkillColor(hue: number, isDark = false): string {
+  const palette = isDark ? MINERAL_PALETTE_DARK : MINERAL_PALETTE_LIGHT;
+  const safe = Number.isFinite(hue) ? ((Math.floor(hue) % 360) + 360) % 360 : 0;
+  return palette[Math.floor(safe / 60) % palette.length];
+}
+
 export function skillHue(entryRef: string): number {
   let hash = 0x811c9dc5;
   const value = entryRef.toLowerCase();

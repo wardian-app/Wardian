@@ -48,7 +48,9 @@ test("Codex custom exec calls retain their input details beside output", async (
   });
   await page.goto("/remote", { waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: "Open Codex Work details" }).click();
-  await expect(page.getByText("exec", { exact: true })).toBeVisible();
+  await page.getByTestId("chat-turn-work-summary").getByRole("button").click();
+  // The step reads as the command its exec program runs, not as "exec".
+  await expect(page.getByText("cat audit.txt", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "Show output", exact: true }).click();
   await expect(page.getByText(result.text!, { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Show full details", exact: true }).click();

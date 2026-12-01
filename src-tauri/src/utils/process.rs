@@ -983,6 +983,45 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
+/// Returns true only when the operating system positively reports that a
+/// process ID has no process. Access-denied and other query failures remain
+/// unknown so callers never reclaim ownership on an ambiguous result.
+pub fn process_is_definitely_gone(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use winapi::shared::minwindef::DWORD;
+        use winapi::shared::winerror::ERROR_INVALID_PARAMETER;
+        use winapi::um::errhandlingapi::GetLastError;
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::processthreadsapi::OpenProcess;
+        use winapi::um::synchapi::WaitForSingleObject;
+        use winapi::um::winnt::SYNCHRONIZE;
+
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER as DWORD;
+        }
+        let wait = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        wait == 0
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        let result = unsafe { libc::kill(pid, 0) };
+        result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
 fn is_supported_terminal_wrapper_process(process_name: &str) -> bool {
     matches!(
         process_name,
@@ -1280,6 +1319,96 @@ fn is_wardian_provider_session_process_candidate_args(
     is_wardian_session_process_candidate(process_name, command_line, session_id)
 }
 
+pub(crate) enum CodexProcessEvidence {
+    Present,
+    Unavailable,
+}
+
+/// Reject potential Codex owners whose metadata is unavailable. A recorded PID
+/// must also be absent or exited through the OS, independently of the scan.
+pub(crate) fn check_codex_process_absence(
+    agent_id: &str,
+    native_id: Option<&str>,
+    recorded_pid: Option<u32>,
+) -> Result<(), CodexProcessEvidence> {
+    if recorded_pid.is_some_and(|pid| !process_is_definitely_gone(pid)) {
+        return Err(CodexProcessEvidence::Unavailable);
+    }
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    let candidates: Vec<_> = system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            let name = process.name().to_string_lossy();
+            let args: Vec<_> = process
+                .cmd()
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            let codex = name.to_ascii_lowercase().starts_with("codex-")
+                || is_wardian_provider_process_candidate_args("codex", &name, &args);
+            codex.then_some(*pid)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&candidates),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    for process in candidates.iter().filter_map(|pid| system.process(*pid)) {
+        let args: Vec<_> = process
+            .cmd()
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        let environ: Vec<_> = process
+            .environ()
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        check_codex_candidate(agent_id, native_id, &args, &environ)?;
+    }
+    Ok(())
+}
+
+fn check_codex_candidate(
+    agent_id: &str,
+    native_id: Option<&str>,
+    args: &[String],
+    environ: &[String],
+) -> Result<(), CodexProcessEvidence> {
+    let selected = |value: &str| {
+        value.eq_ignore_ascii_case(agent_id)
+            || native_id.is_some_and(|native| value.eq_ignore_ascii_case(native))
+    };
+    if args.iter().any(|arg| {
+        // Preserve exact UUID matching for --session=<id> and a shell wrapper's
+        // single quoted command argument as well as direct argv boundaries.
+        arg.split(|character: char| {
+            character.is_ascii_whitespace() || ['=', '"', '\''].contains(&character)
+        })
+        .any(selected)
+    }) || environ.iter().any(|entry| {
+        entry.split_once('=').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("WARDIAN_SESSION_ID") && selected(value)
+        })
+    }) {
+        return Err(CodexProcessEvidence::Present);
+    }
+    if args.is_empty() || environ.is_empty() {
+        return Err(CodexProcessEvidence::Unavailable);
+    }
+    Ok(())
+}
+
 /// Finds possible provider process candidates for one session. Results are
 /// suitable for conservative restore checks only; they do not prove ownership.
 pub fn find_wardian_provider_process_candidates(
@@ -1407,7 +1536,52 @@ mod tests {
         headless_command_spec, new_headless_std_command, new_silent_command, new_silent_std_command,
     };
 
+    #[test]
+    fn process_is_definitely_gone_distinguishes_live_and_exited_processes() {
+        assert!(!super::process_is_definitely_gone(std::process::id()));
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("start short-lived process");
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("start short-lived process");
+        let pid = child.id();
+        child.wait().expect("wait for short-lived process");
+        assert!(super::process_is_definitely_gone(pid));
+    }
+
     const SESSION_ID: &str = "019d331a-0500-7592-969f-8f437886f42b";
+
+    #[test]
+    fn spawn_abandon_rejects_positive_or_incomplete_process_evidence() {
+        use super::{check_codex_candidate, check_codex_process_absence, CodexProcessEvidence};
+
+        let args = ["codex.exe".to_string()];
+        let unrelated = ["OTHER=value".to_string()];
+        let marked = [format!("WARDIAN_SESSION_ID={SESSION_ID}")];
+        assert!(check_codex_candidate(SESSION_ID, None, &args, &unrelated).is_ok());
+        assert!(matches!(
+            check_codex_candidate(SESSION_ID, None, &args, &[]),
+            Err(CodexProcessEvidence::Unavailable)
+        ));
+        assert!(matches!(
+            check_codex_candidate(SESSION_ID, None, &args, &marked),
+            Err(CodexProcessEvidence::Present)
+        ));
+        let command = [format!("codex resume --session=\"{SESSION_ID}\"")];
+        assert!(matches!(
+            check_codex_candidate("another-agent", Some(SESSION_ID), &command, &[]),
+            Err(CodexProcessEvidence::Present)
+        ));
+        assert!(matches!(
+            check_codex_process_absence(SESSION_ID, None, Some(std::process::id())),
+            Err(CodexProcessEvidence::Unavailable)
+        ));
+    }
 
     #[cfg(windows)]
     #[tokio::test]

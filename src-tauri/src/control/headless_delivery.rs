@@ -1,6 +1,27 @@
 //! Leased background message execution and native Codex dispatch.
 use super::*;
 
+/// Keep an Off agent's conversation across headless runs. Called while the
+/// run's lease is still held; a failed publication leaves the next run fresh.
+pub(super) async fn publish_headless_run_identity(
+    state: &AppState,
+    info: &DeliveryTargetInfo,
+    provider_session_id: Option<&str>,
+) {
+    let Some(native_id) = provider_session_id else {
+        return;
+    };
+    if let Err(error) =
+        crate::manager::headless_identity::publish_headless_identity(state, &info.config, native_id)
+            .await
+    {
+        crate::utils::logging::log_debug(&format!(
+            "[Wardian] headless {} conversation for {} was not kept: {error}",
+            info.provider, info.uuid
+        ));
+    }
+}
+
 pub(super) async fn deliver_headless_message(
     state: &AppState,
     request: HeadlessMessageDeliveryRequest<'_>,
@@ -187,6 +208,12 @@ pub(super) async fn deliver_headless_message(
 
     match result {
         Ok(result) => {
+            publish_headless_run_identity(
+                state,
+                &current_info,
+                result.provider_session_id.as_deref(),
+            )
+            .await;
             record_headless_message_response(
                 state,
                 &current_info,

@@ -119,9 +119,12 @@ async fn resume_and_clear_transfer_exact_lifecycle_lease_to_spawn_gate() {
         let mut replacement = original.clone();
         replacement.resume_session = None;
         replacement.fresh_provider_session_id = Some("fresh-provider-session".to_string());
-        let spawn_lease =
-            crate::manager::spawn::provider_spawn_lease_for_startup(&replacement, Some(lease))
-                .expect("same fenced owner enters the provider spawn boundary");
+        let spawn_lease = crate::manager::spawn::provider_spawn_lease_for_startup(
+            &replacement,
+            Some(lease),
+            false,
+        )
+        .expect("same fenced owner enters the provider spawn boundary");
         assert_eq!(spawn_lease.owner(), &owner);
         assert!(
             acquire_agent_lifecycle_transition_lease(&replacement, "competing").is_err(),
@@ -159,9 +162,12 @@ async fn rotated_session_collision_blocks_inherited_spawn_at_launch_gate() {
     let mut replacement = original;
     replacement.resume_session = None;
     replacement.fresh_provider_session_id = Some("fresh-session".into());
-    let error =
-        crate::manager::spawn::provider_spawn_lease_for_startup(&replacement, Some(inherited))
-            .expect_err("fresh identity is owned by another agent");
+    let error = crate::manager::spawn::provider_spawn_lease_for_startup(
+        &replacement,
+        Some(inherited),
+        false,
+    )
+    .expect_err("fresh identity is owned by another agent");
     assert!(error.to_string().contains("saved conversation is leased"));
     assert!(wardian_core::conversation_lease::load_leases_checked()
         .expect("persisted lease")

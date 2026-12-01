@@ -1,5 +1,8 @@
+use crate::commands::agent::{PreparedAgentSpawn, RecoveryBootstrap, RegisteredAgentSpawn};
 use crate::state::AppState;
 use tauri::{AppHandle, Manager};
+
+pub(crate) mod recovery;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -20,6 +23,12 @@ pub(crate) fn recover_after_owner_acquired() -> Result<(), String> {
         // Each repair transaction is atomic. Its pending owner link already
         // excludes restore, including when the stores cannot be read/repaired.
         crate::manager::log_debug(&format!("[WARDIAN] legacy name recovery retained: {error}"));
+    }
+    if let Err(error) = recovery::saved::reconcile_before_restore() {
+        crate::manager::log_debug(&format!(
+            "[WARDIAN] saved Codex registrations retained: {}",
+            error.code
+        ));
     }
     Ok(())
 }
@@ -63,6 +72,43 @@ pub(crate) fn schedule(app: AppHandle, operation_id: String) {
         };
         run_operation(app, operation_id).await;
     });
+}
+
+/// Detach authorization and dispatch together from the control request. A
+/// lost response must not cancel a committed attempt or authorize another.
+pub(crate) async fn recover_launch(
+    app: AppHandle,
+    request: wardian_core::agent_spawn::recovery::Request,
+) -> Result<
+    wardian_core::agent_spawn::recovery::LaunchAccepted,
+    wardian_core::agent_spawn::recovery::Blocker,
+> {
+    use wardian_core::agent_spawn::recovery::Blocker;
+    tauri::async_runtime::spawn(async move {
+        let slots = app.state::<AppState>().spawn_operation_slots.clone();
+        recovery::replay_or_admit_launch(slots, request, |permit, request| async move {
+            let state = app.state::<AppState>();
+            let (receipt, prepared, bootstrap) = recovery::admit_launch(&state, request).await?;
+            let outcome = WorkerOutcomeGuard {
+                operation_id: receipt.operation_id.clone(),
+                attempt_id: receipt.accepted_attempt_id.clone(),
+                terminal: false,
+            };
+            tauri::async_runtime::spawn(async move {
+                let _permit = permit;
+                launch_operation(app, outcome, prepared, Some(bootstrap)).await;
+            });
+            Ok(receipt)
+        })
+        .await
+    })
+    .await
+    .map_err(|_| {
+        Blocker::new(
+            "spawn_recovery_worker_unavailable",
+            "The guarded spawn worker could not be reached.",
+        )
+    })?
 }
 
 pub(crate) async fn wait_for_operation(
@@ -217,7 +263,48 @@ async fn run_operation(app: AppHandle, operation_id: String) {
             return;
         }
     };
+    launch_operation(app, outcome_guard, prepared, None).await;
+}
 
+async fn launch_operation(
+    app: AppHandle,
+    outcome: WorkerOutcomeGuard,
+    prepared: PreparedAgentSpawn,
+    recovery: Option<RecoveryBootstrap>,
+) {
+    let state = app.state::<AppState>();
+    finish_prepared_operation(
+        state.inner(),
+        outcome,
+        prepared,
+        recovery,
+        |prepared, recovery, keys| {
+            crate::commands::agent::launch_prepared_agent_spawn(
+                prepared,
+                state.inner(),
+                &app,
+                None,
+                Some(keys),
+                recovery,
+            )
+        },
+    )
+    .await;
+}
+
+async fn finish_prepared_operation<F>(
+    state: &AppState,
+    mut outcome_guard: WorkerOutcomeGuard,
+    prepared: PreparedAgentSpawn,
+    recovery: Option<RecoveryBootstrap>,
+    launch: impl FnOnce(PreparedAgentSpawn, Option<RecoveryBootstrap>, (String, String)) -> F,
+) where
+    F: std::future::Future<Output = Result<RegisteredAgentSpawn, String>>,
+{
+    let operation_id = &outcome_guard.operation_id;
+    let attempt_id = &outcome_guard.attempt_id;
+    let guarded = recovery.is_some();
+    let recovery_model = recovery.as_ref().and(prepared.config.model.clone());
     let operation_key = operation_id.clone();
     let attempt_key = attempt_id.clone();
     match tokio::task::spawn_blocking(move || {
@@ -241,14 +328,10 @@ async fn run_operation(app: AppHandle, operation_id: String) {
         }
     }
 
-    let state = app.state::<AppState>();
-    let durable_operation = Some((operation_id.clone(), attempt_id.clone()));
-    let agent = crate::commands::agent::launch_prepared_agent_spawn(
+    let agent = launch(
         prepared,
-        state.inner(),
-        &app,
-        None,
-        durable_operation,
+        recovery,
+        (operation_id.clone(), attempt_id.clone()),
     )
     .await;
     let registration = match agent {
@@ -272,21 +355,48 @@ async fn run_operation(app: AppHandle, operation_id: String) {
             return;
         }
     };
+    if guarded == registration.recovery.is_some()
+        && commit_spawn_registration(
+            state,
+            &registration,
+            recovery_model,
+            operation_id,
+            attempt_id,
+        )
+        .await
+    {
+        outcome_guard.terminal = true;
+        if let Some(recovery) = registration.recovery {
+            recovery.publish_input_after_commit().await;
+        }
+    } else if let Some(recovery) = registration.recovery {
+        // Registration verification releases the lifecycle and roster guards
+        // before exact rollback can reacquire them.
+        recovery.cleanup_after_failed_registration().await;
+    }
+}
+
+async fn commit_spawn_registration(
+    state: &AppState,
+    registration: &RegisteredAgentSpawn,
+    recovery_model: Option<String>,
+    operation_id: &str,
+    attempt_id: &str,
+) -> bool {
     let agent = &registration.config;
 
-    let state = app.state::<AppState>();
     let _lifecycle = state.lock_agent_lifecycle(&agent.session_id).await;
     let _roster = match crate::manager::roster_io::acquire_roster_barrier().await {
         Ok(barrier) => barrier,
-        Err(_) => return,
+        Err(_) => return false,
     };
     let agent = {
         let agents = state.agents.lock().await;
         let Some(active) = agents.get(&agent.session_id) else {
-            return;
+            return false;
         };
         if !registration.matches(active) {
-            return;
+            return false;
         }
         let config = active
             .config
@@ -296,8 +406,13 @@ async fn run_operation(app: AppHandle, operation_id: String) {
         drop(agents);
         config
     };
+    if recovery_model.as_ref().is_some_and(|model| {
+        agent.model.as_ref() != Some(model) || registration.config.model.as_ref() != Some(model)
+    }) {
+        return false;
+    }
     let Some(home) = crate::utils::fs::get_wardian_home() else {
-        return;
+        return false;
     };
     let state_path = home.join("settings").join("state.json");
     let expected_session_id = agent.session_id.clone();
@@ -307,6 +422,7 @@ async fn run_operation(app: AppHandle, operation_id: String) {
     let expected_folder = agent.folder.clone();
     let expected_resume = agent.resume_session.clone();
     let expected_fresh = agent.fresh_provider_session_id.clone();
+    let saved_model = recovery_model.clone();
     let saved = tokio::task::spawn_blocking(move || {
         std::fs::read_to_string(state_path)
             .ok()
@@ -321,44 +437,68 @@ async fn run_operation(app: AppHandle, operation_id: String) {
                         && config.agent_class == expected_class
                         && config.folder == expected_folder
                         && config.resume_session == expected_resume
-                        && config.fresh_provider_session_id == expected_fresh
+                        // The Codex fresh marker belongs to live capture provenance.
+                        // Both launch paths prove the saved identity through resume_session.
+                        && match &saved_model {
+                            Some(model) => config.model.as_ref() == Some(model),
+                            None if expected_provider == "codex" => true,
+                            None => config.fresh_provider_session_id == expected_fresh,
+                        }
                 })
             })
     })
     .await
     .unwrap_or(false);
     if !saved {
-        return;
+        return false;
     }
     let current = {
         let agents = state.agents.lock().await;
-        agents
-            .get(&agent.session_id)
-            .is_some_and(|active| registration.matches(active))
+        agents.get(&agent.session_id).is_some_and(|active| {
+            registration.matches(active)
+                && recovery_model.as_ref().is_none_or(|model| {
+                    active
+                        .config
+                        .lock()
+                        .is_ok_and(|config| config.model.as_ref() == Some(model))
+                })
+        })
     };
     if !current {
-        return;
+        return false;
     }
-    let operation_key = operation_id.clone();
-    let attempt_key = attempt_id.clone();
+    let operation_key = operation_id.to_owned();
+    let attempt_key = attempt_id.to_owned();
     let provider_session_id = agent
         .resume_session
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .or(agent.fresh_provider_session_id.as_deref())
         .map(str::to_string);
+    let recovery_publication = registration
+        .recovery
+        .as_ref()
+        .map(|recovery| recovery.publication().clone());
     match tokio::task::spawn_blocking(move || {
         let _lifecycle = _lifecycle;
         let _roster = _roster;
-        wardian_core::agent_spawn::mark_registered(
-            &operation_key,
-            &attempt_key,
-            provider_session_id.as_deref(),
-        )
+        if let Some(publication) = recovery_publication {
+            publication.commit_recovery_registration(
+                &operation_key,
+                &attempt_key,
+                provider_session_id.as_deref(),
+            )
+        } else {
+            wardian_core::agent_spawn::mark_registered(
+                &operation_key,
+                &attempt_key,
+                provider_session_id.as_deref(),
+            )
+        }
     })
     .await
     {
-        Ok(Ok(true)) => outcome_guard.terminal = true,
+        Ok(Ok(true)) => return true,
         Ok(Ok(false)) => crate::manager::log_debug(&format!(
             "[WARDIAN] spawn operation {operation_id} registration did not match its durable plan"
         )),
@@ -369,6 +509,7 @@ async fn run_operation(app: AppHandle, operation_id: String) {
             "[WARDIAN] spawn operation {operation_id} registration worker failed: {error}"
         )),
     }
+    false
 }
 
 fn safe_preflight_error(error: &str) -> (&'static str, &'static str) {
@@ -411,6 +552,133 @@ fn safe_launch_error(error: &str) -> &'static str {
 mod tests {
     use super::*;
     use wardian_core::agent_spawn::AgentSpawnState;
+
+    #[tokio::test]
+    async fn ordinary_codex_spawn_registers_after_the_observer_expires() {
+        use crate::control::test_support::TestWardianHome;
+        use wardian_core::{
+            agent_spawn::{self, AgentSpawnRequest},
+            db::{self, AgentUpsert},
+            models::AgentConfig,
+        };
+
+        let home = TestWardianHome::new_async().await;
+        let state = AppState::new();
+        let agent_id = agent_spawn::new_operation_id();
+        let native_id = agent_spawn::new_operation_id();
+        let operation_id = agent_spawn::new_operation_id();
+        let config = AgentConfig {
+            session_id: agent_id.clone(),
+            session_name: "late-codex-fixture".into(),
+            agent_class: "Coder".into(),
+            provider: "codex".into(),
+            folder: home.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let request = AgentSpawnRequest {
+            name: Some(config.session_name.clone()),
+            class: config.agent_class.clone(),
+            provider: config.provider.clone(),
+            workspace: Some(config.folder.clone()),
+            model: None,
+            reasoning_effort: None,
+        };
+        agent_spawn::admit(&operation_id, &request, &agent_id, None).unwrap();
+        let attempt = agent_spawn::claim_queued(&operation_id)
+            .unwrap()
+            .unwrap()
+            .attempt_id
+            .unwrap();
+        assert!(agent_spawn::set_prepared_identity(
+            &operation_id,
+            &attempt,
+            &config.agent_class,
+            &config.folder,
+        )
+        .unwrap());
+        assert!(agent_spawn::mark_launching(&operation_id, &attempt).unwrap());
+        assert!(
+            agent_spawn::record_provider_session_id(&operation_id, &attempt, &native_id).unwrap()
+        );
+
+        assert_eq!(
+            observe_before_deadline(tokio::time::Instant::now(), std::future::pending::<()>())
+                .await
+                .unwrap_err()
+                .code(),
+            "wait_timeout"
+        );
+        let launching = agent_spawn::get(&operation_id).unwrap().unwrap();
+        assert_eq!(launching.state, AgentSpawnState::Launching);
+        assert_eq!(launching.attempt_id.as_deref(), Some(attempt.as_str()));
+
+        let mut config = config;
+        crate::manager::apply_provider_identity("codex", &mut config, &native_id).unwrap();
+        assert_eq!(
+            config.fresh_provider_session_id.as_deref(),
+            Some(native_id.as_str())
+        );
+        let mut active = crate::restored_agent_without_process(
+            config.clone(),
+            "Idle",
+            String::new(),
+            None,
+            None,
+        );
+        active.runtime_generation = Some(42);
+        let registration = RegisteredAgentSpawn {
+            config: config.clone(),
+            config_handle: active.config.clone(),
+            runtime_generation: active.runtime_generation,
+            recovery: None,
+        };
+        state.agents.lock().await.insert(agent_id.clone(), active);
+        db::upsert_agent(&AgentUpsert {
+            session_id: &agent_id,
+            session_name: &config.session_name,
+            description: "",
+            agent_class: &config.agent_class,
+            provider: &config.provider,
+            workspace: Some(&config.folder),
+            project: None,
+            is_off: false,
+            created_at: None,
+        })
+        .unwrap();
+
+        let mut wrong = config.clone();
+        wrong.resume_session = Some(agent_spawn::new_operation_id());
+        crate::manager::try_save_state_snapshot(&[wrong]).unwrap();
+        assert!(
+            !commit_spawn_registration(&state, &registration, None, &operation_id, &attempt).await
+        );
+        crate::manager::try_save_state_snapshot(std::slice::from_ref(&config)).unwrap();
+        let saved = persisted_roster().unwrap().pop().unwrap();
+        assert_eq!(saved.resume_session.as_deref(), Some(native_id.as_str()));
+        assert_eq!(saved.fresh_provider_session_id, None);
+        assert!(
+            commit_spawn_registration(&state, &registration, None, &operation_id, &attempt).await
+        );
+
+        let (registered, timed_out, _) = wait_for_operation(&operation_id, 5_000).await.unwrap();
+        assert!(!timed_out);
+        assert_eq!(registered.state, AgentSpawnState::Registered);
+        assert_eq!(registered.attempt_id.as_deref(), Some(attempt.as_str()));
+        assert_eq!(
+            registered.provider_session_id.as_deref(),
+            Some(native_id.as_str())
+        );
+        assert_eq!(registered.error_code, None);
+        let claim: (String, String) = db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT owner_kind,owner_id FROM agent_name_claims WHERE session_name=?1",
+                [&config.session_name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+        assert_eq!(claim, ("agent".into(), agent_id));
+    }
 
     #[test]
     fn preflight_diagnostics_never_persist_paths_or_provider_output() {

@@ -14,6 +14,7 @@ import type {
 } from "../../types";
 import { formatAgentStatusLabel } from "../../utils/statusUtils";
 import { ChatTranscriptRow } from "../chat/ChatTranscriptRows";
+import { ChatBodyLoading } from "../chat/chatFullText";
 import { chatReadProgress } from "../chat/chatReadState";
 import { captureChatScrollAnchor, restoreChatScrollAnchor, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
 import { useChatReadingPresentation } from "../chat/useChatReadingPresentation";
@@ -26,6 +27,7 @@ import {
 } from "../chat/chatPresentation";
 import { chatTranscriptRowKey } from "../chat/chatTurns";
 import { deriveCommittedChatRows, useCommittedChatPresentation } from "../chat/committedChatPresentation";
+import { useStableTurnWorkIds } from "../chat/turnWorkRows";
 import { qualifiedChatPreviewBridge, useChatPresentationScope } from "../chat/chatPreviewIdentity";
 import { useChatHandoffAnchor } from "../chat/chatScrollAnchor";
 import { RemoteAttachmentComposer } from "./RemoteAttachmentComposer";
@@ -1066,12 +1068,13 @@ function ChatPane({
     }
   }, [loadingOlder, visibleEvents, settledPrepend]);
   const progressText = chatReadProgress(progress, visibleEvents.some(shouldShowChatEvent));
-  const rows = useMemo(
+  const derivedRows = useMemo(
     () =>
       deriveCommittedChatRows(visibleEvents, committedPresentation,
         readingPresentation.boundaries, hasOlder),
     [hasOlder, visibleEvents, committedPresentation, readingPresentation.boundaries],
   );
+  const rows = useStableTurnWorkIds(derivedRows, presentationScope);
   useChatHandoffAnchor(scrollRef, presentationScope, JSON.stringify(rows.map((row) => [row.kind, chatTranscriptRowKey(row)])),
     qualifiedChatPreviewBridge(presentationPage) ? presentationPage?.generation : undefined);
   const liveApprovalId = useMemo(() => liveApprovalEventId(sortTranscriptEvents(visibleEvents)), [visibleEvents]);
@@ -1091,7 +1094,8 @@ function ChatPane({
         if (readingPresentation.retainVisible(rows, scroll)) { prepend.current = snapshot; setSettledPrepend(snapshot); }
       }
     }}>
-      <div className="chat-transcript-list space-y-3">
+      {/* Remote reads are bandwidth-budgeted: a clipped body loads only when asked for. */}
+      <ChatBodyLoading.Provider value="on-demand"><div className="chat-transcript-list space-y-3">
         {error && <div role="alert" className="rounded-md border border-wardian-error px-3 py-2 text-xs text-wardian-error">
           <p>{error}</p>
           <button type="button" onClick={onRetryChat} disabled={loading || loadingOlder}
@@ -1144,7 +1148,7 @@ function ChatPane({
           </div>
         ))}
         <div ref={endRef} aria-hidden="true" />
-      </div>
+      </div></ChatBodyLoading.Provider>
     </section>
   );
 }

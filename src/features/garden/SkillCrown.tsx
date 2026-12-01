@@ -1,5 +1,5 @@
 import React from "react";
-import { Circle, Group, Text } from "react-konva";
+import { Circle, Group, Line, Text } from "react-konva";
 import type Konva from "konva";
 import {
   CROWN_CAP,
@@ -8,19 +8,16 @@ import {
   crownReveal,
   crownLabelLayout,
   crownConvergence,
+  mineralSkillColor,
   type GardenDetail,
   type GardenSkillGlyph,
 } from "./skillGlyphs";
 import type { GardenTheme } from "./useGardenTheme";
 import { crownLabelId } from "./canvasLabels";
 
-/**
- * Mid lightness on purpose: it lets the monogram be painted in the *background*
- * colour, which reads as white on the light theme and near-black on the dark
- * one. One rule, both themes, no per-theme palette to keep in sync.
- */
-function glyphColor(hue: number): string {
-  return `hsl(${hue}, 55%, 45%)`;
+/** Restrained mineral-ink palette harmonized with Garden's vellum/graphite surfaces. */
+function glyphColor(hue: number, isDark: boolean): string {
+  return mineralSkillColor(hue, isDark);
 }
 
 interface SkillCrownProps {
@@ -77,12 +74,14 @@ export const SkillCrown: React.FC<SkillCrownProps> = ({
     <Group listening>
       {shown.map((glyph, index) => {
         const reveal = scale === undefined ? null : crownReveal(scale, index);
-        const migration = crownConvergence(positions[index], index, convergence);
+        const migration = crownConvergence(positions[index], index, convergence, crown.length);
         const glyphScale = (reveal?.glyphScale ?? 1) * migration.glyphScale;
-        const color = glyphColor(glyph.hue);
+        const color = glyphColor(glyph.hue, theme.isDark);
         const filled = glyph.provenance !== "global";
         const selected = selectedEntryRef !== null &&
           glyph.entryRef.toLowerCase() === selectedEntryRef.toLowerCase();
+        const dist = Math.hypot(migration.x, migration.y);
+        const stemInset = dist > 16.5 ? (16.5 - dist) / dist : 0;
         return (
           <Group
             key={glyph.entryRef}
@@ -116,6 +115,16 @@ export const SkillCrown: React.FC<SkillCrownProps> = ({
               onOpen(glyph);
             }}
           >
+            {convergence < 0.25 && dist > 16.5 && (
+              <Line
+                points={[0, 0, migration.x * stemInset, migration.y * stemInset]}
+                stroke={theme.groundBorder}
+                strokeWidth={0.75}
+                opacity={(1 - convergence * 4) * 0.65}
+                listening={false}
+                perfectDrawEnabled={false}
+              />
+            )}
             <Group scaleX={glyphScale} scaleY={glyphScale}>
               {selected && (
                 <Circle radius={GLYPH_RADIUS + 3.5} stroke={theme.selection} strokeWidth={1.5} />
@@ -183,7 +192,7 @@ export const SkillCrown: React.FC<SkillCrownProps> = ({
           align="center"
           listening={false}
           opacity={(scale === undefined ? 1 : crownReveal(scale, CROWN_CAP.near).opacity) *
-            crownConvergence(positions[positions.length - 1], CROWN_CAP.near, convergence).labelOpacity}
+            crownConvergence(positions[positions.length - 1], CROWN_CAP.near, convergence, crown.length).labelOpacity}
         />
       )}
     </Group>

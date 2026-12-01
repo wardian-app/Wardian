@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { AGENT_CELL_WIDTH, CELL_WIDTH } from "./gardenSpatialZoom";
 import {
+  CONVERGENCE_GLYPH_SCALE,
   CROWN_CAP,
   GLYPH_RADIUS,
+  SKILL_CONVERGENCE_LAYOUT,
   agentsCarrying,
   assignMonograms,
   buildSkillCrowns,
@@ -273,26 +276,42 @@ describe("gardenDetailForScale", () => {
 });
 
 describe("continuous crown disclosure", () => {
-  it("interpolates each stable slot continuously into its Capabilities grid", () => {
+  it("interpolates sparse 1-col and dense 2-col crowns continuously into the DOM Skills grid", () => {
+    const pxPerUnit = CELL_WIDTH / AGENT_CELL_WIDTH;
+    const contentPx = CELL_WIDTH - 4;
+    const expectedDenseX0 = (2 + contentPx * 0.115 + 15 + 2 + 1 + 8 + 13) / pxPerUnit - AGENT_CELL_WIDTH / 2;
+    const expectedDenseY0 = (2 + contentPx * 0.18 + 13 + 36 + 2 + 22) / pxPerUnit - AGENT_CELL_WIDTH / 2;
+    const colPitchWorld = ((contentPx * 0.225 - 34 - 6) / 2 + 6) / pxPerUnit;
+
     crownPositions(13).forEach((position, index) => {
-      const start = crownConvergence(position, index);
+      const start = crownConvergence(position, index, 0, 12);
       expect(start).toEqual({ ...position, glyphScale: 1, labelOpacity: 1 });
-      const end = crownConvergence(position, index, 1);
-      expect(end).toEqual({ x: -9.5 + (index % 3) * 2.4, y: -7.4 + Math.floor(index / 3) * 3.25, glyphScale: 0.085, labelOpacity: 0 });
-      expect(GLYPH_RADIUS * end.glyphScale).toBeCloseTo(0.5525);
-      const middle = crownConvergence(position, index, 0.5);
+      const end = crownConvergence(position, index, 1, 12);
+      expect(end.x).toBeCloseTo(expectedDenseX0 + (index % 2) * colPitchWorld);
+      expect(end.y).toBeCloseTo(expectedDenseY0 + Math.floor(index / 2) * (50 / pxPerUnit));
+      expect(GLYPH_RADIUS * 2 * end.glyphScale * pxPerUnit).toBeCloseTo(SKILL_CONVERGENCE_LAYOUT.glyphSizePx);
+      expect(end.glyphScale).toBeCloseTo(CONVERGENCE_GLYPH_SCALE);
+      const middle = crownConvergence(position, index, 0.5, 12);
       for (const key of ["x", "y", "glyphScale", "labelOpacity"] as const) {
         expect(middle[key]).toBeCloseTo((start[key] + end[key]) / 2);
         for (const boundary of [0, 1]) {
-          const before = crownConvergence(position, index, boundary - 0.000001);
-          const after = crownConvergence(position, index, boundary + 0.000001);
+          const before = crownConvergence(position, index, boundary - 0.000001, 12);
+          const after = crownConvergence(position, index, boundary + 0.000001, 12);
           expect(Math.abs(after[key] - before[key])).toBeLessThan(0.0001);
         }
       }
-      expect(crownConvergence(position, index, -1)).toEqual(start);
-      expect(crownConvergence(position, index, 2)).toEqual(end);
-      expect(crownConvergence(position, index, NaN)).toEqual(start);
+      expect(crownConvergence(position, index, -1, 12)).toEqual(start);
+      expect(crownConvergence(position, index, 2, 12)).toEqual(end);
+      expect(crownConvergence(position, index, NaN, 12)).toEqual(start);
     });
+
+    // Sparse crown (<= 4 skills) stacks vertically in column 0 with 52px row pitch.
+    const sparsePositions = crownPositions(2);
+    const first = crownConvergence(sparsePositions[0], 0, 1, 2);
+    const second = crownConvergence(sparsePositions[1], 1, 1, 2);
+    expect(second.x).toBeCloseTo(expectedDenseX0);
+    expect(second.x).toBe(first.x);
+    expect(second.y - first.y).toBeCloseTo(52 / pxPerUnit);
   });
 
   it("reveals earlier slots first, monotonically, with a bounded glyph size", () => {

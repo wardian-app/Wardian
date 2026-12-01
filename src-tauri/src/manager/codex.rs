@@ -60,34 +60,30 @@ fn codex_active_session_file_path_in(
 /// Bind the SDK filename's thread identity to its original session metadata.
 /// Reverted rollouts can append a distinct rollout UUID after the thread UUID.
 fn codex_rollout_matches_session(path: &std::path::Path, session_id: &str) -> bool {
+    open_matching_codex_rollout(path, session_id).is_some()
+}
+
+pub(crate) fn open_matching_codex_rollout(
+    path: &std::path::Path,
+    session_id: &str,
+) -> Option<std::fs::File> {
     use std::io::{BufRead, Read};
 
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Some(stem) = name
-        .strip_prefix("rollout-")
-        .and_then(|name| name.strip_suffix(".jsonl"))
-    else {
-        return false;
-    };
-    let Some(identity) = stem.get(20..).filter(|_| stem.get(19..20) == Some("-")) else {
-        return false;
-    };
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let identity = stem.get(20..).filter(|_| stem.get(19..20) == Some("-"))?;
     if identity.split('_').next() != Some(session_id) || !path.is_file() {
-        return false;
+        return None;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut reader = std::io::BufReader::new(file.take(256 * 1024 + 1));
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new((&mut file).take(256 * 1024 + 1));
     let mut header = Vec::new();
     if reader.read_until(b'\n', &mut header).is_err() || header.len() > 256 * 1024 {
-        return false;
+        return None;
     }
-    serde_json::from_slice::<serde_json::Value>(&header).is_ok_and(|metadata| {
-        metadata["type"] == "session_meta" && metadata["payload"]["id"].as_str() == Some(session_id)
-    })
+    let metadata = serde_json::from_slice::<serde_json::Value>(&header).ok()?;
+    (metadata["type"] == "session_meta" && metadata["payload"]["id"].as_str() == Some(session_id))
+        .then_some(file)
 }
 
 pub(crate) fn codex_session_file_path(

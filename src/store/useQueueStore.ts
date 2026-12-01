@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
-import { QueueEventType, QueueItem, QueuePreferences } from "../types";
+import { QueueEventType, QueueFilterCategory, QueueItem, QueuePreferences } from "../types";
 import { extractQueueContent, extractTerminalQueueContent } from "../utils/statusUtils";
 import { AutomationTelemetryEvent } from "../types/automation";
 import { DEFAULT_QUEUE_PREFERENCES, normalizeQueuePreferences, normalizeQueueSoundVolume } from "../features/queue/queueFilters";
@@ -73,7 +73,10 @@ interface QueueState {
   markRead: (id: string) => void;
   markAllRead: () => void;
   clearRead: () => void;
-  setEventVisible: (eventType: QueueEventType, visible: boolean) => void;
+  setEventVisible: (category: QueueFilterCategory, visible: boolean) => void;
+  /** Show every category and every item, read or unread. */
+  showAllEvents: () => void;
+  setUnreadOnly: (unreadOnly: boolean) => void;
   setDesktopNotification: (eventType: QueueEventType, enabled: boolean) => void;
   setSoundNotification: (eventType: QueueEventType, enabled: boolean) => void;
   setSoundVolume: (volume: number) => void;
@@ -691,12 +694,32 @@ export const useQueueStore = create<QueueState>((set, get) => ({
     });
   },
 
-  setEventVisible(eventType, visible) {
+  setEventVisible(category, visible) {
     set((s) => {
       const preferences = {
         ...s.preferences,
-        visible_event_types: { ...s.preferences.visible_event_types, [eventType]: visible },
+        visible_event_types: { ...s.preferences.visible_event_types, [category]: visible },
       };
+      persistPreferences(preferences);
+      return { preferences };
+    });
+  },
+
+  showAllEvents() {
+    set((s) => {
+      const preferences = {
+        ...s.preferences,
+        visible_event_types: DEFAULT_QUEUE_PREFERENCES.visible_event_types,
+        unread_only: false,
+      };
+      persistPreferences(preferences);
+      return { preferences };
+    });
+  },
+
+  setUnreadOnly(unreadOnly) {
+    set((s) => {
+      const preferences = { ...s.preferences, unread_only: unreadOnly };
       persistPreferences(preferences);
       return { preferences };
     });

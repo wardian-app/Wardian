@@ -5,6 +5,7 @@ import {
   DIR_WEIGHT,
   DISTRICT_GROUND_MARGIN,
   GROUND_GAP,
+  GROUND_INSET_SCALE,
   MIN_GROUND_RADIUS,
   area,
   assignRootsToCells,
@@ -265,7 +266,7 @@ describe("buildTerrain", () => {
     ]);
     // Sits between the root cell's area and its children's, so the coarse pass
     // draws one level fewer than the fine one.
-    const coarse = buildTerrain({ districts, listings, minSubdivideArea: 400_000, maxCells: 500 });
+    const coarse = buildTerrain({ districts, listings, minSubdivideArea: 200_000, maxCells: 500 });
     const fine = buildTerrain({ districts, listings, minSubdivideArea: 0, maxCells: 500 });
 
     expect(fine.length).toBeGreaterThan(coarse.length);
@@ -407,17 +408,16 @@ describe("buildTerrain", () => {
     expect(first).toEqual(second);
   });
 
-  it("draws the ground at exactly the radius it was given", () => {
-    // The floor lives in `groundRadiusFor`, which is the only place that knows
-    // how much free space there is. If the geometry re-applied it, the ground
-    // could exceed the clip and folders would vanish at the district edge.
+  it("draws the ground strictly inside the inscribed square of the radius it was given", () => {
+    // Keeping terrain inside radius * SQRT1_2 leaves an unobstructed annular
+    // lawn for district cartouches, peripheral agents, and orbital satellites.
     const cells = buildTerrain({
       districts: new Map([["workspace:d:/solo", district({ radius: 40, roots: ["d:/solo"] })]]),
       listings: new Map(),
       minSubdivideArea: 0,
       maxCells: 100,
     });
-    expect(cells[0].rect.width).toBe(80);
+    expect(cells[0].rect.width).toBeCloseTo(80 * GROUND_INSET_SCALE, 5);
   });
 
   it("draws nothing for a district with no territory", () => {
