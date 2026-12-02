@@ -57,14 +57,20 @@ async fn pairing_preflight(
     (status, allowed)
 }
 
-fn client_session(client_origin: &str) -> crate::remote::models::RemoteClientSessionRecord {
+const ORIGIN_X: &str = "https://client.example";
+const ORIGIN_Y: &str = "https://other.example";
+
+fn client_session(
+    gateway: &RemoteGatewayConfig,
+    client_origin: &str,
+) -> crate::remote::models::RemoteClientSessionRecord {
     crate::remote::models::RemoteClientSessionRecord {
-        session_id: "fresh-session".to_string(),
+        session_id: format!("session-{client_origin}"),
         device_id: "client-device".to_string(),
         client_origin: client_origin.to_string(),
-        gateway_origin: format!("https://{GATEWAY_HOST}"),
+        gateway_origin: gateway.canonical_origin.clone(),
         audience: RemoteCredentialAudience::PairedClientV1,
-        gateway_identity_fingerprint: "fp".to_string(),
+        gateway_identity_fingerprint: gateway.gateway_identity_fingerprint.clone(),
         read_grants: vec![RemoteReadGrant::AgentsRead],
         send_grants: Vec::new(),
         idempotency_namespace: None,
@@ -74,63 +80,164 @@ fn client_session(client_origin: &str) -> crate::remote::models::RemoteClientSes
     }
 }
 
+fn client_offer(
+    gateway: &RemoteGatewayConfig,
+    client_origin: &str,
+) -> crate::remote::models::PairingOfferRecord {
+    crate::remote::models::PairingOfferRecord {
+        offer_id: format!("offer-{client_origin}"),
+        nonce: "nonce".to_string(),
+        canonical_origin: gateway.canonical_origin.clone(),
+        gateway_identity_fingerprint: gateway.gateway_identity_fingerprint.clone(),
+        credential_kind: DeviceCredentialKind::PairedClient,
+        audience: RemoteCredentialAudience::PairedClientV1,
+        client_origin: Some(client_origin.to_string()),
+        read_grants: vec![RemoteReadGrant::AgentsRead],
+        expires_at_ms: i64::MAX,
+        used: false,
+    }
+}
+
+/// The gateway a router was built for, allowing both test origins.
+fn retained_gateway() -> RemoteGatewayConfig {
+    let mut config = client_config();
+    config.client_origin_allowlist = vec![ORIGIN_X.to_string(), ORIGIN_Y.to_string()];
+    config
+}
+
+// The next two tests replay a request that read the saved configuration, saw
+// ORIGIN_X removed, and resumed only after the settings changed again. Calling
+// the revocation step with what that request captured makes the interleaving
+// deterministic.
+
 #[tokio::test]
-async fn a_stale_removal_cannot_revoke_authority_issued_after_the_origin_returns() {
+async fn a_stale_removal_spares_authority_issued_after_the_origin_returns() {
     let temp = tempfile::tempdir().expect("temp home");
     let _home = WardianHomeEnvGuard::set_async(temp.path()).await;
-    let origin = "https://client.example";
-    // The router was built while the origin was allowed, as a retained
-    // listener's router is after allowlist-only saves.
-    let allowed = client_config();
-    let mut removed = allowed.clone();
-    removed.client_origin_allowlist.clear();
-    crate::remote::storage::save_remote_config_at(temp.path(), &removed).unwrap();
     let app = tauri::test::mock_app();
     app.manage(AppState::new());
     let state = app.state::<AppState>();
-    let router = client_namespace_router(RemoteGatewayContext {
+    let gateway = retained_gateway();
+    let stale_request = RemoteGatewayContext {
         app: app.handle().clone(),
-        config: allowed.clone(),
-    });
-    let agents = || {
-        client_request(
-            Method::GET,
-            "/remote/client/v1/agents",
-            origin,
-            Body::empty(),
-        )
+        config: gateway.clone(),
     };
 
-    // The request reads the removal, then the origin is saved again and its
-    // client authenticates before the request reaches its revocation step.
-    let config_guard = state.remote_gateway_config_lock.lock().await;
-    let mut runtime = state.remote_runtime.lock().await;
-    let stale = tokio::spawn(router.clone().oneshot(agents()));
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    crate::remote::storage::save_remote_config_at(temp.path(), &allowed).unwrap();
-    runtime
+    // ORIGIN_X is saved again and its client authenticates.
+    crate::remote::storage::save_remote_config_at(temp.path(), &gateway).unwrap();
+    state
+        .remote_runtime
+        .lock()
+        .await
         .client_sessions
-        .insert("fresh-verifier".to_string(), client_session(origin));
-    drop(runtime);
-    drop(config_guard);
-    let response = stale.await.unwrap().unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::FORBIDDEN,
-        "it observed the removal"
-    );
+        .insert("fresh-x".to_string(), client_session(&gateway, ORIGIN_X));
+    revoke_unsaved_client_authority(&stale_request, Some(ORIGIN_X)).await;
     assert!(state
         .remote_runtime
         .lock()
         .await
         .client_sessions
-        .contains_key("fresh-verifier"));
+        .contains_key("fresh-x"));
 
-    // A removal that is still saved revokes the origin's authority.
+    // While the removal stays saved, only ORIGIN_X loses its authority.
+    let mut removed = gateway.clone();
+    removed.client_origin_allowlist = vec![ORIGIN_Y.to_string()];
     crate::remote::storage::save_remote_config_at(temp.path(), &removed).unwrap();
-    let response = router.oneshot(agents()).await.unwrap();
+    state
+        .remote_runtime
+        .lock()
+        .await
+        .client_sessions
+        .insert("kept-y".to_string(), client_session(&gateway, ORIGIN_Y));
+    revoke_unsaved_client_authority(&stale_request, Some(ORIGIN_X)).await;
+    let runtime = state.remote_runtime.lock().await;
+    assert!(!runtime.client_sessions.contains_key("fresh-x"));
+    assert!(runtime.client_sessions.contains_key("kept-y"));
+}
+
+#[tokio::test]
+async fn a_request_from_a_replaced_gateway_spares_the_replacement_authority() {
+    let temp = tempfile::tempdir().expect("temp home");
+    let _home = WardianHomeEnvGuard::set_async(temp.path()).await;
+    let app = tauri::test::mock_app();
+    app.manage(AppState::new());
+    let state = app.state::<AppState>();
+    let retired = retained_gateway();
+    let mut replacement = retired.clone();
+    replacement.canonical_origin = "https://replacement.tailnet.ts.net".to_string();
+    replacement.gateway_identity_public_key = "pub-replacement".to_string();
+    replacement.gateway_identity_fingerprint = "fp-replacement".to_string();
+    replacement.client_origin_allowlist = vec![ORIGIN_Y.to_string()];
+
+    // Settings replaced the gateway, and the replacement issued its own
+    // session and pairing offer before the retired request resumed.
+    crate::remote::storage::save_remote_config_at(temp.path(), &replacement).unwrap();
+    {
+        let mut runtime = state.remote_runtime.lock().await;
+        runtime
+            .client_sessions
+            .insert("retired-x".to_string(), client_session(&retired, ORIGIN_X));
+        runtime.client_sessions.insert(
+            "fresh-y".to_string(),
+            client_session(&replacement, ORIGIN_Y),
+        );
+        runtime.pairing_offers.insert(
+            "retired-offer".to_string(),
+            client_offer(&retired, ORIGIN_X),
+        );
+        runtime.pairing_offers.insert(
+            "fresh-offer".to_string(),
+            client_offer(&replacement, ORIGIN_Y),
+        );
+    }
+    let stale_request = RemoteGatewayContext {
+        app: app.handle().clone(),
+        config: retired,
+    };
+    revoke_unsaved_client_authority(&stale_request, Some(ORIGIN_X)).await;
+
+    let runtime = state.remote_runtime.lock().await;
+    assert!(!runtime.client_sessions.contains_key("retired-x"));
+    assert!(!runtime.pairing_offers.contains_key("retired-offer"));
+    assert!(runtime.client_sessions.contains_key("fresh-y"));
+    assert!(runtime.pairing_offers.contains_key("fresh-offer"));
+}
+
+#[tokio::test]
+async fn a_request_from_a_removed_origin_revokes_only_that_origin() {
+    let temp = tempfile::tempdir().expect("temp home");
+    let _home = WardianHomeEnvGuard::set_async(temp.path()).await;
+    let app = tauri::test::mock_app();
+    app.manage(AppState::new());
+    let state = app.state::<AppState>();
+    let gateway = retained_gateway();
+    let mut removed = gateway.clone();
+    removed.client_origin_allowlist = vec![ORIGIN_Y.to_string()];
+    crate::remote::storage::save_remote_config_at(temp.path(), &removed).unwrap();
+    {
+        let mut runtime = state.remote_runtime.lock().await;
+        runtime
+            .client_sessions
+            .insert("x".to_string(), client_session(&gateway, ORIGIN_X));
+        runtime
+            .client_sessions
+            .insert("y".to_string(), client_session(&gateway, ORIGIN_Y));
+    }
+    let router = client_namespace_router(RemoteGatewayContext {
+        app: app.handle().clone(),
+        config: gateway,
+    });
+    let request = client_request(
+        Method::GET,
+        "/remote/client/v1/agents",
+        ORIGIN_X,
+        Body::empty(),
+    );
+    let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(state.remote_runtime.lock().await.client_sessions.is_empty());
+    let runtime = state.remote_runtime.lock().await;
+    assert!(!runtime.client_sessions.contains_key("x"));
+    assert!(runtime.client_sessions.contains_key("y"));
 }
 
 #[tokio::test]

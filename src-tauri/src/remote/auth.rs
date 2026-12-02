@@ -571,6 +571,34 @@ pub(crate) fn invalidate_all_client_runtime_authority(runtime: &mut RemoteRuntim
         .retain(|_, offer| offer.credential_kind != DeviceCredentialKind::PairedClient);
 }
 
+/// Invalidate paired-client authority issued under one gateway binding. Authority
+/// that a replacement binding issued is left intact.
+pub(crate) fn invalidate_client_authority_for_gateway(
+    runtime: &mut RemoteRuntimeState,
+    canonical_origin: &str,
+    gateway_identity_fingerprint: &str,
+) {
+    let issued_here = |origin: &str, fingerprint: &str| {
+        origin == canonical_origin && fingerprint == gateway_identity_fingerprint
+    };
+    runtime.client_sessions.retain(|_, session| {
+        !issued_here(
+            &session.gateway_origin,
+            &session.gateway_identity_fingerprint,
+        )
+    });
+    runtime.client_auth_challenges.retain(|_, challenge| {
+        !issued_here(
+            &challenge.canonical_origin,
+            &challenge.gateway_identity_fingerprint,
+        )
+    });
+    runtime.pairing_offers.retain(|_, offer| {
+        offer.credential_kind != DeviceCredentialKind::PairedClient
+            || !issued_here(&offer.canonical_origin, &offer.gateway_identity_fingerprint)
+    });
+}
+
 fn clear_client_auth_runtime(runtime: &mut RemoteRuntimeState) {
     invalidate_all_client_runtime_authority(runtime);
 }

@@ -245,10 +245,11 @@ fn same_client_gateway(config: &RemoteGatewayConfig, bound: &RemoteGatewayConfig
 /// Revoke client authority that the saved configuration no longer grants.
 ///
 /// A request's earlier read of the configuration can be stale by the time it
-/// gets here: the setting may have been restored and a client authenticated
-/// again in between. So the decision is made again from storage while holding
-/// `remote_gateway_config_lock`, which saves and client authentication also
-/// hold. The lock is released before the request is dispatched.
+/// gets here: the setting may have been restored, or the gateway replaced, and
+/// a client authenticated again in between. So the decision is made again from
+/// storage while holding `remote_gateway_config_lock`, which saves and client
+/// authentication also hold, and it only reaches authority issued under this
+/// router's own binding. The lock is released before the request is dispatched.
 async fn revoke_unsaved_client_authority<R: Runtime>(
     context: &RemoteGatewayContext<R>,
     removed_origin: Option<&str>,
@@ -272,7 +273,11 @@ async fn revoke_unsaved_client_authority<R: Runtime>(
                 crate::remote::auth::invalidate_client_origin_authority(&mut runtime, origin);
             }
         }
-        _ => crate::remote::auth::invalidate_all_client_runtime_authority(&mut runtime),
+        _ => crate::remote::auth::invalidate_client_authority_for_gateway(
+            &mut runtime,
+            &context.config.canonical_origin,
+            &context.config.gateway_identity_fingerprint,
+        ),
     }
 }
 
