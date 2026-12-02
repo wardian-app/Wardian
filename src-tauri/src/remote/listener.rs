@@ -44,20 +44,23 @@ impl RemoteListener {
         if state.closed {
             return Err("Remote gateway is shutting down".into());
         }
-        if state.running.as_ref().is_some_and(|running| {
+        if let Some(running) = state.running.as_mut().filter(|running| {
             config.enabled
-                && running.config == config
+                && same_binding(&running.config, &config)
                 && !*running.stop.borrow()
                 && !running.task.is_finished()
         }) {
+            // Requests read the client-origin allowlist from the saved
+            // configuration, so an allowlist edit needs no new listener and
+            // must not drop connected clients.
+            running.config = config;
             return Ok(());
         }
         stop_running(&mut state).await?;
         if !config.enabled {
             return Ok(());
         }
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
+        let listener = bind_uninheritable(addr)
             .map_err(|error| format!("Remote gateway could not bind {addr}: {error}"))?;
         let (stop, mut stopping) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -78,6 +81,42 @@ impl RemoteListener {
         state.closed = true;
         stop_running(&mut state).await
     }
+}
+
+/// Whether two configurations can share one running server. Only the
+/// client-origin allowlist may differ: every request that consults it reloads
+/// it from storage, and saving revokes authority for removed origins.
+fn same_binding(running: &RemoteGatewayConfig, saved: &RemoteGatewayConfig) -> bool {
+    let without_allowlist = |config: &RemoteGatewayConfig| RemoteGatewayConfig {
+        client_origin_allowlist: Vec::new(),
+        ..config.clone()
+    };
+    without_allowlist(running) == without_allowlist(saved)
+}
+
+/// Bind a listening socket that child processes cannot inherit.
+///
+/// `TcpListener::bind` creates its Windows socket with plain `socket()`, which
+/// is inheritable. Every agent, terminal or tool the desktop starts while remote
+/// access is enabled would then hold a copy of the listening socket. After the
+/// gateway closes its own handle, the port keeps listening with nobody
+/// accepting: connections hang without a response, and the next bind by a
+/// settings save or a restarted desktop fails with `AddrInUse`. `TcpSocket` is
+/// created through `socket2`, which sets `WSA_FLAG_NO_HANDLE_INHERIT` on Windows
+/// and close-on-exec on Unix. Unix keeps the `SO_REUSEADDR` that
+/// `TcpListener::bind` sets there, so recently closed connections do not block
+/// a rebind. Windows does not set it, because there it allows another socket to
+/// take over a port that is still in use.
+fn bind_uninheritable(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 async fn stop_running(state: &mut ListenerState) -> Result<(), String> {
@@ -130,6 +169,141 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap()
+    }
+
+    fn health_router() -> Router {
+        Router::new().route("/health", axum::routing::get(|| async { "ok" }))
+    }
+
+    /// Send one keep-alive request and read its complete 200 response.
+    async fn get_health(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut buffer = [0_u8; 512];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !response.ends_with(b"ok") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(
+                    read, 0,
+                    "the gateway closed the connection without a response"
+                );
+                response.extend_from_slice(&buffer[..read]);
+            }
+        })
+        .await
+        .expect("the gateway accepted the connection but never answered");
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+
+    /// Kills the child when the test ends, including on a failed assertion.
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A process that outlives the settings save, like the agent providers and
+    /// terminals the desktop starts while remote access is enabled.
+    fn long_lived_child() -> ChildGuard {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/D", "/C", "ping -n 60 127.0.0.1 > NUL"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        ChildGuard(
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_child_started_while_listening_cannot_hold_the_port_after_a_save() {
+        let runtime = RemoteListener::default();
+        let addr = unused_addr().await;
+        let first = config(addr.port());
+        runtime
+            .configure(first.clone(), addr, health_router())
+            .await
+            .unwrap();
+        // Keep one accepted connection open while the child starts.
+        let mut open = tokio::net::TcpStream::connect(addr).await.unwrap();
+        get_health(&mut open).await;
+        let _child = long_lived_child();
+
+        let mut replacement = first.clone();
+        replacement.canonical_origin = "https://new.wardian.example".into();
+        runtime
+            .configure(replacement.clone(), addr, health_router())
+            .await
+            .unwrap();
+        let mut fresh = tokio::net::TcpStream::connect(addr).await.unwrap();
+        get_health(&mut fresh).await;
+
+        runtime.shutdown().await.unwrap();
+        drop(open);
+        drop(fresh);
+        let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn allowlist_saves_keep_the_running_server_and_its_clients() {
+        let runtime = RemoteListener::default();
+        let addr = unused_addr().await;
+        let mut settings = config(addr.port());
+        runtime
+            .configure(settings.clone(), addr, health_router())
+            .await
+            .unwrap();
+        let mut connected = tokio::net::TcpStream::connect(addr).await.unwrap();
+        get_health(&mut connected).await;
+
+        for origin in ["https://client.example", "https://other.example"] {
+            settings.client_origin_allowlist.push(origin.into());
+            runtime
+                .configure(settings.clone(), addr, health_router())
+                .await
+                .unwrap();
+            // A replaced server would close this idle keep-alive connection.
+            get_health(&mut connected).await;
+        }
+        settings.client_origin_allowlist.clear();
+        runtime
+            .configure(settings.clone(), addr, health_router())
+            .await
+            .unwrap();
+        get_health(&mut connected).await;
+        assert_eq!(
+            runtime.state.lock().await.running.as_ref().unwrap().config,
+            settings
+        );
+
+        // Any other change still replaces the listener on the same port.
+        settings.canonical_origin = "https://new.wardian.example".into();
+        runtime
+            .configure(settings, addr, health_router())
+            .await
+            .unwrap();
+        let mut fresh = tokio::net::TcpStream::connect(addr).await.unwrap();
+        get_health(&mut fresh).await;
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]

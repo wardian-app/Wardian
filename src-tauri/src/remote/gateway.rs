@@ -3236,6 +3236,7 @@ impl IntoResponse for RemoteGatewayError {
 mod tests {
     use super::*;
     mod attachments_tests;
+    mod listener_tests;
     use crate::remote::models::{
         DeviceCredentialKind, DeviceRecord, RemoteCredentialAudience, RemoteGatewayConfig,
         RemoteReadGrant, RemoteSessionRecord, REMOTE_AUDIT_SCHEMA_VERSION,
