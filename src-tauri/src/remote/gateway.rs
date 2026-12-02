@@ -235,11 +235,19 @@ fn client_namespace_router<R: Runtime>(context: RemoteGatewayContext<R>) -> Rout
         .with_state(state)
 }
 
+/// Whether saved settings admit requests for the gateway a router was built for.
 fn same_client_gateway(config: &RemoteGatewayConfig, bound: &RemoteGatewayConfig) -> bool {
+    same_client_authority(config, bound)
+        && config.gateway_identity_public_key == bound.gateway_identity_public_key
+}
+
+/// Whether saved settings issue authority records that look like the bound
+/// gateway's. Records carry only the canonical origin and identity
+/// fingerprint, so a replacement that keeps both owns the same records.
+fn same_client_authority(config: &RemoteGatewayConfig, bound: &RemoteGatewayConfig) -> bool {
     config.enabled
         && config.canonical_origin == bound.canonical_origin
         && config.gateway_identity_fingerprint == bound.gateway_identity_fingerprint
-        && config.gateway_identity_public_key == bound.gateway_identity_public_key
 }
 
 /// Revoke client authority that the saved configuration no longer grants.
@@ -249,7 +257,10 @@ fn same_client_gateway(config: &RemoteGatewayConfig, bound: &RemoteGatewayConfig
 /// a client authenticated again in between. So the decision is made again from
 /// storage while holding `remote_gateway_config_lock`, which saves and client
 /// authentication also hold, and it only reaches authority issued under this
-/// router's own binding. The lock is released before the request is dispatched.
+/// router's own binding. A replacement that keeps the origin and fingerprint
+/// owns records indistinguishable from this binding's; its save already
+/// revoked the old ones, so only a removed origin is revoked then. The lock is
+/// released before the request is dispatched.
 async fn revoke_unsaved_client_authority<R: Runtime>(
     context: &RemoteGatewayContext<R>,
     removed_origin: Option<&str>,
@@ -263,7 +274,7 @@ async fn revoke_unsaved_client_authority<R: Runtime>(
         .flatten();
     let mut runtime = state.remote_runtime.lock().await;
     match current_config {
-        Some(config) if same_client_gateway(&config, &context.config) => {
+        Some(config) if same_client_authority(&config, &context.config) => {
             if let Some(origin) = removed_origin.filter(|origin| {
                 !crate::remote::policy::is_approved_client_origin(
                     &config.client_origin_allowlist,

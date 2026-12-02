@@ -204,6 +204,51 @@ async fn a_request_from_a_replaced_gateway_spares_the_replacement_authority() {
 }
 
 #[tokio::test]
+async fn a_request_from_a_key_only_replacement_spares_the_replacement_authority() {
+    let temp = tempfile::tempdir().expect("temp home");
+    let _home = WardianHomeEnvGuard::set_async(temp.path()).await;
+    let app = tauri::test::mock_app();
+    app.manage(AppState::new());
+    let state = app.state::<AppState>();
+    let retired = retained_gateway();
+    // Settings accept a new public key with the same origin and fingerprint.
+    // Its save cleared the old authority; the records below are the
+    // replacement's own, and look exactly like the retired binding's would.
+    let mut replacement = retired.clone();
+    replacement.gateway_identity_public_key = "pub-replacement".to_string();
+    replacement.client_origin_allowlist = vec![ORIGIN_Y.to_string()];
+    crate::remote::storage::save_remote_config_at(temp.path(), &replacement).unwrap();
+    {
+        let mut runtime = state.remote_runtime.lock().await;
+        runtime.client_sessions.insert(
+            "fresh-y".to_string(),
+            client_session(&replacement, ORIGIN_Y),
+        );
+        runtime.pairing_offers.insert(
+            "fresh-offer".to_string(),
+            client_offer(&replacement, ORIGIN_Y),
+        );
+        runtime.client_sessions.insert(
+            "removed-x".to_string(),
+            client_session(&replacement, ORIGIN_X),
+        );
+    }
+    let stale_request = RemoteGatewayContext {
+        app: app.handle().clone(),
+        config: retired,
+    };
+    // Whether the stale request saw a removed origin or only the key change,
+    // it revokes nothing the saved settings still grant.
+    revoke_unsaved_client_authority(&stale_request, None).await;
+    revoke_unsaved_client_authority(&stale_request, Some(ORIGIN_X)).await;
+
+    let runtime = state.remote_runtime.lock().await;
+    assert!(runtime.client_sessions.contains_key("fresh-y"));
+    assert!(runtime.pairing_offers.contains_key("fresh-offer"));
+    assert!(!runtime.client_sessions.contains_key("removed-x"));
+}
+
+#[tokio::test]
 async fn a_request_from_a_removed_origin_revokes_only_that_origin() {
     let temp = tempfile::tempdir().expect("temp home");
     let _home = WardianHomeEnvGuard::set_async(temp.path()).await;
