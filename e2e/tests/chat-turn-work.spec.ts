@@ -15,7 +15,7 @@ const page: AgentChatPage = { session_id: "turn-agent", conversation_id: "conver
     event("answer", 4, { text: "The settings tests pass." }),
   ] };
 
-test("an open turn reveals only its own row actions", async ({ page: browser }) => {
+test("opens the action menu on narration inside expanded turn work", async ({ page: browser }) => {
   await browser.setViewportSize({ width: 1280, height: 900 });
   await browser.addInitScript(() => localStorage.setItem("wardian-settings", JSON.stringify({ state: { gridCardDisplayMode: "chat" }, version: 2 })));
   const document = makeWorkbenchDocument({ surfaces: [makeWorkbenchSurface("overview", "agents-overview")],
@@ -26,12 +26,11 @@ test("an open turn reveals only its own row actions", async ({ page: browser }) 
   await browser.goto("/", { waitUntil: "domcontentloaded" });
   const summary = browser.getByTestId("chat-turn-work-summary");
   await summary.getByRole("button", { name: /Worked · 1 step/ }).click();
-  await expect(summary.getByText("I'll run the settings tests.")).toBeVisible();
-  // Focus stays on the summary button; inner rows keep their actions hidden until hovered or focused themselves.
-  const opacities = await summary.locator(".chat-row-actions--inline").evaluateAll((elements) =>
-    elements.map((element) => getComputedStyle(element).opacity));
-  expect(opacities.length).toBeGreaterThan(0);
-  expect(opacities.every((opacity) => opacity === "0")).toBe(true);
-  await summary.getByText("I'll run the settings tests.").hover();
-  await expect.poll(() => summary.locator(".chat-row-actions--inline").first().evaluate((element) => getComputedStyle(element).opacity)).toBe("1");
+  const narration = summary.locator("[data-chat-action-anchor]").filter({ hasText: "I'll run the settings tests." });
+  await narration.hover();
+  await expect(browser.getByRole("menu")).toHaveCount(0);
+  await narration.press("Shift+F10");
+  await expect(browser.getByRole("menuitem", { name: "Copy message" })).toBeFocused();
+  await browser.keyboard.press("Escape");
+  await expect(narration).toBeFocused();
 });

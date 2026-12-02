@@ -47,21 +47,23 @@ describe('gesture-lazy work log copy', () => {
     const view = render(<WorkGroupRow agentIsWorking={false} row={row} />);
     expect(screen.getByTestId('chat-work-group')).toHaveAttribute('data-expanded', 'false');
     view.rerender(<WorkGroupRow agentIsWorking={false} row={updated} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Work log actions' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /128 events/ }));
     expect(format).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
     fireEvent.click(screen.getByTitle('Show all work'));
     expect(screen.getByTestId('chat-work-group')).toHaveAttribute('data-expanded', 'true');
     expect(format).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTitle('Collapse work log'));
     expect(format).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Copy work log' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /128 events/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy work log' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(expected));
     expect(format).toHaveBeenCalledTimes(1);
     expect(format).toHaveBeenCalledWith(updated);
     expect(writeText).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['direct', 'menu'])('copies real formatter bytes exactly once through %s browser fallback', async (gesture) => {
+  it('copies real formatter bytes exactly once through browser fallback', async () => {
     const user = userEvent.setup();
     const browserWrite = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
     vi.mocked(writeText).mockRejectedValue(new Error('Native clipboard unavailable'));
@@ -69,9 +71,9 @@ describe('gesture-lazy work log copy', () => {
     const expected = actualWorkGroupCopy(row);
     const format = vi.spyOn(workLogPresentation, 'formatPresentedWorkGroupForCopy');
     render(<WorkGroupRow agentIsWorking={false} row={row} />);
-    if (gesture === 'menu') await user.click(screen.getByRole('button', { name: 'Work log actions' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /128 events/ }));
     expect(format).not.toHaveBeenCalled();
-    await user.click(screen.getByRole(gesture === 'menu' ? 'menuitem' : 'button', { name: 'Copy work log' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Copy work log' }));
     await waitFor(() => expect(browserWrite).toHaveBeenCalledWith(expected));
     expect(format).toHaveBeenCalledTimes(1);
     expect(writeText).toHaveBeenCalledExactlyOnceWith(expected);
@@ -85,12 +87,37 @@ describe('gesture-lazy work log copy', () => {
     const join = vi.spyOn(row.changedPaths, 'join');
     const format = vi.spyOn(workLogPresentation, 'formatPresentedWorkGroupForCopy');
     render(<WorkGroupRow agentIsWorking={false} row={row} />);
-    await user.click(screen.getByRole('button', { name: 'Work log actions' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /128 events/ }));
     expect(join).not.toHaveBeenCalled();
     await user.click(screen.getByRole('menuitem', { name: 'Copy changed file paths' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('controlled-0.ts\ncontrolled-1.ts'));
     expect(join).toHaveBeenCalledExactlyOnceWith('\n');
     expect(format).not.toHaveBeenCalled();
+  });
+
+  it('opens work actions without changing collapsed or expanded disclosure state', async () => {
+    const user = userEvent.setup();
+    render(<WorkGroupRow agentIsWorking={false} row={largeWorkGroup()} />);
+    const summary = screen.getByRole('button', { name: /128 events/ });
+    const actions = screen.getByRole('button', { name: 'Work log actions' });
+    expect(summary).not.toHaveAttribute('aria-haspopup');
+    actions.focus();
+    await user.keyboard('{Enter}');
+    expect(actions).toHaveAttribute('aria-expanded', 'true');
+    expect(summary).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('menuitem', { name: 'Copy work log' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(actions).toHaveFocus();
+    expect(actions).toHaveAttribute('aria-expanded', 'false');
+    await user.click(summary);
+    expect(summary).toHaveAttribute('aria-expanded', 'true');
+    actions.focus();
+    await user.keyboard(' ');
+    expect(actions).toHaveAttribute('aria-expanded', 'true');
+    expect(summary).toHaveAttribute('aria-expanded', 'true');
+    await user.keyboard('{Escape}');
+    expect(actions).toHaveAttribute('aria-expanded', 'false');
+    expect(summary).toHaveAttribute('aria-expanded', 'true');
   });
 });
 
@@ -180,7 +207,8 @@ describe('owned transcript details', () => {
     }
     expect(screen.getByText('old_string was not found')).toBeVisible();
     if (!grouped) {
-      fireEvent.click(screen.getByRole('button', { name: 'Copy activity output' }));
+      fireEvent.contextMenu(screen.getByText('old_string was not found'));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Copy activity output' }));
       await waitFor(() => expect(vi.mocked(writeText).mock.lastCall?.[0]).toContain('old_string was not found'));
     }
   });
@@ -286,13 +314,13 @@ describe('owned transcript details', () => {
     await waitFor(() => expect(within(owner).getByText('saved browser payload')).toBeInTheDocument());
   });
 
-  it('aligns assistant details with its message content and action gutter', () => {
+  it('aligns assistant details with its message content', () => {
     render(<ChatTranscriptRow {...props} onLoadDetail={vi.fn()} row={{ kind: 'event',
       event: { ...memoryEvent, kind: 'message', role: 'assistant', metadata: { chat_detail_ref: 'message:0' } } }} />, { wrapper: OnDemandBodies });
     const owner = screen.getByRole('article', { name: 'assistant message' });
     const details = within(owner).getByRole('button', { name: 'Load full message' });
     expect(owner.querySelector('.chat-message-content')).toContainElement(details);
-    expect(owner.querySelector('.chat-message-layout--assistant')?.children).toHaveLength(2);
+    expect(within(owner).getByRole('button', { name: 'Message actions' })).toHaveClass('sr-only');
   });
 
   it('drops late grouped chunks when the physical source changes under a stable display key', async () => {
@@ -542,7 +570,7 @@ describe('memory transcript row', () => {
 });
 
 describe('message transcript row actions', () => {
-  it('keeps assistant copy actions in a leading side gutter', () => {
+  it('attaches assistant copy actions to the message bubble', () => {
     render(
       <ChatTranscriptRow
         agentIsWorking={false}
@@ -566,12 +594,11 @@ describe('message transcript row actions', () => {
     const layout = article.querySelector('.chat-message-layout--assistant');
 
     expect(layout).toBeInTheDocument();
-    expect(layout?.querySelector('.chat-message-content')).toBeInTheDocument();
-    expect(layout?.querySelector('.chat-row-actions--inline')).toBeInTheDocument();
-    expect(layout?.children).toHaveLength(2);
+    expect(layout?.querySelector('.chat-message-content[data-chat-action-anchor]')).toBeInTheDocument();
+    expect(within(article).getByRole('button', { name: 'Message actions' })).toHaveClass('sr-only');
   });
 
-  it('keeps user copy actions in a trailing side gutter', () => {
+  it('attaches user copy actions to the message bubble', () => {
     render(
       <ChatTranscriptRow
         agentIsWorking={false}
@@ -595,9 +622,8 @@ describe('message transcript row actions', () => {
     const layout = article.querySelector('.chat-message-layout--user');
 
     expect(layout).toBeInTheDocument();
-    expect(layout?.querySelector('.chat-message-content')).toBeInTheDocument();
-    expect(layout?.querySelector('.chat-row-actions--inline')).toBeInTheDocument();
-    expect(layout?.children).toHaveLength(2);
+    expect(layout?.querySelector('.chat-message-content[data-chat-action-anchor]')).toBeInTheDocument();
+    expect(within(article).getByRole('button', { name: 'Message actions' })).toHaveClass('sr-only');
   });
 });
 

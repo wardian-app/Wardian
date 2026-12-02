@@ -156,10 +156,13 @@ export function TurnChangeCard({
       data-expanded={expanded ? "true" : "false"}
     >
       <div className="flex items-center gap-2 px-2 py-1.5">
-        <button
+        <ChatRowActions label="Change summary actions"
+          actions={[{ label: "Copy changed file paths", value: files.map((file) => file.path).join("\n") }]}>{(anchor) => <button
+          {...anchor}
           type="button"
+          tabIndex={0}
           aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-center gap-1.5 pr-12 text-left"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           onClick={() => setExpanded((value) => !value)}
         >
           <ChevronRight
@@ -183,13 +186,8 @@ export function TurnChangeCard({
               {scopes.map((scope) => `${scope.label} ${scope.file_count}`).join(" · ")}
             </span>
           ) : null}
-        </button>
+        </button>}</ChatRowActions>
       </div>
-      <ChatRowActions
-        actions={[{ label: "Copy changed file paths", value: files.map((file) => file.path).join("\n") }]}
-        className="chat-row-actions--overlay"
-        label="Change summary actions"
-      />
 
       {!expanded ? (
         <ul className="border-t border-wardian-light" data-testid="turn-change-preview">

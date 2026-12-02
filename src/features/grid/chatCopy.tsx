@@ -1,8 +1,10 @@
-import { Check, Copy, MoreHorizontal } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { Check, Copy } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type KeyboardEvent, type ReactNode, type RefCallback } from "react";
+import { createPortal } from "react-dom";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { useContextMenuSurface } from "../../components/useContextMenuSurface";
 
-type CopyState = "idle" | "copied" | "error";
+type CopyState = "idle" | "copied" | "preview-copied" | "error";
 
 /** A synchronous value factory runs once per Copy gesture, never while rendering actions. */
 type ChatCopyValue = string | (() => string);
@@ -10,6 +12,10 @@ type ChatCopyValue = string | (() => string);
 export interface ChatCopyAction {
   label: string;
   value: ChatCopyValue;
+  /** The value contains only the part of a message shown so far. */
+  preview?: boolean;
+  /** A disabled item keeps its menu focus and explains why it cannot copy. */
+  disabledReason?: string;
 }
 
 async function writeClipboardText(value: string) {
@@ -23,7 +29,7 @@ async function writeClipboardText(value: string) {
   }
 }
 
-function useCopyValue(value: ChatCopyValue) {
+function useCopyValue(value: ChatCopyValue, preview = false) {
   const [state, setState] = useState<CopyState>("idle");
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -47,7 +53,7 @@ function useCopyValue(value: ChatCopyValue) {
       const text = typeof value === "function" ? value() : value;
       if (!text) return;
       await writeClipboardText(text);
-      setState("copied");
+      setState(preview ? "preview-copied" : "copied");
       scheduleReset(1400);
     } catch {
       setState("error");
@@ -59,6 +65,7 @@ function useCopyValue(value: ChatCopyValue) {
 }
 
 function copyStateLabel(label: string, state: CopyState) {
+  if (state === "preview-copied") return "Preview copied";
   return state === "copied" ? `${label} copied` : state === "error" ? `${label} failed` : label;
 }
 
@@ -85,87 +92,218 @@ export function CopyIconButton({ label, value }: { label: string; value: ChatCop
 }
 
 function CopyMenuItem({ action }: { action: ChatCopyAction }) {
-  const { copy, state } = useCopyValue(action.value);
+  const { copy, state: feedback } = useCopyValue(action.value, action.preview);
+  const reasonId = useId();
+  const disabled = Boolean(action.disabledReason);
+  const state = disabled ? "idle" : feedback;
+  const label = action.preview ? "Copy preview" : action.label;
+  const copied = state === "copied" || state === "preview-copied";
 
   return (
     <button
       type="button"
       role="menuitem"
-      className="chat-copy-menu-item flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-[11px] font-medium text-primary hover:bg-[var(--color-wardian-card-bg-muted)]"
-      aria-label={copyStateLabel(action.label, state)}
-      onClick={() => void copy()}
+      tabIndex={-1}
+      className={`flex min-h-11 w-full items-center gap-2 rounded px-2.5 py-2 text-left text-xs font-medium ${
+        disabled ? "cursor-default text-muted-neutral" : "text-primary hover:bg-[var(--color-wardian-card-bg-muted)]"
+      }`}
+      aria-label={copyStateLabel(label, state)}
+      aria-disabled={disabled || undefined}
+      aria-describedby={disabled ? reasonId : undefined}
+      onClick={() => { if (!disabled) void copy(); }}
     >
-      {state === "copied" ? <Check className="h-3.5 w-3.5 text-[var(--color-wardian-success)]" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5 text-muted-neutral" aria-hidden="true" />}
-      <span>{state === "copied" ? "Copied" : state === "error" ? "Copy failed" : action.label}</span>
+      {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-wardian-success)]" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5 text-muted-neutral" aria-hidden="true" />}
+      <span>
+        <span aria-live="polite">{state === "preview-copied" ? "Preview copied" : copied ? "Copied" : state === "error" ? "Copy failed" : label}</span>
+        {disabled ? <span id={reasonId} className="block">{action.disabledReason}</span> : null}
+      </span>
     </button>
   );
 }
 
-export function ChatRowActions({
-  actions,
-  className,
-  label = "Message actions",
-}: {
+const HOLD_MS = 500;
+const MOVE_PX = 8;
+const INTERACTIVE = "a, button, input, select, textarea, summary, [contenteditable=true], [role=button]";
+
+type AnchorProps = HTMLAttributes<HTMLElement> & { ref?: RefCallback<HTMLElement>; "data-chat-action-anchor"?: string };
+type Press = { id: number; x: number; y: number; timer: ReturnType<typeof setTimeout> };
+
+function isActionTarget(anchor: HTMLElement, target: EventTarget) {
+  if (!(target instanceof Element) || target.closest("[data-chat-action-anchor]") !== anchor) return false;
+  const interactive = target.closest(INTERACTIVE);
+  return !interactive || interactive === anchor || !anchor.contains(interactive);
+}
+
+function hasTextSelection(anchor: HTMLElement) {
+  const selection = anchor.ownerDocument.getSelection();
+  return Boolean(selection && !selection.isCollapsed && selection.containsNode(anchor, true));
+}
+
+function isMenuShortcut(event: KeyboardEvent<HTMLElement>) {
+  return event.key === "ContextMenu" || event.key === "Menu" || (event.shiftKey && event.key === "F10");
+}
+
+/** Mount the gestures on the bubble or its existing summary control. */
+export function ChatRowActions({ actions, label = "Message actions", children }: {
   actions: ChatCopyAction[];
-  className?: string;
   label?: string;
+  children: (anchor: AnchorProps) => ReactNode;
 }) {
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   const menuId = useId();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const anchorRef = useRef<HTMLElement | null>(null);
+  const focusOrigin = useRef<HTMLElement | null>(null);
+  const press = useRef<Press | null>(null);
+  const consumeClick = useRef(false);
+  const close = useCallback(() => setPosition(null), []);
+  const setAnchor: RefCallback<HTMLElement> = useCallback((element) => { anchorRef.current = element; }, []);
+  const { menuRef, style } = useContextMenuSurface<HTMLDivElement>(position?.x ?? 0, position?.y ?? 0, close, position !== null);
 
+  const cancelPress = () => {
+    if (!press.current) return;
+    clearTimeout(press.current.timer);
+    press.current = null;
+  };
+  useEffect(() => () => {
+    if (press.current) clearTimeout(press.current.timer);
+  }, []);
+
+  const open = (anchor: HTMLElement, point?: { x: number; y: number }, origin = anchor) => {
+    focusOrigin.current = origin;
+    const bounds = anchor.getBoundingClientRect();
+    setPosition(point ?? { x: bounds.left, y: bounds.bottom + 4 });
+  };
+  const restore = useCallback(() => {
+    close();
+    focusOrigin.current?.focus({ preventScroll: true });
+  }, [close]);
+
+  useLayoutEffect(() => {
+    if (!position) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+  }, [menuRef, position]);
   useEffect(() => {
-    if (!menuOpen) return;
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!containerRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    if (!position) return;
+    const menu = menuRef.current;
+    const dismissOutside = (event: Event) => {
+      if (event.target instanceof Node && !menu?.contains(event.target)) close();
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      setMenuOpen(false);
-      if (containerRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+    const dismissOnScroll = (event: Event) => {
+      if (!(event.target instanceof Node) || menu?.contains(event.target)) return;
+      if (menu?.contains(document.activeElement)) restore();
+      else close();
     };
-
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", dismissOutside, true);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("scroll", dismissOnScroll, true);
     return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", dismissOutside, true);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("scroll", dismissOnScroll, true);
     };
-  }, [menuOpen]);
+  }, [close, menuRef, position, restore]);
 
-  if (actions.length === 0) return null;
+  const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" || event.key === "Tab") {
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); }
+      restore();
+      return;
+    }
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    const index = items.findIndex((item) => item === document.activeElement);
+    let next: number;
+    switch (event.key) {
+      case "ArrowDown": next = (index + 1) % items.length; break;
+      case "ArrowUp": next = (index - 1 + items.length) % items.length; break;
+      case "Home": next = 0; break;
+      case "End": next = items.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    items[next]?.focus();
+  };
 
-  return (
-    <div
-      ref={containerRef}
-      className={`chat-row-actions ${className ?? ""}`}
-      data-has-secondary={actions.length > 1 ? "true" : "false"}
-    >
-      <div className="chat-row-actions-direct">
-        <CopyIconButton label={actions[0].label} value={actions[0].value} />
-      </div>
-      <button
-        type="button"
-        ref={triggerRef}
-        className="chat-row-actions-menu-trigger inline-flex items-center justify-center rounded text-muted-neutral hover:bg-[var(--color-wardian-card-bg-muted)] hover:text-primary"
-        aria-label={label}
-        aria-controls={menuId}
-        aria-expanded={menuOpen}
-        aria-haspopup="menu"
-        title={label}
-        onClick={() => setMenuOpen((value) => !value)}
-      >
-        <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
-      </button>
-      {menuOpen ? (
-        <div id={menuId} className="chat-row-actions-menu wardian-menu p-1" role="menu" aria-label={label}>
-          {actions.map((action) => (
-            <CopyMenuItem action={action} key={action.label} />
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
+  const anchor: AnchorProps = {
+    ref: setAnchor,
+    tabIndex: -1,
+    "data-chat-action-anchor": "",
+    "aria-keyshortcuts": "Shift+F10 ContextMenu",
+    onPointerDown: (event) => {
+      if (event.target instanceof Node && event.currentTarget.contains(event.target)) consumeClick.current = false;
+      if (event.button !== 0 || event.isPrimary === false || !isActionTarget(event.currentTarget, event.target)) return;
+      cancelPress();
+      const element = event.currentTarget;
+      const point = { x: event.clientX, y: event.clientY };
+      press.current = { id: event.pointerId, ...point, timer: setTimeout(() => {
+        press.current = null;
+        if (!element.isConnected || hasTextSelection(element)) return;
+        consumeClick.current = true;
+        open(element, point);
+      }, HOLD_MS) };
+    },
+    onPointerMove: (event) => {
+      const current = press.current;
+      if (current?.id === event.pointerId && Math.hypot(event.clientX - current.x, event.clientY - current.y) > MOVE_PX) cancelPress();
+    },
+    onPointerUp: cancelPress,
+    onPointerCancel: cancelPress,
+    onPointerLeave: cancelPress,
+    onMouseDownCapture: (event) => {
+      // A completed touch hold can emit a compatibility mouse down on release.
+      if (consumeClick.current) event.preventDefault();
+    },
+    onClickCapture: (event) => {
+      if (!consumeClick.current || event.detail === 0) return;
+      consumeClick.current = false;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    onContextMenu: (event) => {
+      if (!isActionTarget(event.currentTarget, event.target) || (!position && hasTextSelection(event.currentTarget))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (press.current) consumeClick.current = true;
+      cancelPress();
+      if (!position) open(event.currentTarget, { x: event.clientX, y: event.clientY });
+    },
+    onKeyDown: (event) => {
+      if (event.target !== event.currentTarget || !isMenuShortcut(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelPress();
+      open(event.currentTarget);
+    },
+  };
+  const openFromTrigger = (trigger: HTMLButtonElement) => {
+    if (!anchorRef.current) return;
+    cancelPress();
+    open(anchorRef.current, undefined, trigger);
+  };
+
+  return <>
+    {children(actions.length ? anchor : {})}
+    {actions.length > 0 && <button
+      type="button"
+      className="chat-row-actions-trigger sr-only"
+      aria-label={label}
+      aria-haspopup="menu"
+      aria-expanded={position !== null}
+      aria-controls={position ? menuId : undefined}
+      aria-keyshortcuts="Shift+F10 ContextMenu"
+      onClick={(event) => openFromTrigger(event.currentTarget)}
+      onKeyDown={(event) => {
+        if (!isMenuShortcut(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        openFromTrigger(event.currentTarget);
+      }}
+    />}
+    {position && actions.length > 0 && createPortal(
+      <div ref={menuRef} id={menuId} style={style} className="chat-row-actions-menu wardian-menu fixed z-[9999] p-1"
+        role="menu" aria-label={label} onKeyDown={onMenuKeyDown} onContextMenu={(event) => event.preventDefault()}>
+        {actions.map((action) => <CopyMenuItem action={action} key={action.label} />)}
+      </div>,
+      document.body,
+    )}
+  </>;
 }

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { AgentChatDetail, AgentChatEvent } from "../../types";
+import type { ChatCopyAction } from "../grid/chatCopy";
 
 export type ChatDetailLoader = (reference: string, signal?: AbortSignal) => Promise<AgentChatDetail>;
 
@@ -11,6 +12,11 @@ const FULL_TEXT_BYTES = 256 * 1024;
 
 const detailReference = (event: AgentChatEvent) =>
   typeof event.metadata.chat_detail_ref === "string" && event.metadata.chat_body_unavailable !== true ? event.metadata.chat_detail_ref : null;
+
+/** True when the event carries a preview with separate saved body state. */
+export function hasChatBodyDetails(event: AgentChatEvent): boolean {
+  return typeof event.metadata.chat_detail_ref === "string" || event.metadata.chat_body_pending === true || event.metadata.chat_body_unavailable === true;
+}
 
 /** Read a message's full saved text through its scoped detail reference. */
 async function loadFullText(event: AgentChatEvent, load: ChatDetailLoader, signal: AbortSignal) {
@@ -77,8 +83,27 @@ export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoade
     text: body?.text ?? null,
     limited: body?.limited ?? false,
     loading: shouldLoad && !failed,
+    allowPreviewCopy: !automatic,
     failed,
     canLoad: Boolean(reference && key && !body && (!shouldLoad || failed)),
     request: () => { if (key) setRequest({ key, attempt: attempt + 1 }); },
   };
+}
+
+/** Only Remote lets the operator copy the currently displayed preview. */
+export function messageCopyActions(
+  value: string | undefined,
+  incomplete: boolean,
+  body: Pick<ReturnType<typeof useFullMessageText>, "loading" | "allowPreviewCopy">,
+): ChatCopyAction[] {
+  const disabledReason = incomplete && !body.allowPreviewCopy
+    ? body.loading ? "Loading full message…" : "Full message unavailable"
+    : undefined;
+  if (!value && !disabledReason) return [];
+  return [{
+    label: "Copy message",
+    value: value ?? "",
+    preview: incomplete && body.allowPreviewCopy,
+    disabledReason,
+  }];
 }
