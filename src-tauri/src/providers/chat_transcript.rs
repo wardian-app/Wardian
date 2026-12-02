@@ -184,6 +184,31 @@ fn release_codex_pending_events_before_turn_context(
 struct ToolRequestRootState {
     request_root_id: Option<String>,
     is_skill: bool,
+    /// Normalizer sequence of the tool call. The oldest roots are evicted
+    /// first; states saved before this field existed read as 0.
+    #[serde(default)]
+    observed_sequence: u64,
+}
+
+/// Keep the most recently observed tool roots within the saved-state bound.
+///
+/// A long session makes far more tool calls than the bound, and a root is only
+/// needed until its results arrive. Failing instead would end capture for the
+/// rest of the session. A result whose call was evicted falls back to the
+/// current request root, as a result whose call was never observed does.
+fn evict_oldest_tool_roots(roots: &mut HashMap<String, ToolRequestRootState>) {
+    while roots.len() > MAX_TOOL_REQUEST_ROOTS {
+        let Some(oldest) = roots
+            .iter()
+            .min_by(|(left_id, left), (right_id, right)| {
+                (left.observed_sequence, left_id).cmp(&(right.observed_sequence, right_id))
+            })
+            .map(|(tool_id, _)| tool_id.clone())
+        else {
+            return;
+        };
+        roots.remove(&oldest);
+    }
 }
 
 pub fn normalize_chat_lines(
@@ -523,8 +548,10 @@ pub(crate) fn normalize_chat_lines_with_state(
                     ToolRequestRootState {
                         request_root_id: state.request_root_id.clone(),
                         is_skill,
+                        observed_sequence: sequence,
                     },
                 );
+                evict_oldest_tool_roots(&mut state.tool_request_roots);
             }
         }
 
@@ -600,9 +627,6 @@ pub(crate) fn normalize_chat_lines_with_state(
         if enforce_limits {
             if state.pending_events.len() > MAX_PENDING_NORMALIZED_EVENTS {
                 return Err("provider transcript pending-event limit exceeded".to_string());
-            }
-            if state.tool_request_roots.len() > MAX_TOOL_REQUEST_ROOTS {
-                return Err("provider transcript tool-root limit exceeded".to_string());
             }
             if state.seen_gemini_messages.len() > MAX_SEEN_GEMINI_MESSAGES {
                 return Err("provider transcript Gemini dedupe limit exceeded".to_string());
@@ -3764,6 +3788,53 @@ mod tests {
     }
 
     #[test]
+    fn claude_tool_roots_keep_the_newest_within_the_bound() {
+        let mut state = TranscriptNormalizationState::default();
+        // A root saved before roots carried a sequence is evicted first.
+        state.tool_request_roots.insert(
+            "legacy".to_string(),
+            ToolRequestRootState {
+                request_root_id: None,
+                is_skill: false,
+                observed_sequence: 0,
+            },
+        );
+        let tool_count = MAX_TOOL_REQUEST_ROOTS + 5;
+        let tool_calls = (0..tool_count)
+            .map(|index| {
+                format!(
+                    r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"Bash","id":"call-{index}","input":{{"command":"true"}}}}]}}}}"#
+                )
+            })
+            .collect::<Vec<_>>();
+
+        normalize_chat_lines_with_state(
+            "agent-1",
+            "claude",
+            tool_calls.iter(),
+            &mut state,
+            false,
+            true,
+        )
+        .expect("normalize more tool calls than the saved-state bound");
+
+        assert_eq!(state.tool_request_roots.len(), MAX_TOOL_REQUEST_ROOTS);
+        assert!(!state.tool_request_roots.contains_key("legacy"));
+        for evicted in 0..5 {
+            assert!(!state
+                .tool_request_roots
+                .contains_key(&format!("call-{evicted}")));
+        }
+        assert!(state.tool_request_roots.contains_key("call-5"));
+        assert!(state
+            .tool_request_roots
+            .contains_key(&format!("call-{}", tool_count - 1)));
+        state
+            .validate_serialized_size()
+            .expect("bounded roots stay within the saved-state byte limit");
+    }
+
+    #[test]
     fn codex_tool_ids_survive_many_chunks_and_restart_without_tool_root_cache() {
         let tool_count = MAX_TOOL_REQUEST_ROOTS + 1;
         let tool_calls = (0..tool_count)
@@ -4240,6 +4311,7 @@ mod tests {
             ToolRequestRootState {
                 request_root_id: Some("request-root".to_string()),
                 is_skill: true,
+                observed_sequence: 0,
             },
         );
         let mut expected = state.clone();
