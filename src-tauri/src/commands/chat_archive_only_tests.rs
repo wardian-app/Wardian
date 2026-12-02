@@ -1221,6 +1221,182 @@ async fn archive_only_chat_entry_covers_both_commentary_sequences_in_a_typed_tur
 }
 
 #[tokio::test]
+async fn archive_only_chat_deduplicates_codex_commentary_from_a_rollout() {
+    assert_codex_commentary_rollout("Checking the fixture", None).await;
+}
+
+#[tokio::test]
+async fn archive_only_chat_deduplicates_codex_commentary_with_archived_bodies() {
+    use wardian_core::conversations::CONVERSATION_INLINE_TEXT_LIMIT_BYTES;
+
+    let prefix = format!(
+        "Checking the fixture {}",
+        "x".repeat(CONVERSATION_INLINE_TEXT_LIMIT_BYTES)
+    );
+    // All bodies have the same excerpt. Only the exact matches may collapse.
+    assert_codex_commentary_rollout(
+        &format!("{prefix}a"),
+        Some((&format!("{prefix}b"), &format!("{prefix}c"))),
+    )
+    .await;
+}
+
+async fn assert_codex_commentary_rollout(text: &str, distinct: Option<(&str, &str)>) {
+    use serde_json::json;
+    use std::io::Write as _;
+
+    async fn open(native: &str, path: &Path) -> AppState {
+        let state = registered(AgentConversationLoggingSetting::Enabled).await;
+        {
+            let roster = state.agents.lock().await;
+            let agent = &roster[ID];
+            let mut config = agent.config.lock().unwrap();
+            config.provider = "codex".into();
+            config.fresh_provider_session_id = Some(native.into());
+            *agent.log_path.lock().unwrap() = Some(path.to_owned());
+        }
+        state
+    }
+
+    async fn capture(state: &AppState) {
+        let result =
+            archive_agent_chat_events_for_state_with_stage(state, ID, CaptureLane::Background)
+                .await
+                .map_err(|failure| failure.message)
+                .unwrap();
+        assert!(!result.continue_immediately);
+    }
+
+    async fn page(state: &AppState, revision: Option<String>) -> AgentChatPage {
+        load_agent_chat_page_with_preview_for_state(
+            state,
+            ID.into(),
+            None,
+            revision,
+            None,
+            None,
+            RecentChatRead::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    let home = TestWardianHome::new_async().await;
+    let native = "00000000-0000-4000-8000-000000000493";
+    let path = home
+        .path()
+        .join(format!("rollout-2026-10-04T00-00-00-{native}.jsonl"));
+    let header = json!({"type":"session_meta","payload":{"id":native}});
+    let start = |turn| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}});
+    let context = |turn| json!({"type":"turn_context","payload":{"turn_id":turn}});
+    let request = |turn, text| {
+        json!({
+            "type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}],
+                "internal_chat_message_metadata_passthrough":{
+                    "turn_id":turn,"content_item_kinds":["user.text"]
+                }
+            }
+        })
+    };
+    let item = |turn, id, body| {
+        json!({
+            "type":"response_item","payload":{
+                "type":"message","id":id,"role":"assistant","phase":"commentary",
+                "content":[{"type":"output_text","text":body}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":turn}
+            }
+        })
+    };
+    let mirror = |body| {
+        json!({"type":"event_msg","payload":{
+            "type":"agent_message","message":body,"phase":"commentary"
+        }})
+    };
+    let first = item("turn-a", "message-a", text);
+    let second = item("turn-b", "message-b", text);
+    std::fs::write(
+        &path,
+        format!(
+            "{header}\n{}\n{}\n{}\n{first}\n",
+            start("turn-a"),
+            context("turn-a"),
+            request("turn-a", "First request")
+        ),
+    )
+    .unwrap();
+
+    let state = open(native, &path).await;
+    capture(&state).await;
+    let initial = page(&state, None).await;
+    let commentary_ids = |page: &AgentChatPage| {
+        page.events
+            .iter()
+            .filter(|event| {
+                event.role == Some(AgentChatRole::Assistant)
+                    && event
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("Checking the fixture"))
+            })
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let first_ids = commentary_ids(&initial);
+    assert_eq!(first_ids.len(), 1, "initial commentary is archived");
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let duplicate = mirror(text);
+    writeln!(
+        file,
+        "{duplicate}\n{}\n{}\n{}\n{}\n{duplicate}\n{second}",
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-a"}}),
+        start("turn-b"),
+        context("turn-b"),
+        request("turn-b", "Second request"),
+    )
+    .unwrap();
+    if let Some((left, right)) = distinct {
+        writeln!(
+            file,
+            "{}\n{}",
+            mirror(left),
+            item("turn-b", "message-c", right)
+        )
+        .unwrap();
+    }
+    drop(file);
+    capture(&state).await;
+    let refreshed = page(&state, Some(initial.revision)).await;
+    let ids = commentary_ids(&refreshed);
+    let expected = if distinct.is_some() { 4 } else { 2 };
+    assert_eq!(
+        ids.len(),
+        expected,
+        "collapse only the identical pairs within each turn"
+    );
+    assert!(
+        ids.contains(&first_ids[0]),
+        "refresh preserves the visible row identity"
+    );
+    assert_eq!(
+        refreshed.aliases.len(),
+        2,
+        "both physical pairs are covered"
+    );
+
+    let unchanged = page(&state, Some(refreshed.revision)).await;
+    assert!(unchanged.unchanged);
+    drop(state);
+    let reopened = page(&open(native, &path).await, None).await;
+    assert_eq!(commentary_ids(&reopened), ids);
+    assert_eq!(reopened.aliases.len(), 2);
+}
+
+#[tokio::test]
 async fn archive_only_chat_entry_defers_completion_before_more_capture() {
     use serde_json::json;
     let home = TestWardianHome::new_async().await;

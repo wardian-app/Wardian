@@ -197,6 +197,10 @@ another page. History can continue updating in the background while recent
 messages remain visible. On first open, submitted messages remain visible while
 Chat waits for its first usable history page.
 
+Saved Chat shows a Codex commentary message once when the provider records it
+in both transcript formats. Repeated commentary in separate turns appears in
+each turn.
+
 Explicit full-history inspection returns the recorded conversation. Background
 turn completion follows capture progress independently of opening Chat.
 
