@@ -5,7 +5,8 @@ import { useAgentNameStore } from "../agents/useAgentNameStore";
 import { ChatRowActions } from "../grid/chatCopy";
 import { ChatMarkdown, type ChatMarkdownLinkHandling } from "../grid/markdown/ChatMarkdown";
 import { ChatEventDetails } from "./ChatTranscriptRows";
-import { loadFullText, type ChatDetailLoader as DetailLoader } from "./chatFullText";
+import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
+import { useFullMessageText, type ChatDetailLoader as DetailLoader } from "./chatFullText";
 import { inboundMessage, type DeliveredContext, type InboundMessage } from "./inboundMessages";
 
 const RELATION: Record<string, string> = { message: "Message", notification: "Notification", reply: "Reply", task: "Task" };
@@ -15,10 +16,12 @@ function useSenderName(sender: string | null) {
   return useAgentNameStore((state) => sender ? state.names[sender] : undefined) ?? "another agent";
 }
 
-function Delivered({ message, linkHandling }: { message: DeliveredContext; linkHandling?: ChatMarkdownLinkHandling }) {
+function Delivered({ message, linkHandling, collapsible = true }: {
+  message: DeliveredContext; linkHandling?: ChatMarkdownLinkHandling; collapsible?: boolean;
+}) {
   const sender = useSenderName(message.sender);
   const [expanded, setExpanded] = useState(false);
-  const long = message.body.length > PREVIEW_CHARS;
+  const long = collapsible && message.body.length > PREVIEW_CHARS;
   const body = long && !expanded ? `${message.body.slice(0, PREVIEW_CHARS).trimEnd()}…` : message.body;
   return <>
     <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
@@ -50,8 +53,6 @@ function Carried({ items, linkHandling }: { items: DeliveredContext[]; linkHandl
 export function InboundMessageRow({ event, message, linkHandling, onLoadDetail }: {
   event: AgentChatEvent; message: InboundMessage; linkHandling?: ChatMarkdownLinkHandling; onLoadDetail?: DetailLoader;
 }) {
-  const [full, setFull] = useState<{ message: InboundMessage | null; text: string } | null>(null);
-  const [state, setState] = useState<"idle" | "loading" | "failed">("idle");
   if (message.kind === "notice") {
     return <article aria-label="notice" className="chat-row flex justify-start px-1" data-testid="chat-inbound-notice">
       <details className="min-w-0 max-w-full text-xs text-muted">
@@ -64,36 +65,33 @@ export function InboundMessageRow({ event, message, linkHandling, onLoadDetail }
       </details>
     </article>;
   }
-  const shown = message.complete ? message : full?.message?.kind === "wardian" && full.message.complete ? full.message : null;
-  const showFull = async () => {
-    if (!onLoadDetail) return;
-    setState("loading");
-    try {
-      const text = await loadFullText(event, onLoadDetail);
-      setFull({ message: inboundMessage(text), text });
-      setState("idle");
-    } catch {
-      setState("failed");
-    }
-  };
+  return <DeliveredMessageRow event={event} message={message} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
+}
+
+function DeliveredMessageRow({ event, message, linkHandling, onLoadDetail }: {
+  event: AgentChatEvent; message: Extract<InboundMessage, { kind: "wardian" }>;
+  linkHandling?: ChatMarkdownLinkHandling; onLoadDetail?: DetailLoader;
+}) {
+  const body = useFullMessageText(event, message.complete ? undefined : onLoadDetail);
+  const current = body.text === null ? message : inboundMessage(body.text, body.limited);
+  const shown = current?.kind === "wardian" && current.complete ? current : null;
+  const preview = current?.kind === "wardian" && !current.complete ? current.preview : null;
   return <article aria-label="delivered message" className="chat-row group/chat-message flex w-full flex-col items-start" data-testid="chat-inbound-message">
     <div className="chat-message-layout chat-message-layout--assistant">
       <div className="chat-message-content min-w-0 max-w-[92%] rounded-[var(--density-card-radius)] border border-wardian-light px-3 py-2">
         {shown?.kind === "wardian" && shown.complete ? <>
-          <Delivered message={shown.primary} linkHandling={linkHandling} />
+          <Delivered message={shown.primary} linkHandling={linkHandling} collapsible={false} />
           <Carried items={shown.carried} linkHandling={linkHandling} />
         </> : <>
-          {!message.complete && message.preview && !full ? <Delivered message={{ ...message.preview, body: `${message.preview.body}…` }} linkHandling={linkHandling} />
+          {preview ? <Delivered message={{ ...preview, body: `${preview.body}…` }} linkHandling={linkHandling} collapsible={false} />
             : <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
               <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Message delivered by Wardian</span>
             </div>}
-          {full ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-xs">{full.text}</pre>
-            : onLoadDetail ? <button type="button" className="min-h-8 text-xs underline hover:text-primary" disabled={state === "loading"}
-              onClick={() => void showFull()}>{state === "loading" ? "Loading message..." : "Show full message"}</button>
-            : <p className="text-xs text-muted">The full message is not available here.</p>}
-          {state === "failed" ? <p role="status" className="text-xs text-muted">The message could not be loaded. Try again when history is ready.</p> : null}
+          {current === null && body.text !== null && !body.limited ? <ChatMarkdown source={body.text} linkHandling={linkHandling} /> : null}
         </>}
+        <ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
+          pending={event.metadata.chat_body_pending === true} />
       </div>
       {shown?.kind === "wardian" && shown.complete ? <div className="chat-row-actions--inline">
         <ChatRowActions actions={[{ label: "Copy message", value: shown.primary.body }]} />

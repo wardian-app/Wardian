@@ -288,9 +288,9 @@ describe('owned transcript details', () => {
 
   it('aligns assistant details with its message content and action gutter', () => {
     render(<ChatTranscriptRow {...props} onLoadDetail={vi.fn()} row={{ kind: 'event',
-      event: { ...memoryEvent, kind: 'message', role: 'assistant', metadata: { chat_detail_ref: 'message:0' } } }} />);
+      event: { ...memoryEvent, kind: 'message', role: 'assistant', metadata: { chat_detail_ref: 'message:0' } } }} />, { wrapper: OnDemandBodies });
     const owner = screen.getByRole('article', { name: 'assistant message' });
-    const details = within(owner).getByRole('button', { name: 'Show full details' });
+    const details = within(owner).getByRole('button', { name: 'Load full message' });
     expect(owner.querySelector('.chat-message-content')).toContainElement(details);
     expect(owner.querySelector('.chat-message-layout--assistant')?.children).toHaveLength(2);
   });
@@ -343,24 +343,19 @@ describe('memory transcript row', () => {
     expect(load).not.toHaveBeenCalled();
   });
 
-  it('preserves opened chunks when the remaining saved body becomes unavailable', async () => {
+  it('preserves the loaded message when its saved body becomes unavailable', async () => {
     const event: AgentChatEvent = { ...memoryEvent, kind: 'message', text: 'preview',
       metadata: { chat_detail_ref: 'prefix:0', chat_body_binding: 'same-body', chat_body_pending: true } };
-    const load = vi.fn().mockResolvedValueOnce({ event_id: event.id, text: 'committed prefix', next: 'prefix:16', complete: false })
-      .mockResolvedValueOnce({ event_id: event.id, text: ' more prefix', next: null, complete: false });
+    const load = vi.fn().mockResolvedValueOnce({ event_id: event.id, text: '**Saved message**', next: null, complete: true });
     const props = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn(), onLoadDetail: load };
     const view = render(<ChatTranscriptRow {...props} row={{ kind: 'event', event }} />, { wrapper: OnDemandBodies });
-    fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
-    await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('committed prefix'));
+    fireEvent.click(screen.getByRole('button', { name: 'Load full message' }));
+    expect(await screen.findByText('Saved message', { selector: 'strong' })).toBeVisible();
     view.rerender(<ChatTranscriptRow {...props} row={{ kind: 'event', event: { ...event,
       metadata: { ...event.metadata, chat_body_pending: false, chat_body_unavailable: true } } }} />);
-    expect(view.container.querySelector('pre')).toHaveTextContent('committed prefix');
-    fireEvent.click(screen.getByRole('button', { name: 'Read more' }));
-    await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('committed prefix more prefix'));
-    expect(screen.getByRole('status')).toHaveTextContent('Saved details are unavailable.');
-    expect(screen.queryByText('Details are updating.')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Read more' })).toBeNull();
-    expect(load).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Saved message', { selector: 'strong' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Load full message' })).toBeNull();
+    expect(load).toHaveBeenCalledTimes(1);
   });
 
   it('keeps missing-body errors sanitized and distinguishes pending details', async () => {
@@ -371,28 +366,24 @@ describe('memory transcript row', () => {
     expect(screen.getByText('Details are updating.')).toBeInTheDocument();
     view.rerender(<ChatTranscriptRow {...props} row={{ kind: 'event', event: { ...pending,
       metadata: { chat_body_unavailable: true, chat_detail_ref: 'saved-prefix:0' } } }} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
-    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    expect(load).not.toHaveBeenCalled();
     expect(screen.getByRole('status')).toHaveTextContent('Saved details are unavailable.');
     expect(view.container).not.toHaveTextContent('private/owned/artifact.txt');
     expect(view.container).not.toHaveTextContent('Details are updating.');
   });
 
-  it('keeps opened details across a verified replacement and avoids repeating the first chunk', async () => {
+  it('keeps the loaded message across a verified replacement with the same binding', async () => {
     const observation: AgentChatEvent = { ...memoryEvent, id: 'observation', kind: 'message', role: 'user', text: 'preview',
       metadata: { chat_display_key: 'slot', chat_detail_ref: 'observation:0', chat_body_binding: 'body' } };
-    const load = vi.fn().mockResolvedValueOnce({ event_id: 'observation', text: 'body', next: null, complete: true })
-      .mockResolvedValueOnce({ event_id: 'canonical', text: 'body-more', next: null, complete: true });
+    const load = vi.fn().mockResolvedValueOnce({ event_id: 'observation', text: 'Full body', next: null, complete: true });
     const props = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn(), onLoadDetail: load };
     const view = render(<ChatTranscriptRow {...props} row={{ kind: 'event', event: observation }} />, { wrapper: OnDemandBodies });
-    fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
-    await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('body'));
+    fireEvent.click(screen.getByRole('button', { name: 'Load full message' }));
+    expect(await screen.findByText('Full body')).toBeVisible();
     view.rerender(<ChatTranscriptRow {...props} row={{ kind: 'event', event: { ...observation, id: 'canonical',
       metadata: { ...observation.metadata, chat_detail_ref: 'canonical:0' } } }} />);
-    expect(view.container.querySelector('pre')).toHaveTextContent('body');
-    fireEvent.click(screen.getByRole('button', { name: 'Read more' }));
-    await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('body-more'));
-    expect(view.container.querySelector('pre')).not.toHaveTextContent('bodybody-more');
+    expect(screen.getByText('Full body')).toBeVisible();
+    expect(load).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the public A slot while replacing B body chunks with the actual renewed A source', async () => {
@@ -461,24 +452,22 @@ describe('memory transcript row', () => {
     const rowProps = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn(), onLoadDetail: load };
     const view = render(<ChatTranscriptRow {...rowProps} row={{ kind: 'event', event: publicA }} />, { wrapper: OnDemandBodies });
     const stableMessageNode = view.container.querySelector('article[aria-label="assistant message"]');
-    fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
-    await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('old B body already opened'));
-    fireEvent.click(screen.getByRole('button', { name: 'Read more' }));
-    await waitFor(() => expect(load).toHaveBeenNthCalledWith(2, 'old-B:next'));
+    fireEvent.click(screen.getByRole('button', { name: 'Load full message' }));
+    await waitFor(() => expect(load).toHaveBeenNthCalledWith(2, 'old-B:next', expect.any(AbortSignal)));
 
     view.rerender(<ChatTranscriptRow {...rowProps} row={{ kind: 'event', event: renewedA }} />);
     expect(view.container.querySelector('article[aria-label="assistant message"]')).toBe(stableMessageNode);
-    expect(view.container.querySelector('pre')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
-    await waitFor(() => expect(view.container.querySelector('pre')).toHaveTextContent('current A owned body'));
-    expect(load).toHaveBeenNthCalledWith(3, renewedReference);
+    expect(screen.queryByText('old B body already opened')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Load full message' }));
+    expect(await screen.findByText('current A owned body')).toBeVisible();
+    expect(load).toHaveBeenNthCalledWith(3, renewedReference, expect.any(AbortSignal));
 
     await act(async () => {
       resolveLateChunk({ event_id: publicA.id, text: 'late B body must not append', next: null, complete: true });
       await lateChunk;
     });
-    expect(view.container.querySelector('pre')).toHaveTextContent('current A owned body');
-    expect(view.container.querySelector('pre')).not.toHaveTextContent('late B body');
+    expect(screen.getByText('current A owned body')).toBeVisible();
+    expect(screen.queryByText(/late B body/)).toBeNull();
   });
   it('opens an actual unbound renewed A header using its own source reference', async () => {
     const initialPair = actualProducerPage('loaded-pair-H1-A-only').events.find((event) =>
@@ -498,9 +487,8 @@ describe('memory transcript row', () => {
     });
     render(<ChatTranscriptRow agentIsWorking={false} isSubmitting={false} onApprovalSubmit={vi.fn()}
       onLoadDetail={load} row={{ kind: 'event', event: rawA }} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Show full details' }));
     await waitFor(() => expect(screen.getByText('renewed A owned body')).toBeInTheDocument());
-    expect(load).toHaveBeenCalledWith(rawA.metadata.chat_detail_ref);
+    expect(load).toHaveBeenCalledWith(rawA.metadata.chat_detail_ref, expect.any(AbortSignal));
   });
 
   it('is compact by default and reveals the exact injected context', () => {

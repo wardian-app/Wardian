@@ -264,11 +264,13 @@ function installChatObservation(config) {
       admission: dto.recent_admission == null ? null : bounded(dto.recent_admission),
       progress: bounded(dto.progress), older: dto.older_page, reset: dto.reset,
       before: bounded(args?.cursor), next: bounded(dto.next_before), detail: Boolean(dto.detail),
+      detailOwner: bounded(dto.detail?.event_id),
       rows: dto.events.map((row) => ({
         id: bounded(row.id), key: bounded(row.metadata?.chat_display_key) ?? bounded(row.id),
         session: bounded(row.session_id), provider: bounded(row.provider), role: row.role, kind: row.kind,
         turn: bounded(row.turn_id), text: typeof row.text === "string" ? row.text.slice(0, 96) : null,
         length: typeof row.text === "string" ? row.text.length : null,
+        detailRef: bounded(row.metadata?.chat_detail_ref),
         members: members(row.metadata?.chat_display_member_ids),
         refs: members(row.metadata?.archive_record?.event_refs),
         target: row.kind === "message" && row.role === "assistant" && row.provider === (config.provider ?? "mock")
@@ -1092,7 +1094,15 @@ async function exerciseHistory(driver, sessionId, fixture) {
     .some((receipt) => receipt.next),
   30_000, "normal canonical page/cursor never arrived");
   const before = await readObservation(driver);
-  assert.equal(before.calls.some((call) => call.before || call.detail), false, "lazy work before user demand");
+  assert.equal(before.calls.some((call) => call.before), false, "Older ran before user demand");
+  const initialDetails = before.calls.filter((call) => call.session === sessionId && call.detail);
+  if (initialDetails.length) {
+    const owner = canonicalHistoryReceipts(before.receipts, sessionId).flatMap((receipt) => receipt.rows)
+      .find((row) => row.role === "assistant" && row.detailRef === initialDetails[0].detail);
+    assert.equal(owner?.turn, "chat-acceptance-long", "automatic detail was not requested for the visible long message");
+    assert.ok(before.receipts.filter((receipt) => receipt.session === sessionId && receipt.detail)
+      .every((receipt) => receipt.detailOwner === owner.id), "an initial detail chunk belongs to another row");
+  }
   const used = new Set();
   const bound = Math.ceil(fixture.maxRawFrames / 80) + 2;
   for (let index = 0; index < bound; index += 1) {
@@ -1146,32 +1156,12 @@ async function exerciseHistory(driver, sessionId, fixture) {
   const long = [...rows.values()].find((row) => row.role === "assistant" && row.turn === "chat-acceptance-long");
   assert.ok(long, "independent full-body owner absent from actual pages");
   const longRow = await visible(driver, `[data-chat-row-key="${long.key}"]`, surface);
-  const detailButtons = await longRow.findElements(By.xpath('.//button[normalize-space()="Show full details"]'));
-  assert.equal(detailButtons.length, 1, "long body did not retain lazy details");
-  await detailButtons[0].click();
-  // The 64 KiB retained UI window is delivered in bounded 16 KiB chunks.
-  const detailBound = Math.ceil(Buffer.byteLength(fixture.longBody) / (16 * 1024)) + 1;
-  for (let index = 0; index < detailBound; index += 1) {
-    const pre = await driver.wait(async () => {
-      // Opening creates the pre immediately; each continuation leaves its old
-      // text visible until the next chunk is accepted.
-      const loading = await longRow.findElements(By.xpath('.//button[normalize-space()="Loading details..."]'));
-      if (loading.length) return false;
-      for (const element of await longRow.findElements(By.css("pre"))) {
-        if (await element.isDisplayed()) return element;
-      }
-      return false;
-    }, 10_000, "bounded detail request did not settle");
-    const bodyText = await pre.getText();
-    if (bodyText === fixture.longBody) break;
-    const more = await longRow.findElements(By.xpath('.//button[normalize-space()="Read more"]'));
-    assert.equal(more.length, 1, `full-body window incomplete without continuation (${bodyText.length} characters)`);
-    await more[0].click();
-  }
-  assert.equal(await (await visible(driver, "pre", longRow)).getText(), fixture.longBody);
+  const body = await visible(driver, ".chat-message-content .chat-markdown", longRow);
+  await driver.wait(async () => (await body.getText()) === fixture.longBody, 10_000,
+    "the visible archive row did not replace its preview with the complete body");
+  assert.equal((await longRow.findElements(By.css("pre"))).length, 0, "a separate detail box is visible");
   const completed = await readObservation(driver);
-  assert.ok(completed.calls.some((call) => call.detail && completed.intents
-    .some((intent) => intent.kind === "detail" && intent.at <= call.at)), "detail did not follow trusted intent");
+  assert.ok(completed.receipts.some((receipt) => receipt.detailOwner === long.id), "the visible archive row did not read its saved body");
   return { olderPages: pages.length, distinctHeaders: rows.size, detailBytes: Buffer.byteLength(fixture.longBody) };
 }
 

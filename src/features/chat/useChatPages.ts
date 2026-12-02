@@ -512,7 +512,8 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
     }
   }, [loadOlder]);
 
-  const loadDetailPage = useCallback(async (detailRef: string, step = false) => {
+  const loadDetailPage = useCallback(async (detailRef: string, step = false, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
     if (latest.current?.recent_admission != null) throw new Error("Recent preview has no detail authority");
     const epoch = scope.current;
     const generation = latest.current?.generation;
@@ -532,6 +533,7 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
     // Every invocation of the shared loader owns the same physical slot.
     while (readPool.reads.has(sessionId)) {
       await readPool.reads.get(sessionId)!.done;
+      signal?.throwIfAborted();
       if (!currentScope()) throw new Error("Conversation changed during detail read");
     }
     if (!currentScope()) throw new Error("Conversation changed during detail read");
@@ -542,8 +544,10 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
     physicalReadDone.current = new Promise<void>((resolve) => { releaseRead = resolve; });
     readPool.reads.set(sessionId, { request, done: physicalReadDone.current });
     try {
+      signal?.throwIfAborted();
       const next = await loader({ sessionId, detailRef,
         ...(qualifiedChatPreviewBridge(latest.current) ? { revision: latest.current!.revision } : {}) });
+      signal?.throwIfAborted();
       if (!currentScope() || next.generation !== generation || next.conversation_id !== conversation
         || next.source_epoch !== source || next.recent_admission !== admission || next.session_id !== sessionId
         || isArchiveReadPage(next) !== archiveRead || (step ? next.revision !== detailRevision || chatPresentationV1(next)?.detail?.revision !== detailRevision : !next.detail)) {
@@ -561,7 +565,7 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
     }
   }, [loader, readPool, sessionId]);
 
-  const loadDetail = useCallback(async (reference: string) => (await loadDetailPage(reference)).detail!, [loadDetailPage]);
+  const loadDetail = useCallback(async (reference: string, signal?: AbortSignal) => (await loadDetailPage(reference, false, signal)).detail!, [loadDetailPage]);
   const loadStepDetail = useCallback(async (reference: string) => chatPresentationV1(await loadDetailPage(reference, true))!.detail!, [loadDetailPage]);
 
   const submissionScope = useCallback(() => ({ activation: scope.current, conversation: latest.current?.conversation_id, source: latest.current?.source_epoch }), []);
