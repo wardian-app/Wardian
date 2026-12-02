@@ -660,7 +660,7 @@ fn acquire_provider_log_batch_bounded(
         &row_offsets,
         first_sequence,
     );
-    if let Err(error) = next_normalizer.validate_serialized_size() {
+    if let Err(error) = next_normalizer.fit_serialized_size() {
         state.status = "incomplete".into();
         state.reason = Some(format!("provider_log_normalization_state_limit: {error}"));
         return Ok(ProviderLogBatch {

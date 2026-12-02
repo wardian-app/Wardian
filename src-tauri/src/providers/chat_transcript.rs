@@ -74,6 +74,45 @@ impl TranscriptNormalizationState {
         self.mock_provider_session.as_deref()
     }
 
+    /// Fit the saved state within its byte bound, evicting the oldest tool
+    /// roots first. Roots are a bounded cache: shedding them costs only the
+    /// attribution of very late tool context, while rejecting the state would
+    /// stop capture without progress. Anything else that is too large still
+    /// fails.
+    pub(crate) fn fit_serialized_size(&mut self) -> Result<(), String> {
+        loop {
+            let size = serde_json::to_vec(self)
+                .map_err(|error| {
+                    format!("provider transcript state could not be measured: {error}")
+                })?
+                .len();
+            if size <= MAX_NORMALIZATION_STATE_BYTES || self.tool_request_roots.is_empty() {
+                break;
+            }
+            let mut excess = size - MAX_NORMALIZATION_STATE_BYTES;
+            let mut oldest = self
+                .tool_request_roots
+                .iter()
+                .map(|(tool_id, root)| {
+                    (
+                        root.observed_sequence,
+                        tool_id.clone(),
+                        serialized_tool_root_len(tool_id, root),
+                    )
+                })
+                .collect::<Vec<_>>();
+            oldest.sort();
+            for (_, tool_id, len) in oldest {
+                if excess == 0 {
+                    break;
+                }
+                self.tool_request_roots.remove(&tool_id);
+                excess = excess.saturating_sub(len);
+            }
+        }
+        self.validate_serialized_size()
+    }
+
     pub(crate) fn validate_serialized_size(&self) -> Result<(), String> {
         if serde_json::to_vec(self)
             .map_err(|error| error.to_string())?
@@ -185,9 +224,21 @@ struct ToolRequestRootState {
     request_root_id: Option<String>,
     is_skill: bool,
     /// Normalizer sequence of the tool call. The oldest roots are evicted
-    /// first; states saved before this field existed read as 0.
-    #[serde(default)]
+    /// first. Roots saved before this field existed read as 0 and are written
+    /// back without it, so resuming an old state never grows it.
+    #[serde(default, skip_serializing_if = "is_unsequenced")]
     observed_sequence: u64,
+}
+
+fn is_unsequenced(sequence: &u64) -> bool {
+    *sequence == 0
+}
+
+fn serialized_tool_root_len(tool_id: &str, root: &ToolRequestRootState) -> usize {
+    // Key, colon, value and separating comma in the serialized map.
+    serde_json::to_string(tool_id).map_or(tool_id.len() + 2, |key| key.len())
+        + serde_json::to_string(root).map_or(0, |value| value.len())
+        + 2
 }
 
 /// Keep the most recently observed tool roots within the saved-state bound.
@@ -556,9 +607,14 @@ pub(crate) fn normalize_chat_lines_with_state(
         }
 
         if input_origin.as_deref() == Some("context_injection") {
+            // Context caused by a tool whose call is no longer cached (evicted,
+            // or never observed) keeps its explicit tool reference but is not
+            // attributed to whichever request happens to be current.
+            let mut tool_root_unknown = false;
             if uses_tool_request_roots {
                 if let Some(causal_ref) = metadata_string(&event.metadata, "causal_ref") {
                     if let Some(tool_id) = causal_ref.strip_prefix("provider:tool_use:") {
+                        tool_root_unknown = !state.tool_request_roots.contains_key(tool_id);
                         if let Some(tool_root) = state.tool_request_roots.get(tool_id).cloned() {
                             if let Some(root_id) = tool_root.request_root_id {
                                 set_metadata_string(
@@ -587,6 +643,7 @@ pub(crate) fn normalize_chat_lines_with_state(
             };
             if metadata_string(&event.metadata, "request_root_id").is_none()
                 && provider_turn_matches
+                && !tool_root_unknown
             {
                 if let Some(root_id) = state.request_root_id.as_deref() {
                     set_metadata_string(&mut event.metadata, "request_root_id", root_id);
@@ -661,13 +718,8 @@ pub(crate) fn normalize_chat_lines_with_state(
             }
         }
     }
-    if enforce_limits
-        && serde_json::to_vec(state)
-            .map_err(|error| format!("provider transcript state could not be measured: {error}"))?
-            .len()
-            > MAX_NORMALIZATION_STATE_BYTES
-    {
-        return Err("provider transcript continuation-state byte limit exceeded".to_string());
+    if enforce_limits {
+        state.fit_serialized_size()?;
     }
     Ok(events)
 }
@@ -3832,6 +3884,114 @@ mod tests {
         state
             .validate_serialized_size()
             .expect("bounded roots stay within the saved-state byte limit");
+    }
+
+    fn claude_tool_use(tool_id: &str, name: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{tool_id}","name":"{name}","input":{{}}}}]}}}}"#
+        )
+    }
+
+    fn claude_skill_context(tool_id: &str) -> String {
+        format!(
+            r#"{{"type":"user","isMeta":true,"parent_tool_use_id":"{tool_id}","uuid":"context-{tool_id}","message":{{"role":"user","content":[{{"type":"text","text":"Base directory for this skill"}}]}}}}"#
+        )
+    }
+
+    /// Request A starts a Skill call, request B makes `later_calls` more tool
+    /// calls, and the state is saved and restored before the Skill's context
+    /// arrives.
+    fn skill_context_after_resume(later_calls: usize) -> AgentChatEvent {
+        let mut first = vec![
+            r#"{"type":"user","uuid":"request-a","message":{"role":"user","content":"First request."}}"#
+                .to_string(),
+            claude_tool_use("skill-a", "Skill"),
+            r#"{"type":"user","uuid":"request-b","message":{"role":"user","content":"Second request."}}"#
+                .to_string(),
+        ];
+        first.extend(
+            (0..later_calls).map(|index| claude_tool_use(&format!("call-{index}"), "Bash")),
+        );
+        let mut state = TranscriptNormalizationState::default();
+        normalize_chat_lines_with_state("agent-1", "claude", first.iter(), &mut state, false, true)
+            .expect("normalize the requests");
+        let mut resumed: TranscriptNormalizationState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let mut events = normalize_chat_lines_with_state(
+            "agent-1",
+            "claude",
+            [claude_skill_context("skill-a")].iter(),
+            &mut resumed,
+            false,
+            true,
+        )
+        .expect("normalize the late Skill context");
+        assert_eq!(events.len(), 1);
+        events.remove(0)
+    }
+
+    #[test]
+    fn claude_skill_context_keeps_its_request_across_resume() {
+        let event = skill_context_after_resume(3);
+        assert_eq!(event.metadata["input_origin"], "context_injection");
+        assert_eq!(event.metadata["input_purpose"], "skill");
+        assert_eq!(event.metadata["request_root_id"], "request-a");
+        assert_eq!(event.metadata["causal_ref"], "provider:tool_use:skill-a");
+    }
+
+    #[test]
+    fn claude_skill_context_after_eviction_is_not_given_the_current_request() {
+        let event = skill_context_after_resume(MAX_TOOL_REQUEST_ROOTS);
+        assert_eq!(event.metadata["input_origin"], "context_injection");
+        assert_eq!(event.metadata["causal_ref"], "provider:tool_use:skill-a");
+        assert_ne!(event.metadata["request_root_id"], "request-b");
+        assert!(event.metadata.get("request_root_id").is_none());
+    }
+
+    #[test]
+    fn near_cap_legacy_tool_roots_resume_without_growth_and_compact_to_fit() {
+        // A state saved before roots carried a sequence, close to the byte cap.
+        let mut saved = serde_json::to_value(TranscriptNormalizationState::default()).unwrap();
+        let roots = saved["tool_request_roots"].as_object_mut().unwrap();
+        for index in 0..MAX_TOOL_REQUEST_ROOTS {
+            roots.insert(
+                format!("{index:04}{}", "x".repeat(956)),
+                serde_json::json!({ "request_root_id": "request-a", "is_skill": false }),
+            );
+        }
+        let saved = serde_json::to_vec(&saved).unwrap();
+        // Writing a zero sequence back for every root would pass the cap.
+        assert!(saved.len() <= MAX_NORMALIZATION_STATE_BYTES);
+        assert!(saved.len() + 22 * MAX_TOOL_REQUEST_ROOTS > MAX_NORMALIZATION_STATE_BYTES);
+
+        let mut state: TranscriptNormalizationState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(serde_json::to_vec(&state).unwrap().len(), saved.len());
+        normalize_chat_lines_with_state(
+            "agent-1",
+            "claude",
+            [r#"{"type":"assistant","message":{"content":[{"type":"text","text":"No tools."}]}}"#]
+                .iter(),
+            &mut state,
+            false,
+            true,
+        )
+        .expect("a batch without tool calls resumes the legacy state");
+
+        // A new root that alone overflows the remaining budget evicts legacy
+        // roots by bytes, oldest first, instead of rejecting the state.
+        let large_id = format!("new-{}", "y".repeat(20_000));
+        normalize_chat_lines_with_state(
+            "agent-1",
+            "claude",
+            [claude_tool_use(&large_id, "Bash")].iter(),
+            &mut state,
+            false,
+            true,
+        )
+        .expect("the bounded cache compacts to fit");
+        assert!(serde_json::to_vec(&state).unwrap().len() <= MAX_NORMALIZATION_STATE_BYTES);
+        assert!(state.tool_request_roots.contains_key(&large_id));
+        assert!(state.tool_request_roots.len() < MAX_TOOL_REQUEST_ROOTS);
     }
 
     #[test]
