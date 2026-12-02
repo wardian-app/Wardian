@@ -394,6 +394,128 @@ pub fn read_run_invocation(run_root: &Path) -> Result<Option<AutomationRunInvoca
         .map_err(|error| format!("failed to parse automation invocation: {error}"))
 }
 
+const BINDING_CHOICE_LIMIT: usize = 4096;
+const BINDING_DECISION_DEPTH_LIMIT: usize = 32;
+
+/// Check explicit CLI overrides before creating the run or dispatching any node.
+/// A selector must be known from the blueprint, launch input, or declared decision choices.
+pub(crate) fn validate_explicit_run_bindings(
+    blueprint: &Blueprint,
+    input: &Value,
+    bindings: &HashMap<String, String>,
+    catalog: &HashMap<String, AgentBinding>,
+) -> Result<(), String> {
+    use wardian_core::automation::assignment::is_known_provider;
+
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let mut registry = serde_json::json!({ "trigger": { "output": input }, "nodes": {} });
+    for node in &blueprint.nodes {
+        if node.r#type.ends_with("_trigger") {
+            registry["nodes"][&node.id] = serde_json::json!({ "output": input });
+        }
+    }
+    let selectors: Vec<&str> = blueprint
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.r#type.as_str(), "task" | "decision"))
+        .filter_map(|node| node.fields.get("agent")?.as_str())
+        .collect();
+
+    let mut choices_left = BINDING_CHOICE_LIMIT;
+    for (key, target) in bindings {
+        let mut known_key = false;
+        for selector in &selectors {
+            if binding_selector_matches(
+                blueprint,
+                selector,
+                key,
+                &mut registry,
+                &mut choices_left,
+                BINDING_DECISION_DEPTH_LIMIT,
+            )
+            .map_err(|limit| format!("cannot verify --bind key `{key}`: {limit}"))?
+            {
+                known_key = true;
+                break;
+            }
+        }
+        if !known_key {
+            return Err(format!(
+                "unknown --bind key `{key}` for automation `{}`",
+                blueprint.id
+            ));
+        }
+        if !is_known_provider(target) && !catalog.contains_key(target) {
+            return Err(format!(
+                "--bind `{key}` refers to unknown agent or provider `{target}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn binding_selector_matches(
+    blueprint: &Blueprint,
+    template: &str,
+    key: &str,
+    registry: &mut Value,
+    choices_left: &mut usize,
+    depth_left: usize,
+) -> Result<bool, &'static str> {
+    use wardian_core::automation::assignment::binding_key;
+    use wardian_core::engine::interpolate::resolve_with_prefix;
+
+    let (prefix, unresolved) = match resolve_with_prefix(template, registry) {
+        Ok(selector) => return Ok(binding_key(&selector) == key),
+        Err(progress) => progress,
+    };
+    // Prune decision combinations whose resolved prefix cannot produce this key.
+    if !key.starts_with(binding_key(&prefix))
+        && !["role:", "class:"]
+            .iter()
+            .any(|namespace| namespace.starts_with(&prefix))
+    {
+        return Ok(false);
+    }
+    let Some(decision) = unresolved
+        .strip_prefix("nodes.")
+        .and_then(|path| path.strip_suffix(".output.chosen"))
+        .filter(|id| !id.contains('.'))
+        .and_then(|id| blueprint.find_node(id))
+        .filter(|node| node.r#type == "decision")
+    else {
+        return Ok(false);
+    };
+    let Some(choices) = decision.fields.get("choices").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    if registry["nodes"].get(&decision.id).is_some() {
+        return Ok(false);
+    }
+    // The engine guarantees that a decision only returns a declared choice.
+    // Arbitrary worker output cannot establish a binding key at admission.
+    let next_depth = depth_left
+        .checked_sub(1)
+        .ok_or("the selector exceeds the decision depth limit")?;
+    let mut matched = false;
+    for choice in choices.iter().filter_map(Value::as_str) {
+        *choices_left = choices_left
+            .checked_sub(1)
+            .ok_or("decision alternatives exceed the binding validation search limit")?;
+        registry["nodes"][&decision.id] = serde_json::json!({ "output": { "chosen": choice } });
+        if binding_selector_matches(blueprint, template, key, registry, choices_left, next_depth)? {
+            matched = true;
+            break;
+        }
+    }
+    if let Some(nodes) = registry["nodes"].as_object_mut() {
+        nodes.remove(&decision.id);
+    }
+    Ok(matched)
+}
+
 pub async fn agent_catalog_from_state_with_assignments(
     state: &AppState,
     bindings: &HashMap<String, String>,
@@ -1112,6 +1234,144 @@ edges: []
             .unwrap()
             .iter()
             .any(|event| matches!(event.kind, EventKind::NodeCompleted { ref node, .. } if node == "plan")));
+    }
+
+    #[test]
+    fn cli_binding_admission_requires_known_keys_and_targets() {
+        let blueprint = wardian_core::automation::parse_str(
+            r#"---
+schema: 2
+id: binding-admission
+name: Binding admission
+nodes:
+  - { id: trigger, type: manual_trigger }
+  - id: choose
+    type: decision
+    fields: { agent: role:analyst, prompt: Choose an agent, choices: [critic, auditor] }
+  - id: tier
+    type: decision
+    fields: { agent: "class:{{nodes.trigger.output.role}}", prompt: Choose a tier, choices: [senior, junior] }
+  - id: review
+    type: task
+    fields:
+      agent: "role:{{nodes.choose.output.chosen}}-{{nodes.tier.output.chosen}}"
+      prompt: Review the change
+  - id: confirm
+    type: task
+    fields: { agent: "class:{{nodes.choose.output.chosen}}", prompt: Confirm the review }
+edges:
+  - { from: trigger, to: choose }
+  - { from: choose, from_port: critic, to: tier }
+  - { from: choose, from_port: auditor, to: tier }
+  - { from: tier, from_port: senior, to: review }
+  - { from: tier, from_port: junior, to: review }
+  - { from: review, to: confirm }
+---
+"#,
+        )
+        .unwrap();
+        assert!(wardian_core::automation::validate(&blueprint).is_valid());
+        let input = serde_json::json!({ "role": "reviewer" });
+        let workspace = Path::new("/automation");
+        let selected = agent_binding_from_config(
+            &AgentConfig {
+                session_id: "agent-123".into(),
+                provider: "gemini".into(),
+                model: Some("selected-model".into()),
+                ..Default::default()
+            },
+            workspace,
+            "codex",
+            false,
+            false,
+        )
+        .unwrap();
+        let catalog = HashMap::from([(selected.session_id.clone(), selected)]);
+        let check = |key: &str, target: &str| {
+            validate_explicit_run_bindings(
+                &blueprint,
+                &input,
+                &HashMap::from([(key.to_owned(), target.to_owned())]),
+                &catalog,
+            )
+        };
+
+        assert!(check("analyst", "agent-123").is_ok());
+        assert!(check("reviewer", "gemini").is_ok());
+        assert!(check("critic", "agent-123").is_ok());
+        assert!(check("auditor", "gemini").is_ok());
+        assert!(check("critic-senior", "agent-123").is_ok());
+        assert!(check("auditor-junior", "gemini").is_ok());
+        assert!(check("critic-intern", "gemini").is_err());
+        assert!(check("typo", "gemini")
+            .unwrap_err()
+            .contains("unknown --bind key `typo`"));
+        assert!(check("analyst", "missing-agent")
+            .unwrap_err()
+            .contains("unknown agent or provider `missing-agent`"));
+        assert!(
+            validate_explicit_run_bindings(&blueprint, &input, &HashMap::new(), &catalog).is_ok()
+        );
+    }
+
+    #[test]
+    fn cli_binding_admission_bounds_ambiguous_decision_search() {
+        use wardian_core::automation::{Edge, Node};
+
+        let mut blueprint = wardian_core::automation::parse_str(INVOKER_BLUEPRINT).unwrap();
+        blueprint.edges.clear();
+        let mut selector = String::from("role:");
+        let mut source = "trigger-1".to_string();
+        let mut ports: &[_] = &["out"];
+        for number in 0..14 {
+            let id = format!("choose-{number}");
+            selector.push_str(&format!("{{{{nodes.{id}.output.chosen}}}}"));
+            blueprint.nodes.push(Node {
+                id: id.clone(),
+                r#type: "decision".into(),
+                name: None,
+                parent: None,
+                fields: serde_json::json!({
+                    "agent": "role:router", "prompt": "Choose", "choices": ["a", "aa"]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                position: None,
+            });
+            blueprint.edges.extend(ports.iter().map(|port| Edge {
+                from: source.clone(),
+                from_port: (*port).into(),
+                to: id.clone(),
+                to_port: "in".into(),
+            }));
+            source = id;
+            ports = &["a", "aa"];
+        }
+        selector.push('z');
+        let task = blueprint
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "analyze")
+            .unwrap();
+        task.fields["agent"] = Value::String(selector);
+        blueprint.edges.extend(ports.iter().map(|port| Edge {
+            from: source.clone(),
+            from_port: (*port).into(),
+            to: "analyze".into(),
+            to_port: "in".into(),
+        }));
+        assert!(wardian_core::automation::validate(&blueprint).is_valid());
+
+        let key = format!("{}y", "a".repeat(28));
+        let error = validate_explicit_run_bindings(
+            &blueprint,
+            &serde_json::json!({}),
+            &HashMap::from([(key, "mock".into())]),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("binding validation search limit"), "{error}");
     }
 
     #[tokio::test(flavor = "current_thread")]

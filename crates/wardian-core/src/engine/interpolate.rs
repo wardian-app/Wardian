@@ -3,16 +3,27 @@
 /// reference that doesn't resolve to a scalar. Whitespace inside `{{ }}` is
 /// trimmed. Non-string scalars (numbers/bools) render via their JSON form.
 pub fn resolve(template: &str, registry: &serde_json::Value) -> Result<String, String> {
+    resolve_with_prefix(template, registry).map_err(|(_, reference)| reference)
+}
+
+/// Resolve a template and retain its rendered prefix on the first unresolved reference.
+pub fn resolve_with_prefix(
+    template: &str,
+    registry: &serde_json::Value,
+) -> Result<String, (String, String)> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
-        let end = after
-            .find("}}")
-            .ok_or_else(|| "unterminated {{".to_string())?;
+        let Some(end) = after.find("}}") else {
+            return Err((out, "unterminated {{".to_string()));
+        };
         let path = after[..end].trim();
-        out.push_str(&lookup(path, registry).ok_or_else(|| path.to_string())?);
+        let Some(value) = lookup(path, registry) else {
+            return Err((out, path.to_string()));
+        };
+        out.push_str(&value);
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -64,5 +75,12 @@ mod tests {
     fn unresolved_reference_is_an_error() {
         let err = resolve("{{nodes.ghost.output.x}}", &reg()).unwrap_err();
         assert!(err.contains("nodes.ghost.output.x"));
+        assert_eq!(
+            resolve_with_prefix(
+                "role:{{trigger.output.id}}-{{nodes.ghost.output.x}}",
+                &reg()
+            ),
+            Err(("role:wf-1-".into(), "nodes.ghost.output.x".into()))
+        );
     }
 }

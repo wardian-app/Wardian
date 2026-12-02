@@ -159,10 +159,10 @@ impl LiveStepExecutor {
         agent_ref: &str,
         prompt: String,
     ) -> Result<String, StepError> {
-        let role = assignment_role_name(agent_ref);
-        if let Some(assignment) = self.assignments.get(&role) {
+        let role = wardian_core::automation::assignment::binding_key(agent_ref);
+        if let Some(assignment) = self.assignments.get(role) {
             return self
-                .run_assigned_prompt(node, agent_ref, &role, assignment, prompt)
+                .run_assigned_prompt(node, agent_ref, role, assignment, prompt)
                 .await;
         }
 
@@ -498,14 +498,6 @@ impl LiveStepExecutor {
             (result, Ok(())) => result.map_err(StepError::new),
         }
     }
-}
-
-fn assignment_role_name(agent_ref: &str) -> String {
-    agent_ref
-        .strip_prefix("role:")
-        .or_else(|| agent_ref.strip_prefix("class:"))
-        .unwrap_or(agent_ref)
-        .to_string()
 }
 
 fn prompt_for_agent_task(prompt: String, output_schema: Option<&str>) -> String {
@@ -1517,6 +1509,11 @@ mod tests {
                         &chrono::Utc::now().to_rfc3339(),
                     );
                     assert!(conflict.is_some(), "background resume did not hold a lease");
+                    assert_eq!(spec.provider, "gemini");
+                    assert_eq!(spec.agent_session_id.as_deref(), Some("agent-123"));
+                    assert_eq!(spec.resume_session.as_deref(), Some("provider-session"));
+                    let config = spec.config_override.expect("selected agent profile");
+                    assert_eq!(config.model.as_deref(), Some("selected-model"));
                     Ok("{\"ok\":true}".to_string())
                 })
             }
@@ -1524,15 +1521,7 @@ mod tests {
 
         let _home = TestWardianHome::new_async().await;
 
-        let mut assignments = AutomationAssignments::new();
-        assignments.insert(
-            "Coder".to_string(),
-            AutomationRoleAssignment::Agent {
-                agent_id: "agent-123".to_string(),
-                conversation: AgentConversationMode::Current,
-                busy_policy: BusyPolicy::Wait,
-            },
-        );
+        let bindings = HashMap::from([("Coder".to_string(), "agent-123".to_string())]);
 
         let mut agent_catalog = HashMap::new();
         agent_catalog.insert(
@@ -1544,24 +1533,27 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(AgentConfig {
+                    session_id: "agent-123".to_string(),
+                    provider: "gemini".to_string(),
+                    model: Some("selected-model".into()),
+                    ..AgentConfig::default()
+                }),
             },
         );
 
-        let exec = LiveStepExecutor::new_with_assignments_and_live_runner(
+        let exec = LiveStepExecutor::new(
             Arc::new(LeaseCheckingRunner),
-            None,
             PathBuf::from("/run-workspace"),
             "codex".into(),
-            HashMap::new(),
-            assignments,
+            bindings,
             agent_catalog,
         );
 
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
-                agent: "role:Coder".into(),
+                agent: "class:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
             })

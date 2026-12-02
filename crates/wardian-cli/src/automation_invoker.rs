@@ -188,19 +188,24 @@ pub(crate) fn parse_automation_bindings(
 ) -> Result<HashMap<String, String>, CliError> {
     let mut bindings = HashMap::new();
     for entry in bind {
-        let Some((name, provider)) = entry.split_once('=') else {
+        let Some((name, target)) = entry.split_once('=') else {
             return Err(CliError::generic(format!(
-                "invalid --bind `{entry}`; expected name=provider"
+                "invalid --bind `{entry}`; expected name=target"
             )));
         };
-        let name = name.trim();
-        let provider = provider.trim();
-        if name.is_empty() || provider.is_empty() {
+        let name = wardian_core::automation::assignment::binding_key(name.trim());
+        let target = target.trim();
+        if name.trim().is_empty() || target.is_empty() {
             return Err(CliError::generic(format!(
-                "invalid --bind `{entry}`; expected non-empty name=provider"
+                "invalid --bind `{entry}`; expected non-empty name and target"
             )));
         }
-        bindings.insert(name.to_string(), provider.to_string());
+        if bindings.get(name).is_some_and(|current| current != target) {
+            return Err(CliError::generic(format!(
+                "conflicting --bind values for `{name}`"
+            )));
+        }
+        bindings.insert(name.to_string(), target.to_string());
     }
     Ok(bindings)
 }

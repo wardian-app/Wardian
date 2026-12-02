@@ -1067,6 +1067,9 @@ async fn automation_run_impl(
         &provider,
     )
     .await;
+    if control_origin {
+        runs::validate_explicit_run_bindings(&blueprint, &input, &bindings, &agent_catalog)?;
+    }
     let blueprint_for_run = blueprint.clone();
     let blueprint_for_inbox = blueprint.clone();
     let run_root_for_run = run_root.clone();
