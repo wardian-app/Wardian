@@ -84,10 +84,13 @@ describe("delivered messages in Chat", () => {
     ["full", false], ["on-demand", false],
     ["full", true], ["on-demand", true],
   ] as const)("reclassifies a clipped delivery-looking prompt in %s mode with capped body %s", async (mode, capped) => {
-    const preview = `The wardian plugin sent a message:\n${JSON.stringify(context("task", "Example JSON field"))}`;
+    const opening = '<pasted_content id="example">\n';
+    const heading = `The wardian plugin sent a message:\n${JSON.stringify(context("task", "Example JSON field"))}`;
     const suffix = "I pasted this example to ask about its format.";
-    const full = `${preview}\n\n${suffix}${capped ? `\n\n${"x".repeat(256 * 1024)}` : ""}`;
-    const load = vi.fn(async (): Promise<AgentChatDetail> => ({ event_id: "m1", text: full, next: null, complete: true }));
+    const full = `${heading}\n\n${suffix}${capped ? `\n\n${"x".repeat(256 * 1024)}` : ""}`;
+    const preview = opening + heading;
+    const saved = `${opening}${full}\n</pasted_content id="example">`;
+    const load = vi.fn(async (): Promise<AgentChatDetail> => ({ event_id: "m1", text: saved, next: null, complete: true }));
     render(<ChatBodyLoading.Provider value={mode}>{row(user(preview, { chat_detail_ref: "detail:0" }), load)}</ChatBodyLoading.Provider>);
     fireEvent.contextMenu(screen.getByText("Example JSON field"));
     if (mode === "on-demand") {
@@ -104,6 +107,9 @@ describe("delivered messages in Chat", () => {
       expect(writeText).not.toHaveBeenCalled();
     }
     const message = await screen.findByText(suffix);
+    const ordinary = screen.getByRole("article", { name: "user message" });
+    expect(ordinary).toContainElement(message);
+    expect(ordinary).not.toHaveTextContent("pasted_content");
     if (mode === "on-demand") fireEvent.contextMenu(message);
     const remotePreview = mode === "on-demand" && capped;
     const copy = screen.getByRole("menuitem", { name: remotePreview ? "Copy preview" : "Copy message" });
@@ -117,7 +123,7 @@ describe("delivered messages in Chat", () => {
       expect(copy).not.toHaveAttribute("aria-disabled");
       fireEvent.click(copy);
       await screen.findByRole("menuitem", { name: remotePreview ? "Preview copied" : "Copy message copied" });
-      expect(writeText).toHaveBeenLastCalledWith(capped ? full.slice(0, 256 * 1024) : full);
+      expect(writeText).toHaveBeenLastCalledWith(capped ? full.slice(0, 256 * 1024 - opening.length) : full);
     }
     expect(load).toHaveBeenCalledExactlyOnceWith("detail:0", expect.any(AbortSignal));
   });
