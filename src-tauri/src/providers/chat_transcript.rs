@@ -244,9 +244,10 @@ fn serialized_tool_root_len(tool_id: &str, root: &ToolRequestRootState) -> usize
 /// Keep the most recently observed tool roots within the saved-state bound.
 ///
 /// A long session makes far more tool calls than the bound, and a root is only
-/// needed until its results arrive. Failing instead would end capture for the
-/// rest of the session. A result whose call was evicted falls back to the
-/// current request root, as a result whose call was never observed does.
+/// needed until the context it causes arrives. Failing instead would end
+/// capture for the rest of the session. Context injected for an evicted call,
+/// like one never observed, keeps its explicit tool reference and receives no
+/// request root. Ordinary tool results do not depend on this cache.
 fn evict_oldest_tool_roots(roots: &mut HashMap<String, ToolRequestRootState>) {
     while roots.len() > MAX_TOOL_REQUEST_ROOTS {
         let Some(oldest) = roots
