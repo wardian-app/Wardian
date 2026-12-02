@@ -8,7 +8,8 @@ test("Desktop pending Chat keeps its answer in view when earlier history arrives
   const fixture = committedChatFixture();
   const answer = fixture.events[fixture.events.length - 1];
   const message = (id: string, text: string) => ({ ...answer, id, text, metadata: {} });
-  const recent = Array.from({ length: 24 }, (_, index) =>
+  // Keep the initial transcript scrollable even with compact message rows.
+  const recent = Array.from({ length: 36 }, (_, index) =>
     message(`recent-${index}`, `Recent report note ${index + 1}.`));
   const initial = { ...fixture.page, presentation: null, progress: "provisional" as const, events: [
     ...recent, { ...message("prompt", "Review the synthetic report."), role: "user" as const },
