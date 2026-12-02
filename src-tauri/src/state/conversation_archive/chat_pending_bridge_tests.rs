@@ -151,7 +151,12 @@ fn assert_capture_transition(
     after_first_canonical_read: bool,
 ) {
     let temp = TestWardianHome::new();
-    let plan = ClaudeModLaunchPlan::new(temp.path(), AGENT, 7, SESSION).unwrap();
+    let launch_session = if after_first_canonical_read {
+        "previous-session"
+    } else {
+        SESSION
+    };
+    let plan = ClaudeModLaunchPlan::new(temp.path(), AGENT, 7, launch_session).unwrap();
     plan.materialize(&[ModAsset {
         relative_path: "fixture.txt",
         contents: b"synthetic",

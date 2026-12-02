@@ -517,29 +517,6 @@ impl ClaudeModResolver {
         Ok(self.outcome("claimed", id)?.is_some())
     }
 
-    /// Check the complete claim and the exact owned session in this generation.
-    /// Session switches use the same generation's keyed history record.
-    pub fn has_composer_source_claim(&self, id: &str, session_id: &str) -> io::Result<bool> {
-        validate_id(id)?;
-        validate_id(session_id)?;
-        let Some(claim) = self.outcome("claimed", id)? else {
-            return Ok(false);
-        };
-        if claim.session_id == session_id || self.config.expected_claude_session_id == session_id {
-            return Ok(true);
-        }
-        Ok(read_record::<SessionRecord>(
-            &self
-                .config
-                .inbox
-                .join("sessions")
-                .join(format!("{session_id}.json")),
-        )?
-        .is_some_and(|record| {
-            record.generation == self.config.runtime_generation && record.session_id == session_id
-        }))
-    }
-
     /// Conflicting outcomes fail closed. A lone claim or rejection remains
     /// uncertain until transcript evidence or the proof-bearing resolver acts.
     pub fn project(&self, id: &str) -> io::Result<DeliveryProjection> {

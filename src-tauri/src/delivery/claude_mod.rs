@@ -540,24 +540,28 @@ impl ChatPromptReceipts {
         let (generation, interaction) = binding
             .split_once(':')
             .ok_or_else(|| io::Error::other("invalid archived prompt receipt selector"))?;
-        let phase = wardian_core::db::claude_composer_delivery_phase(
+        let generation: u64 = generation.parse().map_err(io::Error::other)?;
+        let phase = wardian_core::db::native_delivery_with_conn(
             self.connection()
                 .ok_or_else(|| io::Error::other("prompt receipt database unavailable"))?,
-            &event.session_id,
             interaction,
-            generation.parse().map_err(io::Error::other)?,
         )
-        .map_err(io::Error::other)?;
-        Ok(match phase.as_deref() {
-            Some("failed") => (Some(ChatSubmissionStatus::Failed), false),
-            Some("cancelled") => (Some(ChatSubmissionStatus::Cancelled), false),
+        .map_err(io::Error::other)?
+        .filter(|record| {
+            record.envelope.target_agent_id == event.session_id
+                && record.envelope.generation == generation
+        })
+        .map(|record| record.phase);
+        Ok(match phase {
+            Some(NativeDeliveryPhase::Failed) => (Some(ChatSubmissionStatus::Failed), false),
+            Some(NativeDeliveryPhase::Cancelled) => (Some(ChatSubmissionStatus::Cancelled), false),
             Some(
-                "queued"
-                | "dispatching"
-                | "submitted_unconfirmed"
-                | "provider_accepted"
-                | "turn_started"
-                | "cancel_requested",
+                NativeDeliveryPhase::Queued
+                | NativeDeliveryPhase::Dispatching
+                | NativeDeliveryPhase::SubmittedUnconfirmed
+                | NativeDeliveryPhase::ProviderAccepted
+                | NativeDeliveryPhase::TurnStarted
+                | NativeDeliveryPhase::CancelRequested,
             ) => (None, true),
             _ => (None, false),
         })
@@ -625,9 +629,27 @@ impl ChatPromptReceipts {
             .ok()?
             .join("inbox");
         let resolver = ClaudeModResolver::open(&inbox).ok()?;
-        if !resolver
-            .has_composer_source_claim(&interaction, provider_session)
-            .ok()?
+        if !resolver.has_bound_claim(&interaction).ok()? {
+            return None;
+        }
+        // The test fixture also models a session switch. The owned claim can
+        // precede the generation's session-history record for the new session.
+        let claimed_source =
+            std::fs::read(inbox.join("claimed").join(format!("{interaction}.json")))
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<wardian_core::claude_mod::OutcomeRecord>(&bytes).ok()
+                })
+                .is_some_and(|claim| {
+                    claim.generation == record.envelope.generation
+                        && claim.interaction_id == interaction
+                        && claim.session_id == provider_session
+                });
+        if !claimed_source
+            && !resolver
+                .session_history(&BTreeSet::new())
+                .ok()?
+                .contains(provider_session)
         {
             return None;
         }
