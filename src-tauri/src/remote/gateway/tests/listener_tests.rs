@@ -57,6 +57,82 @@ async fn pairing_preflight(
     (status, allowed)
 }
 
+fn client_session(client_origin: &str) -> crate::remote::models::RemoteClientSessionRecord {
+    crate::remote::models::RemoteClientSessionRecord {
+        session_id: "fresh-session".to_string(),
+        device_id: "client-device".to_string(),
+        client_origin: client_origin.to_string(),
+        gateway_origin: format!("https://{GATEWAY_HOST}"),
+        audience: RemoteCredentialAudience::PairedClientV1,
+        gateway_identity_fingerprint: "fp".to_string(),
+        read_grants: vec![RemoteReadGrant::AgentsRead],
+        send_grants: Vec::new(),
+        idempotency_namespace: None,
+        idempotency_expires_at_ms: None,
+        expires_at_ms: i64::MAX,
+        revoked: false,
+    }
+}
+
+#[tokio::test]
+async fn a_stale_removal_cannot_revoke_authority_issued_after_the_origin_returns() {
+    let temp = tempfile::tempdir().expect("temp home");
+    let _home = WardianHomeEnvGuard::set_async(temp.path()).await;
+    let origin = "https://client.example";
+    // The router was built while the origin was allowed, as a retained
+    // listener's router is after allowlist-only saves.
+    let allowed = client_config();
+    let mut removed = allowed.clone();
+    removed.client_origin_allowlist.clear();
+    crate::remote::storage::save_remote_config_at(temp.path(), &removed).unwrap();
+    let app = tauri::test::mock_app();
+    app.manage(AppState::new());
+    let state = app.state::<AppState>();
+    let router = client_namespace_router(RemoteGatewayContext {
+        app: app.handle().clone(),
+        config: allowed.clone(),
+    });
+    let agents = || {
+        client_request(
+            Method::GET,
+            "/remote/client/v1/agents",
+            origin,
+            Body::empty(),
+        )
+    };
+
+    // The request reads the removal, then the origin is saved again and its
+    // client authenticates before the request reaches its revocation step.
+    let config_guard = state.remote_gateway_config_lock.lock().await;
+    let mut runtime = state.remote_runtime.lock().await;
+    let stale = tokio::spawn(router.clone().oneshot(agents()));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    crate::remote::storage::save_remote_config_at(temp.path(), &allowed).unwrap();
+    runtime
+        .client_sessions
+        .insert("fresh-verifier".to_string(), client_session(origin));
+    drop(runtime);
+    drop(config_guard);
+    let response = stale.await.unwrap().unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "it observed the removal"
+    );
+    assert!(state
+        .remote_runtime
+        .lock()
+        .await
+        .client_sessions
+        .contains_key("fresh-verifier"));
+
+    // A removal that is still saved revokes the origin's authority.
+    crate::remote::storage::save_remote_config_at(temp.path(), &removed).unwrap();
+    let response = router.oneshot(agents()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(state.remote_runtime.lock().await.client_sessions.is_empty());
+}
+
 #[tokio::test]
 async fn saved_client_origins_reach_pairing_through_the_running_listener() {
     let temp = tempfile::tempdir().expect("temp home");

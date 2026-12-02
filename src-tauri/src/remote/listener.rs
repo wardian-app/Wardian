@@ -103,10 +103,10 @@ fn same_binding(running: &RemoteGatewayConfig, saved: &RemoteGatewayConfig) -> b
 /// accepting: connections hang without a response, and the next bind by a
 /// settings save or a restarted desktop fails with `AddrInUse`. `TcpSocket` is
 /// created through `socket2`, which sets `WSA_FLAG_NO_HANDLE_INHERIT` on Windows
-/// and close-on-exec on Unix. Unix keeps the `SO_REUSEADDR` that
-/// `TcpListener::bind` sets there, so recently closed connections do not block
-/// a rebind. Windows does not set it, because there it allows another socket to
-/// take over a port that is still in use.
+/// and close-on-exec on Unix. Everything else matches `TcpListener::bind`:
+/// Unix keeps `SO_REUSEADDR`, so recently closed connections do not block a
+/// rebind, while Windows leaves it unset because there it lets another socket
+/// take over a port still in use; the backlog stays at 128.
 fn bind_uninheritable(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
@@ -116,7 +116,7 @@ fn bind_uninheritable(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListen
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
-    socket.listen(1024)
+    socket.listen(128)
 }
 
 async fn stop_running(state: &mut ListenerState) -> Result<(), String> {
@@ -214,8 +214,8 @@ mod tests {
     fn long_lived_child() -> ChildGuard {
         #[cfg(windows)]
         let mut command = {
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/D", "/C", "ping -n 60 127.0.0.1 > NUL"]);
+            let mut command = std::process::Command::new("ping.exe");
+            command.args(["-n", "60", "127.0.0.1"]);
             command
         };
         #[cfg(not(windows))]
@@ -295,12 +295,21 @@ mod tests {
             settings
         );
 
-        // Any other change still replaces the listener on the same port.
+        // Any other change still replaces the listener on the same port, which
+        // closes the previous server's idle connection.
         settings.canonical_origin = "https://new.wardian.example".into();
         runtime
             .configure(settings, addr, health_router())
             .await
             .unwrap();
+        let mut buffer = [0_u8; 64];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read(&mut connected, &mut buffer),
+        )
+        .await
+        .expect("the replaced server closes its idle connection");
+        assert!(matches!(read, Ok(0) | Err(_)));
         let mut fresh = tokio::net::TcpStream::connect(addr).await.unwrap();
         get_health(&mut fresh).await;
         runtime.shutdown().await.unwrap();
