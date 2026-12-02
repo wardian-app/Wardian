@@ -119,7 +119,7 @@ interface RemoteState {
   refreshActiveAgentChat: (options?: { background?: boolean }) => Promise<void>;
   loadOlderActiveAgentChat: () => Promise<void>;
   jumpToLatestActiveAgentChat: () => void;
-  loadActiveAgentChatDetail: (reference: string) => Promise<AgentChatDetail>;
+  loadActiveAgentChatDetail: (reference: string, signal?: AbortSignal) => Promise<AgentChatDetail>;
   loadActiveAgentChatStepDetail: (reference: string) => Promise<ChatStepDetail>;
   sendPromptToActiveAgent: (prompt: string, inputMode?: RemoteAgentInputMode) => Promise<void>;
   sendPromptToAgent: (sessionId: string, prompt: string, inboxItemId?: string) => Promise<void>;
@@ -139,7 +139,8 @@ const remoteChatPresentationFields = (page: AgentChatPage, previous?: AgentChatP
 });
 
 /** Both detail formats use the same request and conversation/privacy fences. */
-async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string, step = false): Promise<AgentChatPage> {
+async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string, step = false, signal?: AbortSignal): Promise<AgentChatPage> {
+  signal?.throwIfAborted();
   const agentId = get().activeAgentId;
   const serial = chatRefreshRequestSerial;
   const requestedWindow = chatWindowRequestSerial;
@@ -164,6 +165,7 @@ async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string,
       ?? (chatOlderReadInFlight?.agentId === agentId ? chatOlderReadInFlight.physical : null);
     if (!pending) break;
     await pending;
+    signal?.throwIfAborted();
     if (!currentScope()) throw new Error("Conversation changed during detail read");
   }
   if (!currentScope()) throw new Error("Conversation changed during detail read");
@@ -173,7 +175,9 @@ async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string,
   try {
     const continuationPage = get().chatPage;
     const continuationRevision = qualifiedChatPreviewBridge(continuationPage) ? continuationPage?.revision : undefined;
+    signal?.throwIfAborted();
     const page = await remoteClient.loadAgentChatPage(agentId, undefined, continuationRevision, reference);
+    signal?.throwIfAborted();
     if (!currentScope() || page.generation !== previous?.generation
       || page.conversation_id !== previous?.conversation_id || page.source_epoch !== previous?.source_epoch
       || page.recent_admission !== previous?.recent_admission || page.session_id !== agentId
@@ -1648,8 +1652,8 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
       chatWindowRefreshQueued = false; void get().refreshActiveAgentChat();
     }
   },
-  async loadActiveAgentChatDetail(reference) {
-    const page = await loadActiveRemoteChatDetailPage(get, reference);
+  async loadActiveAgentChatDetail(reference, signal) {
+    const page = await loadActiveRemoteChatDetailPage(get, reference, false, signal);
     if (!page.detail) throw new Error("Conversation changed during detail read");
     return page.detail;
   },

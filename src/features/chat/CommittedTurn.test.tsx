@@ -68,17 +68,15 @@ describe("committed turns", () => {
     expect(deriveCommittedChatRows([thinking], null)).toHaveLength(1);
   });
 
-  it("retains lazy saved-body access for a bounded narration header", async () => {
+  it("loads the saved narration body when work expands", async () => {
     const { events, presentation } = committedChatFixture();
     events[2] = { ...events[2], metadata: { chat_detail_ref: "body:note", chat_body_binding: "note-body" } };
     const load = vi.fn().mockResolvedValue({ event_id: "note", text: "Complete saved narration body", next: null, complete: true });
     render(<ChatTranscriptRow {...props} row={deriveCommittedChatRows(events, presentation)[0]} onLoadDetail={load} />);
     expect(load).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /Worked.*2 steps/ }));
-    expect(load).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Show full details" }));
     expect(await screen.findByText("Complete saved narration body")).toBeVisible();
-    expect(load).toHaveBeenCalledExactlyOnceWith("body:note");
+    expect(load).toHaveBeenCalledExactlyOnceWith("body:note", expect.any(AbortSignal));
   });
 
   it("shows producer totals and paging guidance on an answer-only partial page", () => {

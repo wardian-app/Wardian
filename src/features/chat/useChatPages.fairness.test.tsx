@@ -1,8 +1,10 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatPage } from "../../types";
 import { useChatPages, type ChatPageLoader } from "./useChatPages";
 import { derivePresentedChatRows } from "../grid/workLogPresentation";
+import { ChatTranscriptRow } from "./ChatTranscriptRows";
+import { withCollapsedTurnWork } from "./turnWorkRows";
 
 // Synthetic canonical-generated archive envelopes plus explicit unproven-row controls.
 const row = (id: string, metadata: AgentChatEvent["metadata"] = {}): AgentChatEvent => ({
@@ -469,6 +471,26 @@ describe("same-cursor older/recent fairness: synthetic envelopes", () => {
     expect(h.stats().settled).toBe(0); expect(h.stats().maxActive).toBe(1);
     h.hook.unmount(); await h.demand;
     await act(async () => { h.older[2].resolve(page()); });
+  });
+
+  it("skips a queued narration read when the turn collapses before the shared slot opens", async () => {
+    const h = await setup();
+    const narration = { ...h.ready, kind: "message" as const, role: "assistant" as const };
+    const tool = { ...row("tool"), kind: "tool_call" as const, role: null, command: "echo fixture" };
+    const answer = { ...row("answer"), role: "assistant" as const };
+    const turn = withCollapsedTurnWork(derivePresentedChatRows([row("prompt"), narration, tool, answer]))
+      .find((row) => row.kind === "turn_work")!;
+    const view = render(<ChatTranscriptRow row={turn} agentIsWorking={false} isSubmitting={false}
+      onApprovalSubmit={() => undefined} onLoadDetail={h.hook.result.current.loadDetail} />);
+    const toggle = screen.getByRole("button", { name: /Worked · 1 step/ });
+    fireEvent.click(toggle);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading message");
+    fireEvent.click(toggle);
+    await h.empty();
+    expect(h.calls.some((request) => request.detailRef)).toBe(false);
+    view.unmount();
+    h.hook.unmount();
+    await h.demand;
   });
 
   it("serializes queued detail reads with older/recent reads through the same physical slot", async () => {

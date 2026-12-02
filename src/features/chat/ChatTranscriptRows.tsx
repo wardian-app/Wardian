@@ -1,11 +1,12 @@
 import { Check, ChevronDown, ChevronRight, LoaderCircle } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import type { AgentChatDetail, AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types";
+import type { AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types";
 import { CommittedTurn } from "./CommittedTurn";
 import { InboundMessageRow } from "./InboundMessageRow";
 import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
-import { useFullMessageText } from "./chatFullText";
+import { useFullMessageText, type ChatDetailLoader } from "./chatFullText";
+import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
 import { TurnWork } from "./TurnWork";
 import { utf8Window } from "./chatReadState";
 import {
@@ -81,14 +82,13 @@ export interface ChatTranscriptRowProps {
   onOpenFile?: (path: string) => void;
   /** The one approval a response can still reach; null when none is pending. */
   liveApprovalId?: string | null;
-  onLoadDetail?: (reference: string) => Promise<AgentChatDetail>;
+  onLoadDetail?: ChatDetailLoader;
   onLoadStepDetail?: (reference: string) => Promise<ChatStepDetail>;
   workExpansion?: ChatWorkExpansion;
   /** A provisional snapshot grants no body or step-detail authority, including legacy groups. */
   detailsDisabled?: boolean;
 }
 
-type ChatDetailLoader = NonNullable<ChatTranscriptRowProps["onLoadDetail"]>;
 
 /** Keep body chunks attached to the producer's physical source across stable display aliases. */
 function chatBodyCacheIdentity(event: AgentChatEvent): string {
@@ -297,7 +297,8 @@ function PlainMessageRow({
   onLoadDetail?: ChatDetailLoader;
 }) {
   const role = event.role ?? "assistant";
-  const full = useFullMessageText(event, onLoadDetail);
+  const body = useFullMessageText(event, onLoadDetail);
+  const full = body.text;
   const raw = full ?? event.text;
   // A paste that is the whole message shows as its own text, not Claude Code's tags.
   const source = role === "user" && raw ? unwrapPastedContent(raw, full === null && hasChatBodyDetails(event)) : raw;
@@ -308,7 +309,8 @@ function PlainMessageRow({
     <ChatMarkdown linkHandling={linkHandling} source={text} />
   ) : (
     <div className="text-[13px] leading-5 text-muted-neutral">No message content</div>
-  )}{full === null ? <ChatEventDetails events={[event]} load={onLoadDetail} /> : null}</>;
+  )}<ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
+    pending={event.metadata.chat_body_pending === true} /></>;
 
   if (isCardRole) {
     return (

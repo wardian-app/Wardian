@@ -1,14 +1,9 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { AgentChatDetail, AgentChatEvent } from "../../types";
 
-export type ChatDetailLoader = (reference: string) => Promise<AgentChatDetail>;
+export type ChatDetailLoader = (reference: string, signal?: AbortSignal) => Promise<AgentChatDetail>;
 
-/**
- * Whether message rows replace a clipped preview with their full text. Rows
- * inside a turn's work (narration) stay on demand, so opening a long turn does
- * not read every narration body; answers and prompts load in full. Remote
- * stays on demand throughout, because its reads are bandwidth-budgeted.
- */
+/** Remote requests message bodies explicitly. Desktop loads visible rows automatically. */
 export const ChatBodyLoading = createContext<"full" | "on-demand">("full");
 
 /** Upper bound on one message's text fetched to replace its clipped preview. */
@@ -18,38 +13,72 @@ const detailReference = (event: AgentChatEvent) =>
   typeof event.metadata.chat_detail_ref === "string" && event.metadata.chat_body_unavailable !== true ? event.metadata.chat_detail_ref : null;
 
 /** Read a message's full saved text through its scoped detail reference. */
-export async function loadFullText(event: Pick<AgentChatEvent, "id" | "metadata">, load: ChatDetailLoader): Promise<string> {
+async function loadFullText(event: AgentChatEvent, load: ChatDetailLoader, signal: AbortSignal) {
   let next = typeof event.metadata.chat_detail_ref === "string" ? event.metadata.chat_detail_ref : null;
   let text = "";
-  while (next && text.length < FULL_TEXT_BYTES) {
-    const chunk = await load(next);
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  const seen = new Set<string>();
+  while (next) {
+    signal.throwIfAborted();
+    if (seen.has(next)) throw new Error("message body repeated a reference");
+    seen.add(next);
+    const chunk = await load(next, signal);
+    signal.throwIfAborted();
     if (chunk.event_id !== event.id) throw new Error("detail belongs to another message");
+    const encoded = encoder.encode(chunk.text);
+    if (bytes + encoded.length > FULL_TEXT_BYTES) {
+      const end = FULL_TEXT_BYTES - bytes;
+      return { text: text + new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoded.subarray(0, end), { stream: true }), limited: true };
+    }
     text += chunk.text;
+    bytes += encoded.length;
     next = chunk.next;
+    if (!next && !chunk.complete) throw new Error("incomplete message body");
+    if (next && bytes === FULL_TEXT_BYTES) return { text, limited: true };
   }
-  return text;
+  return { text, limited: false };
 }
 
-/**
- * The full text of a message whose page row carries only a clipped preview.
- * The archive attaches a detail reference only to clipped bodies, so complete
- * messages never fetch. Null until loaded, and on failure, so the caller keeps
- * the preview and its explicit detail control.
- */
-export function useFullMessageText(event: AgentChatEvent, requested?: ChatDetailLoader): string | null {
-  const load = useContext(ChatBodyLoading) === "full" ? requested : undefined;
+type BodyRead = { text: string; limited: boolean };
+
+/** Read a clipped message in place, keeping its preview visible until the read succeeds. */
+export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoader) {
+  const automatic = useContext(ChatBodyLoading) === "full";
   const reference = detailReference(event);
-  const key = reference && load ? `${event.id}\u0000${reference}` : null;
+  const { chat_source_ref: source, chat_display_physical_id: physical, chat_body_binding: binding } = event.metadata;
+  // An owned binding survives reference renewal. An unbound preview only
+  // identifies its own read, so a different reference must replace its text.
+  const identity = source || physical || binding ? null : event.id;
+  const key = load && (binding || reference) ? JSON.stringify([
+    event.session_id, identity, source, physical, binding ?? reference,
+  ]) : null;
   const latest = useRef({ event, load });
   latest.current = { event, load };
-  const [loaded, setLoaded] = useState<{ key: string; text: string } | null>(null);
+  const [request, setRequest] = useState<{ key: string; attempt: number } | null>(null);
+  const attempt = key && request?.key === key ? request.attempt : 0;
+  const [result, setResult] = useState<{ key: string; reference: string; attempt: number; body: BodyRead | null } | null>(null);
+  const current = result?.key === key ? result : null;
+  const body = current?.body ?? null;
+  const shouldLoad = Boolean(key && reference && !body && (automatic || attempt));
+  const failed = Boolean(shouldLoad && current?.reference === reference && current.attempt === attempt);
   useEffect(() => {
-    if (!key) return;
-    let active = true;
+    if (!key || !reference || !shouldLoad) return;
+    const read = new AbortController();
     const { event: current, load: reader } = latest.current;
     if (!reader) return;
-    loadFullText(current, reader).then((text) => { if (active && text) setLoaded({ key, text }); }, () => undefined);
-    return () => { active = false; };
-  }, [key]);
-  return loaded?.key === key ? loaded.text : null;
+    loadFullText(current, reader, read.signal).then(
+      (body) => { if (!read.signal.aborted) setResult({ key, reference, attempt, body }); },
+      () => { if (!read.signal.aborted) setResult({ key, reference, attempt, body: null }); },
+    );
+    return () => read.abort();
+  }, [key, reference, attempt, shouldLoad]);
+  return {
+    text: body?.text ?? null,
+    limited: body?.limited ?? false,
+    loading: shouldLoad && !failed,
+    failed,
+    canLoad: Boolean(reference && key && !body && (!shouldLoad || failed)),
+    request: () => { if (key) setRequest({ key, attempt: attempt + 1 }); },
+  };
 }

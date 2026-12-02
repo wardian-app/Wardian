@@ -8,7 +8,6 @@ import type { CommittedTurnRow } from "./committedChatPresentation";
 import { withTurnChangeSummaries } from "./chatTurns";
 import { TurnChangeCard } from "./TurnChangeCard";
 import { chatEventDisplayKey } from "./chatEventIdentity";
-import { ChatBodyLoading } from "./chatFullText";
 
 const STATUS: Record<ChatTurnStatus, string> = { running: "Working", completed: "Worked", action_required: "Action required",
   failed: "Failed", cancelled: "Stopped", incomplete: "Incomplete", unknown: "Unknown" };
@@ -78,9 +77,9 @@ export function CommittedTurn({ row, ...props }: Omit<ChatTranscriptRowProps, "r
             : !turn.references_complete || work.filter((item) => item.step).length < turn.step_count ? <p className="px-3 py-2 text-xs">Earlier steps may be outside this page. Use Load older transcript.</p> : null}
           <WorkList items={work} focusKey={focusedStep} renderItem={(item) => {
             if (item.kind === "narration" || item.kind === "answer") {
-              return <ChatBodyLoading.Provider value="on-demand"><div className="chat-turn-narration px-3 py-2 text-xs text-muted">
+              return <div className="chat-turn-narration px-3 py-2 text-xs text-muted">
                 {messagesFor(item).map((event) => <MessageRow key={event.id} event={event} linkHandling={props.linkHandling} onLoadDetail={loadBody} />)}
-              </div></ChatBodyLoading.Provider>;
+              </div>;
             }
             const step = item.step;
             if (!step) return null;

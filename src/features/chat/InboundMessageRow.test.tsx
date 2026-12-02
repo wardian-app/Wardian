@@ -33,11 +33,9 @@ describe("delivered messages in Chat", () => {
     expect(screen.queryByText(/schema_version|Canonical reply context/)).toBeNull();
   });
 
-  it("names an unknown sender generically and shortens a long body until asked", () => {
+  it("names an unknown sender generically and renders the complete delivered body", () => {
     render(row(user(delivery(`${"word ".repeat(200)}END`))));
     expect(screen.getByLabelText("delivered message")).toHaveTextContent("Reply from another agent");
-    expect(screen.queryByText(/END/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
     expect(screen.getByText(/END/)).toBeInTheDocument();
   });
 
@@ -52,11 +50,9 @@ describe("delivered messages in Chat", () => {
     expect(message).toHaveTextContent("Reply from another agent");
     expect(message).toHaveTextContent("Reviewed.");
     expect(screen.queryByText(/schema_version/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show full message" }));
     expect(await screen.findByText("1 earlier message delivered with it")).toBeInTheDocument();
     expect(load.mock.calls.map(([reference]) => reference)).toEqual(["detail:0", "detail:1"]);
     expect(message).toHaveTextContent("Reply from another agent · done");
-    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
     expect(screen.getByText(/FINAL/)).toBeInTheDocument();
   });
 

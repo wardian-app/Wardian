@@ -254,8 +254,8 @@ test("small recent Chat keeps Older and full body demand lazy and complete", asy
   const { chat: traffic } = await installBoundedChat(page);
   await expect(page.getByText("Declared header 78", { exact: true })).toBeVisible();
   expect(traffic.some((request) => request.url.includes("detail=") || request.url.includes("before="))).toBe(false);
-  await page.getByRole("button", { name: "Show full details", exact: true }).click();
-  await expect(page.locator("pre").filter({ hasText: /^x+$/ })).toHaveText("x".repeat(60_000));
+  await page.getByRole("button", { name: "Load full message", exact: true }).click();
+  await expect(page.locator(".chat-message-content .chat-markdown").filter({ hasText: /^x+$/ })).toHaveText("x".repeat(60_000));
   expect(traffic.filter((request) => request.url.includes("detail=")).length).toBe(1);
   await page.locator(".chat-transcript-scroll").evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
   await expect(page.getByText("Declared header 0", { exact: true })).toBeVisible();

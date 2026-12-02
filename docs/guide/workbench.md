@@ -206,11 +206,15 @@ recent messages; submitting a prompt also returns there.
 If an update cannot be confirmed, the current rows and older position remain
 visible with the existing **Retry Chat** action.
 
-Long messages and tool output start with a compact preview. A small chevron
-below it (**Show full details**) opens the first chunk; the chevron that
-remains (**Read more**) continues through the body.
-Opened details retain a bounded text window, so reading a large payload does
-not keep its entire contents in the browser.
+Long messages replace their preview with formatted text in the same bubble.
+Desktop Chat loads the message automatically, including narration when you
+expand a turn's work. In Remote Chat, select **Load full message** to expand a
+message. A failed read keeps the preview and offers **Retry loading message**.
+Chat displays up to 256 KiB of a saved message body.
+
+Tool output retains its existing detail controls. **Show full details** opens
+the first chunk and **Read more** continues through the body in a bounded text
+window.
 
 If a saved detail file is missing, Chat shows **Saved details are unavailable.**
 The event preview and older history remain available. Detail chunks already

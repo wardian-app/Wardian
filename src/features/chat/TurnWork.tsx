@@ -1,7 +1,6 @@
 import { ChevronRight, Circle } from "lucide-react";
 import { useId, useState } from "react";
 import { ChatTranscriptRow, type ChatTranscriptRowProps } from "./ChatTranscriptRows";
-import { ChatBodyLoading } from "./chatFullText";
 import { chatEventDisplayKey } from "./chatEventIdentity";
 import { chatTranscriptRowKey, type ChatTranscriptRowModel, type TurnWorkRow } from "./chatTurns";
 import { turnWorkAnchorKeys } from "./turnWorkRows";
@@ -41,11 +40,11 @@ export function TurnWork({ row, ...props }: Omit<ChatTranscriptRowProps, "row"> 
       {row.failed_step_count > 0 ? <span className="shrink-0" style={{ color: "var(--color-wardian-error)" }}>· {row.failed_step_count} failed</span> : null}
       {running && row.latest_step ? <span className="min-w-0 truncate" title={row.latest_step}>· {row.latest_step}</span> : null}
     </button>
-    {open ? <ChatBodyLoading.Provider value="on-demand"><div id={id} className="mt-1 max-h-[min(32rem,60vh)] min-w-0 space-y-2 overflow-auto overscroll-contain">
+    {open ? <div id={id} className="mt-1 max-h-[min(32rem,60vh)] min-w-0 space-y-2 overflow-auto overscroll-contain">
       {row.rows.map((inner) => <div key={innerRowKey(inner)} data-chat-inner-row-key={chatTranscriptRowKey(inner)}
         className={inner.kind === "event" && inner.event.kind === "message" ? "chat-turn-narration" : undefined}>
         <ChatTranscriptRow {...props} row={inner} />
       </div>)}
-    </div></ChatBodyLoading.Provider> : null}
+    </div> : null}
   </section>;
 }
