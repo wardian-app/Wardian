@@ -1132,7 +1132,8 @@ describe("AgentChatView", () => {
     await expandTurnWork();
 
     const activityArticle = (await screen.findByText("git status --short --branch")).closest("article") as HTMLElement;
-    fireEvent.click(within(activityArticle).getByRole("button", { name: "Copy activity output" }));
+    fireEvent.contextMenu(activityArticle);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy activity output" }));
 
     await waitFor(() =>
       expect(writeTextMock).toHaveBeenLastCalledWith(
@@ -1253,6 +1254,16 @@ describe("AgentChatView", () => {
     expect(within(card).getByTestId("turn-change-files")).toHaveTextContent("a.ts");
     expect(within(card).getByTestId("turn-change-files")).toHaveTextContent("b.md");
     expect(card).not.toHaveTextContent("Reported by the agent, not a working-tree diff.");
+
+    const summary = within(card).getByRole("button", { name: /2 changed files/ });
+    const actions = within(card).getByRole("button", { name: "Change summary actions" });
+    expect(summary).not.toHaveAttribute("aria-haspopup");
+    fireEvent.click(summary);
+    expect(summary).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(actions);
+    expect(actions).toHaveAttribute("aria-expanded", "true");
+    expect(summary).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("menuitem", { name: "Copy changed file paths" })).toHaveFocus();
   });
 
   it("says how many files the headline counts cover when the turn mixes evidence", async () => {
@@ -2176,24 +2187,24 @@ Visible second line`, exit_code: 0 });
     const messageArticle = message.closest("article") as HTMLElement;
     const activityArticle = screen.getByText("Tool output").closest("article") as HTMLElement;
 
-    fireEvent.click(within(messageArticle).getByRole("button", { name: "Copy message" }));
+    fireEvent.contextMenu(message);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy message" }));
     await waitFor(() => expect(writeTextMock).toHaveBeenLastCalledWith("Copy this message.\n\n```ts\nconst copied = true;\n```"));
 
     fireEvent.click(within(messageArticle).getByRole("button", { name: "Copy code block" }));
     await waitFor(() => expect(writeTextMock).toHaveBeenLastCalledWith("const copied = true;"));
 
-    fireEvent.click(within(activityArticle).getByRole("button", { name: "Copy activity output" }));
+    fireEvent.contextMenu(activityArticle);
+    const activityMenu = screen.getByRole("menu", { name: "Activity actions" });
+    fireEvent.click(within(activityMenu).getByRole("menuitem", { name: "Copy activity output" }));
     await waitFor(() => expect(writeTextMock).toHaveBeenLastCalledWith("{\"ok\":true}"));
 
-    fireEvent.click(within(activityArticle).getByRole("button", { name: "Activity actions" }));
-    const activityMenu = within(activityArticle).getByRole("menu", { name: "Activity actions" });
-    expect(within(activityMenu).getByRole("menuitem", { name: "Copy activity output" })).toBeInTheDocument();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(within(activityArticle).queryByRole("menu", { name: "Activity actions" })).not.toBeInTheDocument();
+    fireEvent.keyDown(activityMenu, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Activity actions" })).not.toBeInTheDocument();
 
     const changedFilesArticle = screen.getByText("Changed files").closest("article") as HTMLElement;
-    fireEvent.click(within(changedFilesArticle).getByRole("button", { name: "Activity actions" }));
-    const changedFilesMenu = within(changedFilesArticle).getByRole("menu", { name: "Activity actions" });
+    fireEvent.contextMenu(changedFilesArticle);
+    const changedFilesMenu = screen.getByRole("menu", { name: "Activity actions" });
     fireEvent.click(within(changedFilesMenu).getByRole("menuitem", { name: "Copy changed file paths" }));
     await waitFor(() => expect(writeTextMock).toHaveBeenLastCalledWith("src/features/grid/AgentChatView.tsx"));
   });

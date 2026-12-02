@@ -137,7 +137,9 @@ function StepOutput({ item, load, id }: { item: ChatPresentedItem; load?: ChatTr
   useLayoutEffect(() => { if (viewport.current && following.current) viewport.current.scrollTop = viewport.current.scrollHeight; }, [detail]);
   const text = detail ? retainedStepText(detail) : "";
   const unavailable = detail?.unavailable || item.step?.detail_availability === "unavailable";
-  return <div id={id} className="min-w-0 pb-2 text-xs">
+  return <ChatRowActions label="Step output actions" actions={text ? [
+    { label: "Copy output", value: `${detail?.truncated_before ? "Earlier output not shown\n" : ""}${text}` },
+  ] : []}>{(anchor) => <div {...anchor} id={id} className="min-w-0 pb-2 text-xs">
     {item.step?.summary ? <p>{item.step.summary}</p> : null}
     {error || unavailable ? <div role="status">Output unavailable. <button className="min-h-11 underline" onClick={() => { setError(false); setRetry((n) => n + 1); }}>Retry output</button></div> : null}
     {!detail && !error && !unavailable ? <p role="status">Output pending</p> : null}
@@ -152,8 +154,7 @@ function StepOutput({ item, load, id }: { item: ChatPresentedItem; load?: ChatTr
       {text ? <pre className="whitespace-pre-wrap break-words text-primary"><code>{text}</code></pre> : null}
     </div>
     {paused ? <button className="min-h-11 underline" onClick={() => { following.current = true; setPaused(false); if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight; }}>Jump to latest output</button> : null}
-    {text ? <ChatRowActions actions={[{ label: "Copy output", value: `${detail?.truncated_before ? "Earlier output not shown\n" : ""}${text}` }]} /> : null}
-  </div>;
+  </div>}</ChatRowActions>;
 }
 
 function MeasuredItem({ children, measure }: { children: ReactNode; measure: (height: number) => void }) {

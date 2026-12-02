@@ -6,8 +6,8 @@ import { ChatRowActions } from "../grid/chatCopy";
 import { ChatMarkdown, type ChatMarkdownLinkHandling } from "../grid/markdown/ChatMarkdown";
 import { ChatEventDetails } from "./ChatTranscriptRows";
 import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
-import { useFullMessageText, type ChatDetailLoader as DetailLoader } from "./chatFullText";
-import { inboundMessage, type DeliveredContext, type InboundMessage } from "./inboundMessages";
+import { hasChatBodyDetails, messageCopyActions, useFullMessageText, type ChatDetailLoader as DetailLoader } from "./chatFullText";
+import { inboundMessage, unwrapPastedContent, type DeliveredContext, type InboundMessage } from "./inboundMessages";
 
 const RELATION: Record<string, string> = { message: "Message", notification: "Notification", reply: "Reply", task: "Task" };
 const PREVIEW_CHARS = 600;
@@ -72,30 +72,35 @@ function DeliveredMessageRow({ event, message, linkHandling, onLoadDetail }: {
   event: AgentChatEvent; message: Extract<InboundMessage, { kind: "wardian" }>;
   linkHandling?: ChatMarkdownLinkHandling; onLoadDetail?: DetailLoader;
 }) {
-  const body = useFullMessageText(event, message.complete ? undefined : onLoadDetail);
+  const body = useFullMessageText(event, onLoadDetail);
   const current = body.text === null ? message : inboundMessage(body.text, body.limited);
   const shown = current?.kind === "wardian" && current.complete ? current : null;
-  const preview = current?.kind === "wardian" && !current.complete ? current.preview : null;
-  return <article aria-label="delivered message" className="chat-row group/chat-message flex w-full flex-col items-start" data-testid="chat-inbound-message">
+  const partial = current?.kind === "wardian" && !current.complete ? current.preview : null;
+  const preview = partial ? { ...partial, body: `${partial.body}…` } : null;
+  const raw = current === null && body.text !== null ? unwrapPastedContent(body.text, body.limited) : null;
+  const copyText = shown?.primary.body ?? raw ?? preview?.body;
+  // Framing can look complete in a clipped header. The saved suffix can change
+  // how the full message is classified, so wait for the owned body for Copy.
+  const incomplete = body.limited || (body.text === null && hasChatBodyDetails(event)) || (!shown && raw === null);
+  return <article aria-label={raw !== null ? "user message" : "delivered message"} className="chat-row group/chat-message flex w-full flex-col items-start" data-testid="chat-inbound-message">
     <div className="chat-message-layout chat-message-layout--assistant">
-      <div className="chat-message-content min-w-0 max-w-[92%] rounded-[var(--density-card-radius)] border border-wardian-light px-3 py-2">
-        {shown?.kind === "wardian" && shown.complete ? <>
-          <Delivered message={shown.primary} linkHandling={linkHandling} collapsible={false} />
-          <Carried items={shown.carried} linkHandling={linkHandling} />
-        </> : <>
-          {preview ? <Delivered message={{ ...preview, body: `${preview.body}…` }} linkHandling={linkHandling} collapsible={false} />
-            : <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
-              <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Message delivered by Wardian</span>
-            </div>}
-          {current === null && body.text !== null && !body.limited ? <ChatMarkdown source={body.text} linkHandling={linkHandling} /> : null}
-        </>}
-        <ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
-          pending={event.metadata.chat_body_pending === true} />
-      </div>
-      {shown?.kind === "wardian" && shown.complete ? <div className="chat-row-actions--inline">
-        <ChatRowActions actions={[{ label: "Copy message", value: shown.primary.body }]} />
-      </div> : null}
+      <ChatRowActions actions={messageCopyActions(copyText, incomplete, body)}>{(anchor) =>
+        <div {...anchor} className="chat-message-content min-w-0 max-w-[92%] rounded-[var(--density-card-radius)] border border-wardian-light px-3 py-2">
+          {shown ? <>
+            <Delivered message={shown.primary} linkHandling={linkHandling} collapsible={false} />
+            <Carried items={shown.carried} linkHandling={linkHandling} />
+          </> : <>
+            {raw !== null ? <ChatMarkdown source={raw} linkHandling={linkHandling} />
+              : preview ? <Delivered message={preview} linkHandling={linkHandling} collapsible={false} />
+              : <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Message delivered by Wardian</span>
+              </div>}
+          </>}
+          <ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
+            pending={event.metadata.chat_body_pending === true} />
+        </div>}
+      </ChatRowActions>
     </div>
   </article>;
 }

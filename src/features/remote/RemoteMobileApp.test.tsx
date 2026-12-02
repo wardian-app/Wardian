@@ -1635,11 +1635,9 @@ describe("RemoteMobileApp", () => {
     expect(within(agentMessage).getByText("bold").tagName).toBe("STRONG");
     expect(within(agentMessage).getByText("npm test").tagName).toBe("CODE");
 
-    await userEvent.click(within(agentMessage).getByRole("button", { name: "Copy message" }));
+    fireEvent.contextMenu(within(agentMessage).getByText("bold"));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Copy message" }));
     await waitFor(() => expect(clipboardWriteTextMock).toHaveBeenCalledWith("Use **bold** and `npm test`."));
-
-    await userEvent.click(within(agentMessage).getByRole("button", { name: "Message actions" }));
-    expect(await within(agentMessage).findByRole("menuitem", { name: "Copy message" })).toBeVisible();
   });
 
   it("opens labelled HTTP links from remote chat in a browser tab", async () => {
@@ -1679,6 +1677,8 @@ describe("RemoteMobileApp", () => {
     expect(screen.queryByRole("link", { name: "host file" })).not.toBeInTheDocument();
     expect(screen.getByText("host image")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "file:///C:/host/image.png" })).not.toBeInTheDocument();
+    expect(fireEvent.contextMenu(link)).toBe(true);
+    expect(screen.queryByRole("menu", { name: "Message actions" })).not.toBeInTheDocument();
     fireEvent.click(link);
 
     expect(openWindow).toHaveBeenCalledWith(
@@ -2111,7 +2111,8 @@ Visible second line` : `Message ${i + 1}`,
     expect(row).toHaveTextContent("terminal line 1");
     expect(row).not.toHaveTextContent("terminal line 45");
 
-    await userEvent.click(within(row).getByRole("button", { name: "Copy terminal output" }));
+    fireEvent.contextMenu(row);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Copy terminal output" }));
     await waitFor(() => expect(clipboardWriteTextMock).toHaveBeenCalledWith(terminalOutput));
 
     await userEvent.click(within(row).getByRole("button", { name: "Show terminal" }));
@@ -2326,7 +2327,8 @@ Visible second line` : `Message ${i + 1}`,
     expect(article).toHaveTextContent("npm run test -- src/features/grid/AgentChatView.test.tsx");
     expect(article).not.toHaveTextContent("running");
 
-    await userEvent.click(within(article).getByRole("button", { name: "Copy work log" }));
+    fireEvent.contextMenu(within(article).getByRole("button", { name: /4 events/ }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Copy work log" }));
     await waitFor(() => {
       expect(clipboardWriteTextMock).toHaveBeenCalledWith(expect.stringContaining("Get-ChildItem src/features/grid"));
       expect(clipboardWriteTextMock).toHaveBeenCalledWith(expect.stringContaining("commands::terminal::tests passed"));
@@ -2532,8 +2534,8 @@ Visible second line` : `Message ${i + 1}`,
     expect(group).toHaveTextContent("Changed files");
     expect(group).toHaveTextContent("src/remote.ts");
 
-    await userEvent.click(within(group).getByRole("button", { name: "Work log actions" }));
-    const workLogMenu = within(group).getByRole("menu", { name: "Work log actions" });
+    fireEvent.contextMenu(within(group).getByText("Work log"));
+    const workLogMenu = screen.getByRole("menu", { name: "Work log actions" });
     await userEvent.click(within(workLogMenu).getByRole("menuitem", { name: "Copy changed file paths" }));
     await waitFor(() => expect(clipboardWriteTextMock).toHaveBeenCalledWith("src/remote.ts"));
   });

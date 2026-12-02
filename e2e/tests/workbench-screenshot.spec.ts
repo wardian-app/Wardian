@@ -95,7 +95,7 @@ function expectChatGeometryUnchanged(before: ChatGeometry, after: ChatGeometry) 
   expect(after.scrollWidth).toBe(before.scrollWidth);
 }
 
-async function expectChatTextUnobscured(row: Locator, geometry: ChatGeometry, action?: Locator) {
+async function expectChatTextUnobscured(row: Locator, geometry: ChatGeometry) {
   expect(geometry.textRects.length).toBeGreaterThan(0);
   expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.clientWidth + 1);
   expect(geometry.textRects.every((textRect) => (
@@ -105,18 +105,6 @@ async function expectChatTextUnobscured(row: Locator, geometry: ChatGeometry, ac
     && textRect.y + textRect.height <= geometry.content.y + geometry.content.height + 1
   ))).toBe(true);
 
-  if (action) {
-    const actionBox = await action.boundingBox();
-    expect(actionBox).not.toBeNull();
-    if (!actionBox) throw new Error("Copy action is not laid out");
-    const actionRect: ChatRect = actionBox;
-    expect(geometry.textRects.some((textRect) => (
-      textRect.x < actionRect.x + actionRect.width
-      && textRect.x + textRect.width > actionRect.x
-      && textRect.y < actionRect.y + actionRect.height
-      && textRect.y + textRect.height > actionRect.y
-    ))).toBe(false);
-  }
   await expect(row).toBeVisible();
 }
 
@@ -725,24 +713,31 @@ test("keeps assistant and user message geometry stable while copying", async ({ 
     expect(new Set(baseline.textRects.map((rect) => rect.y)).size).toBeGreaterThan(1);
     await expectChatTextUnobscured(row, baseline);
 
-    await row.hover();
-    const copyButton = row.getByRole("button", { name: /^Copy message(?: copied)?$/ });
-    await expect(copyButton).toBeVisible();
-    const afterHover = await chatGeometry(row);
-    expectChatGeometryUnchanged(baseline, afterHover);
-    await expectChatTextUnobscured(row, afterHover, copyButton);
+    const bubble = row.locator("[data-chat-action-anchor]");
+    await bubble.hover();
+    await expect(row.getByRole("button", { name: "Message actions" })).toHaveClass(/\bsr-only\b/);
+    await expectChatTextUnobscured(row, await chatGeometry(row));
 
-    await copyButton.focus();
-    await expect(copyButton).toBeFocused();
-    const afterFocus = await chatGeometry(row);
-    expectChatGeometryUnchanged(baseline, afterFocus);
-    await expectChatTextUnobscured(row, afterFocus, copyButton);
+    const line = baseline.textRects.find((rect) => rect.width > 100);
+    if (!line) throw new Error("Expected wrapped message prose");
+    await page.mouse.move(line.x + 2, line.y + line.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(line.x + 90, line.y + line.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await expect.poll(() => page.evaluate(() => window.getSelection()?.toString().length ?? 0)).toBeGreaterThan(0);
+    const menu = page.getByRole("menu", { name: "Message actions" });
+    await expect(menu).toHaveCount(0);
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
 
-    await copyButton.click();
-    await expect(row.getByRole("button", { name: "Copy message copied" })).toBeVisible();
-    const afterCopy = await chatGeometry(row);
-    expectChatGeometryUnchanged(baseline, afterCopy);
-    await expectChatTextUnobscured(row, afterCopy, row.getByRole("button", { name: "Copy message copied" }));
+    await bubble.click({ button: "right" });
+    const copyItem = menu.getByRole("menuitem", { name: "Copy message" });
+    await expect(copyItem).toBeFocused();
+    expectChatGeometryUnchanged(baseline, await chatGeometry(row));
+    await copyItem.click();
+    await expect(menu.getByRole("menuitem", { name: "Copy message copied" })).toBeVisible();
+    expectChatGeometryUnchanged(baseline, await chatGeometry(row));
+    await page.keyboard.press("Escape");
+    await expect(bubble).toBeFocused();
   }
 
   const screenshotDir = process.env.WARDIAN_CHAT_COPY_LAYOUT_SCREENSHOT_DIR;
@@ -750,6 +745,8 @@ test("keeps assistant and user message geometry stable while copying", async ({ 
   const screenshotPath = process.env.WARDIAN_CHAT_COPY_LAYOUT_SCREENSHOT
     ?? process.env.WARDIAN_COPY_FEEDBACK_SCREENSHOT
     ?? (screenshotDir ? path.join(screenshotDir, "desktop-copy-layout.png") : testInfo.outputPath("copy-layout-desktop.png"));
+  await rows[1].getByRole("button", { name: "Message actions" }).press("Shift+F10");
+  await expect(page.getByRole("menu", { name: "Message actions" })).toBeVisible();
   await card.screenshot({ path: screenshotPath, animations: "disabled" });
   await testInfo.attach("chat-copy-layout-desktop", { path: screenshotPath, contentType: "image/png" });
 });

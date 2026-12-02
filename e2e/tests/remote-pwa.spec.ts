@@ -75,7 +75,7 @@ function expectChatGeometryUnchanged(before: ChatGeometry, after: ChatGeometry) 
   expect(after.scrollWidth).toBe(before.scrollWidth);
 }
 
-async function expectChatTextUnobscured(geometry: ChatGeometry, action?: Locator) {
+function expectChatTextUnobscured(geometry: ChatGeometry) {
   expect(geometry.textRects.length).toBeGreaterThan(0);
   expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.clientWidth + 1);
   expect(geometry.textRects.every((textRect) => (
@@ -85,17 +85,6 @@ async function expectChatTextUnobscured(geometry: ChatGeometry, action?: Locator
     && textRect.y + textRect.height <= geometry.content.y + geometry.content.height + 1
   ))).toBe(true);
 
-  if (action) {
-    const actionBox = await action.boundingBox();
-    expect(actionBox).not.toBeNull();
-    if (!actionBox) throw new Error("Message action is not laid out");
-    expect(geometry.textRects.some((textRect) => (
-      textRect.x < actionBox.x + actionBox.width
-      && textRect.x + textRect.width > actionBox.x
-      && textRect.y < actionBox.y + actionBox.height
-      && textRect.y + textRect.height > actionBox.y
-    ))).toBe(false);
-  }
 }
 
 test("remote mobile shell renders team-ordered watchlist and opens agent detail", async ({
@@ -848,15 +837,11 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
   }));
   expect(narrowTranscript.scrollWidth).toBeLessThanOrEqual(narrowTranscript.clientWidth);
   const workGroup = page.getByTestId("chat-work-group");
-  const workActions = workGroup.locator(".chat-row-actions--rail");
-  const workToggle = workGroup.getByRole("button", { name: "Show all" });
-  await expect(workActions).toBeVisible();
-  await expect(workToggle).toBeVisible();
-  const [workActionsBox, workToggleBox] = await Promise.all([workActions.boundingBox(), workToggle.boundingBox()]);
-  expect(workActionsBox).not.toBeNull();
-  expect(workToggleBox).not.toBeNull();
-  expect(workActionsBox!.y + workActionsBox!.height / 2).toBeCloseTo(workToggleBox!.y + workToggleBox!.height / 2, 0);
-  expect(workActionsBox!.x + workActionsBox!.width).toBeLessThanOrEqual(workToggleBox!.x);
+  const workSummary = workGroup.locator("button[data-chat-action-anchor]");
+  await workSummary.click({ delay: 550 });
+  await expect(page.getByRole("menu", { name: "Work log actions" })).toBeVisible();
+  await expect(workGroup).toHaveAttribute("data-expanded", "false");
+  await page.keyboard.press("Escape");
   await captureFeatureScreenshot("chat-collapsed-work.png", page.locator('[data-testid="remote-agent-detail"]'));
   const messageRows = [
     page.getByLabel("user message"),
@@ -864,21 +849,15 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
   ];
   for (const row of messageRows) {
     const beforeActions = await chatGeometry(row);
-    const action = row.getByRole("button", { name: "Message actions", exact: true });
-    await expect(action).toBeVisible();
+    const action = row.getByRole("button", { name: "Message actions" });
     await expect(action).toHaveAttribute("aria-haspopup", "menu");
-    const actionBox = await action.boundingBox();
-    expect(actionBox).not.toBeNull();
-    if (!actionBox) throw new Error("Message action hit area is missing");
-    expect(actionBox.width).toBeGreaterThanOrEqual(44);
-    expect(actionBox.height).toBeGreaterThanOrEqual(44);
-    await expectChatTextUnobscured(beforeActions, action);
+    expectChatTextUnobscured(beforeActions);
 
     await action.focus();
     await expect(action).toBeFocused();
-    await page.keyboard.press("Enter");
+    await page.keyboard.press("Shift+F10");
     await expect(action).toHaveAttribute("aria-expanded", "true");
-    const menu = row.getByRole("menu");
+    const menu = page.getByRole("menu", { name: "Message actions" });
     await expect(menu).toBeVisible();
     const menuBox = await menu.boundingBox();
     expect(menuBox).not.toBeNull();
@@ -892,8 +871,8 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
     expect(menuBox.y + menuBox.height).toBeLessThanOrEqual(viewport.height);
     expectChatGeometryUnchanged(beforeActions, await chatGeometry(row));
 
-    const copyItem = row.getByRole("menuitem", { name: "Copy message" });
-    await expect(copyItem).toBeVisible();
+    const copyItem = menu.getByRole("menuitem", { name: "Copy message" });
+    await expect(copyItem).toBeFocused();
     if (row === messageRows[1]) {
       await captureFeatureScreenshot("chat-message-actions-menu.png", page.locator('[data-testid="remote-agent-detail"]'));
       await captureChatCopyLayoutScreenshot("mobile-copy-layout.png", page.locator('[data-testid="remote-agent-detail"]'));
@@ -903,23 +882,10 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
     await expect(action).toHaveAttribute("aria-expanded", "false");
     await expect(action).toBeFocused();
 
-    await page.keyboard.press("Space");
-    await expect(menu).toBeVisible();
-    await expect(action).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Shift+F10");
     await page.keyboard.press("Tab");
-    await expect(copyItem).toBeFocused();
-    await page.keyboard.press("Escape");
     await expect(menu).toHaveCount(0);
     await expect(action).toHaveAttribute("aria-expanded", "false");
-    await expect(action).toBeFocused();
-
-    await page.keyboard.press("Enter");
-    await expect(menu).toBeVisible();
-    await expect(action).toHaveAttribute("aria-expanded", "true");
-    await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-    await expect(action).toHaveAttribute("aria-expanded", "false");
-    await expect(action).toBeFocused();
     if (row === messageRows[1]) {
       await captureChatCopyLayoutScreenshot("mobile-copy-escape-focus.png", page.locator('[data-testid="remote-agent-detail"]'));
     }

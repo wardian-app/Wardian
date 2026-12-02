@@ -250,12 +250,47 @@ test("technical Chat uses the pane width while prose and local overflow remain b
   await testInfo.attach("pane-geometry", { body: JSON.stringify(geometry, null, 2), contentType: "application/json" });
 });
 
-test("small recent Chat keeps Older and full body demand lazy and complete", async ({ page }) => {
+test("small recent Chat keeps Older and full body demand lazy and complete", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    let clipboard = "";
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => { clipboard = text; },
+        readText: async () => clipboard,
+      },
+    });
+  });
   const { chat: traffic } = await installBoundedChat(page);
   await expect(page.getByText("Declared header 78", { exact: true })).toBeVisible();
   expect(traffic.some((request) => request.url.includes("detail=") || request.url.includes("before="))).toBe(false);
-  await page.getByRole("button", { name: "Load full message", exact: true }).click();
+  const message = page.locator('[data-chat-row-key="bounded-79"]');
+  const loadFull = message.getByRole("button", { name: "Load full message", exact: true });
+  const menu = page.getByRole("menu", { name: "Message actions" });
+  await loadFull.scrollIntoViewIfNeeded();
+  await message.getByRole("cell", { name: "bounded", exact: true }).click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "Copy preview" })).toBeFocused();
+  const screenshotDir = process.env.WARDIAN_CHAT_BUBBLE_ACTIONS_SCREENSHOT_DIR;
+  if (screenshotDir) {
+    fs.mkdirSync(screenshotDir, { recursive: true });
+    const imagePath = path.join(screenshotDir, "remote-copy-preview.png");
+    await page.screenshot({ path: imagePath, type: "png", animations: "disabled" });
+    await testInfo.attach("remote-copy-preview.png", { path: imagePath, contentType: "image/png" });
+  }
+  await page.keyboard.press("Enter");
+  await expect(menu.getByRole("menuitem", { name: "Preview copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(technicalText);
+  expect(traffic.some((request) => request.url.includes("detail="))).toBe(false);
+  await page.keyboard.press("Escape");
+  await loadFull.click();
   await expect(page.locator(".chat-message-content .chat-markdown").filter({ hasText: /^x+$/ })).toHaveText("x".repeat(60_000));
+  await expect(loadFull).toHaveCount(0);
+  await message.locator("[data-chat-action-anchor]").click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "Copy message" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(menu.getByRole("menuitem", { name: "Copy message copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("x".repeat(60_000));
+  await page.keyboard.press("Escape");
   expect(traffic.filter((request) => request.url.includes("detail=")).length).toBe(1);
   await page.locator(".chat-transcript-scroll").evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
   await expect(page.getByText("Declared header 0", { exact: true })).toBeVisible();
@@ -265,33 +300,39 @@ test("small recent Chat keeps Older and full body demand lazy and complete", asy
   await expect(page.locator("[data-chat-row-key]")).toHaveCount(80);
 });
 
-test("phone Chat reserves its gutter and exposes a real touch-sized message menu", async ({ browser }, testInfo) => {
+test("phone Chat holds the message bubble to open a touch-sized copy menu", async ({ browser }, testInfo) => {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     const page = await context.newPage();
     await installBoundedChat(page);
-    const trigger = page.locator(".chat-row-actions-menu-trigger").last();
-    await expect(trigger).toBeVisible();
-    const box = await trigger.boundingBox();
-    expect(box?.width).toBeGreaterThanOrEqual(44);
-    expect(box?.height).toBeGreaterThanOrEqual(44);
+    const bubble = page.locator(".chat-message-content[data-chat-action-anchor]")
+      .filter({ has: page.getByText("Declared header 78", { exact: true }) });
+    await bubble.scrollIntoViewIfNeeded();
+    await expect(bubble).toBeVisible();
     expect(await page.locator(".chat-transcript-scroll").evaluate((element) => getComputedStyle(element).paddingLeft)).toBe("8px");
-    await trigger.tap();
-    await expect(page.getByRole("menuitem", { name: "Copy message", exact: true })).toBeVisible();
-    const screenshotDir = process.env.WARDIAN_CHAT_RECOVERY_SCREENSHOT_DIR;
+    await bubble.tap();
+    const menu = page.getByRole("menu", { name: "Message actions" });
+    await expect(menu).toHaveCount(0);
+    const box = await bubble.boundingBox();
+    if (!box) throw new Error("Message bubble is missing");
+    const touch = await context.newCDPSession(page);
+    await touch.send("Input.dispatchTouchEvent", {
+      type: "touchStart", touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }],
+    });
+    await expect(menu).toBeVisible();
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    const copy = menu.getByRole("menuitem", { name: "Copy message", exact: true });
+    await expect(copy).toBeFocused();
+    expect((await copy.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    const screenshotDir = process.env.WARDIAN_CHAT_BUBBLE_ACTIONS_SCREENSHOT_DIR;
     if (screenshotDir) {
-      const relative = path.relative(path.resolve("e2e/screenshots/chat"), path.resolve(screenshotDir));
+      const relative = path.relative(path.resolve("e2e/screenshots/chat-bubble-actions"), path.resolve(screenshotDir));
       expect(path.isAbsolute(screenshotDir) && relative.length > 0 && !path.isAbsolute(relative)
-        && !relative.split(path.sep).includes(".."), "capture output must be an owned e2e/screenshots/chat/<timestamp> directory").toBe(true);
+        && !relative.split(path.sep).includes(".."), "capture output must be in the chat-bubble-actions evidence directory").toBe(true);
       fs.mkdirSync(screenshotDir, { recursive: true });
-      const imagePath = path.join(screenshotDir, "phone-chat-copy-menu.png");
-      await testInfo.attach("phone-chat-copy-menu-geometry", {
-        body: JSON.stringify({ viewport: page.viewportSize(), trigger: box,
-          menu: await page.getByRole("menu").boundingBox() }, null, 2),
-        contentType: "application/json",
-      });
+      const imagePath = path.join(screenshotDir, "phone-chat-bubble-actions.png");
       await page.screenshot({ path: imagePath, type: "png", animations: "disabled" });
-      await testInfo.attach("phone-chat-copy-menu.png", { path: imagePath, contentType: "image/png" });
+      await testInfo.attach("phone-chat-bubble-actions.png", { path: imagePath, contentType: "image/png" });
     }
   } finally {
     await context.close();

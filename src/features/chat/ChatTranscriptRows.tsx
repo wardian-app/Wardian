@@ -5,7 +5,7 @@ import type { AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types"
 import { CommittedTurn } from "./CommittedTurn";
 import { InboundMessageRow } from "./InboundMessageRow";
 import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
-import { useFullMessageText, type ChatDetailLoader } from "./chatFullText";
+import { hasChatBodyDetails, messageCopyActions, useFullMessageText, type ChatDetailLoader } from "./chatFullText";
 import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
 import { TurnWork } from "./TurnWork";
 import { utf8Window } from "./chatReadState";
@@ -138,10 +138,6 @@ export function ChatTranscriptRow({
       onLoadDetail={onLoadDetail}
     />
   );
-}
-
-function hasChatBodyDetails(event: AgentChatEvent): boolean {
-  return typeof event.metadata.chat_detail_ref === "string" || event.metadata.chat_body_pending === true || event.metadata.chat_body_unavailable === true;
 }
 
 export function ChatEventDetails({ events, load }: { events: AgentChatEvent[]; load?: ChatDetailLoader }) {
@@ -298,11 +294,13 @@ function PlainMessageRow({
 }) {
   const role = event.role ?? "assistant";
   const body = useFullMessageText(event, onLoadDetail);
-  const full = body.text;
-  const raw = full ?? event.text;
+  const preview = body.limited || (body.text === null && hasChatBodyDetails(event));
+  const raw = body.text ?? event.text;
   // A paste that is the whole message shows as its own text, not Claude Code's tags.
-  const source = role === "user" && raw ? unwrapPastedContent(raw, full === null && hasChatBodyDetails(event)) : raw;
-  const text = source?.trimEnd() || event.title || "";
+  const source = role === "user" && raw ? unwrapPastedContent(raw, preview) : raw;
+  const markdown = source?.trimEnd();
+  const text = markdown || event.title || "";
+  const copyText = !preview && markdown ? source ?? text : text;
   const isAssistant = role === "assistant";
   const isCardRole = role === "system" || role === "tool";
   const content = <>{text ? (
@@ -325,12 +323,13 @@ function PlainMessageRow({
   }
 
   const messageContent = (
-    <div
+    <ChatRowActions actions={messageCopyActions(copyText, preview, body)}>{(anchor) => <div
+      {...anchor}
       className={`chat-message-content min-w-0 max-w-full break-words ${isAssistant ? "" : "chat-message-user max-w-[92%] px-3 py-2"}`}
       data-testid={isAssistant ? undefined : "chat-user-bubble"}
     >
       {content}
-    </div>
+    </div>}</ChatRowActions>
   );
 
   return (
@@ -343,9 +342,6 @@ function PlainMessageRow({
       {text ? (
         <div className={`chat-message-layout ${isAssistant ? "chat-message-layout--assistant" : "chat-message-layout--user"}`}>
           {messageContent}
-          <div className="chat-row-actions--inline">
-            <ChatRowActions actions={[{ label: "Copy message", value: text }]} />
-          </div>
         </div>
       ) : (
         messageContent
@@ -429,7 +425,8 @@ export function CompactToolCallRow({
   const copyValue = entry ? formatPresentedEntryForCopy(entry) : `$ ${event.command?.trim() ?? ""}`;
 
   return (
-    <article
+    <ChatRowActions actions={[{ label: "Copy tool call", value: copyValue }]} label="Tool call actions">{(anchor) => <article
+      {...anchor}
       aria-label={`Tool call: ${event.command?.trim() ?? presentation.title}`}
       className={`chat-row chat-tool-call-summary relative border-l-2 bg-[var(--color-wardian-card-bg-muted)] px-2.5 py-1.5 ${TONE_CLASSES[tone]}`}
       data-testid="chat-tool-call-summary"
@@ -443,9 +440,8 @@ export function CompactToolCallRow({
         </code>
         {details.length > 0 ? <span className="shrink-0 truncate text-[11px] text-muted-neutral">{details.join(" - ")}</span> : null}
       </div>
-      <ChatRowActions actions={[{ label: "Copy tool call", value: copyValue }]} className="chat-row-actions--overlay" label="Tool call actions" />
       <ChatEventDetails events={entry ? [event, ...entry.merged_result_events] : [event]} load={onLoadDetail} />
-    </article>
+    </article>}</ChatRowActions>
   );
 }
 
@@ -528,7 +524,8 @@ export function ActivityRow({
   ];
 
   return (
-    <article
+    <ChatRowActions actions={copyActions} label="Activity actions">{(anchor) => <article
+      {...anchor}
       className={`chat-row chat-activity-row relative border-l-2 bg-[var(--color-wardian-card-bg-muted)] px-2.5 py-1.5 ${
         expanded ? "chat-activity-row-expanded" : "chat-activity-row-collapsed"
       } ${TONE_CLASSES[block.tone]}`}
@@ -567,7 +564,6 @@ export function ActivityRow({
           ) : null}
         </div>
       </div>
-      <ChatRowActions actions={copyActions} className="chat-row-actions--overlay" label="Activity actions" />
       {isApproval ? (
         <div
           className={`mt-2 rounded border px-2 py-1 text-[11px] leading-4 text-muted-neutral ${
@@ -624,7 +620,7 @@ export function ActivityRow({
         inputTruncated={event.metadata.chat_tool_input_truncated === true}
       /> : null}
       <ChatEventDetails events={entry ? [event, ...entry.merged_result_events] : [event]} load={onLoadDetail} />
-    </article>
+    </article>}</ChatRowActions>
   );
 }
 
@@ -786,7 +782,8 @@ export function TerminalFallback({ block, event, onLoadDetail }: { block: Activi
   const preview = compactTerminalPreview(block.content);
 
   return (
-    <article
+    <ChatRowActions actions={[{ label: "Copy terminal output", value: block.content }]} label="Terminal actions">{(anchor) => <article
+      {...anchor}
       className="chat-row relative border-l-2 border-wardian-light bg-[color-mix(in_srgb,var(--color-wardian-card-bg-muted),transparent_28%)] px-3 py-2"
       data-testid="terminal-fallback-row"
     >
@@ -805,11 +802,6 @@ export function TerminalFallback({ block, event, onLoadDetail }: { block: Activi
           </button>
         </div>
       </div>
-      <ChatRowActions
-        actions={[{ label: "Copy terminal output", value: block.content }]}
-        className="chat-row-actions--overlay"
-        label="Terminal actions"
-      />
       {preview && !expanded ? (
         <div className="mt-1 truncate font-mono text-[11px] leading-4 text-muted-neutral">{preview}</div>
       ) : null}
@@ -821,7 +813,7 @@ export function TerminalFallback({ block, event, onLoadDetail }: { block: Activi
         </pre>
       ) : null}
       {hasOpened && event ? <div hidden={!expanded}><ChatEventDetails events={[event]} load={onLoadDetail} /></div> : null}
-    </article>
+    </article>}</ChatRowActions>
   );
 }
 
@@ -853,8 +845,15 @@ export function WorkGroupRow({
     >
       <div className="flex min-w-0 items-center gap-2" data-chat-anchor-keys={JSON.stringify(anchorKeys)}>
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-wardian-processing)]" aria-hidden="true" />
-        <button
+        <ChatRowActions actions={[
+          { label: "Copy work log", value: copyValue },
+          ...(row.changedPaths.length > 0
+            ? [{ label: "Copy changed file paths", value: () => row.changedPaths.join("\n") }]
+            : []),
+        ]} label="Work log actions">{(anchor) => <button
+          {...anchor}
           type="button"
+          tabIndex={0}
           aria-expanded={expanded}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           onClick={toggle}
@@ -868,18 +867,8 @@ export function WorkGroupRow({
               · {latestEntry.title}{latestEntry.summary ? ` · ${latestEntry.summary}` : ""}
             </span>
           ) : null}
-        </button>
+        </button>}</ChatRowActions>
         <div className="flex shrink-0 items-center gap-1.5">
-          <ChatRowActions
-            actions={[
-              { label: "Copy work log", value: copyValue },
-              ...(row.changedPaths.length > 0
-                ? [{ label: "Copy changed file paths", value: () => row.changedPaths.join("\n") }]
-                : []),
-            ]}
-            className="chat-row-actions--rail"
-            label="Work log actions"
-          />
           <button
             type="button"
             aria-expanded={expanded}

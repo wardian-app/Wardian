@@ -1,29 +1,41 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { ChatRowActions } from "./chatCopy";
+import { ChatRowActions, CopyIconButton, type ChatCopyAction } from "./chatCopy";
 
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 beforeEach(() => { vi.mocked(writeText).mockReset().mockResolvedValue(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
-describe("ChatRowActions Escape focus", () => {
+function Bubble({ value, secondAction = false }: { value: ChatCopyAction["value"]; secondAction?: boolean }) {
+  const actions = [{ label: "Copy message", value }];
+  if (secondAction) actions.push({ label: "Copy changed file paths", value: "src/example.ts" });
+  return <ChatRowActions actions={actions}>{(anchor) => <div {...anchor}>Message bubble</div>}</ChatRowActions>;
+}
+
+const bubble = () => screen.getByText("Message bubble");
+const openMenu = () => fireEvent.contextMenu(bubble());
+
+describe("ChatRowActions keyboard navigation", () => {
   it("restores focus from a copy item and supports keyboard reopening", async () => {
     const user = userEvent.setup();
-    render(<ChatRowActions actions={[{ label: "Copy message", value: "Hello" }]} />);
+    render(<Bubble value="Hello" secondAction />);
     const trigger = screen.getByRole("button", { name: "Message actions" });
     trigger.focus();
-    await user.keyboard("{Enter}");
+    await user.keyboard("{Shift>}{F10}{/Shift}");
     expect(trigger).toHaveAttribute("aria-expanded", "true");
-    await user.tab();
+    expect(screen.getByRole("menuitem", { name: "Copy message" })).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "Copy changed file paths" })).toHaveFocus();
+    await user.keyboard("{Home}");
     expect(screen.getByRole("menuitem", { name: "Copy message" })).toHaveFocus();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute("aria-expanded", "false");
     expect(trigger).toHaveFocus();
-    await user.keyboard(" ");
+    await user.keyboard("{ContextMenu}");
     expect(screen.getByRole("menu")).toBeInTheDocument();
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     await user.keyboard("{Escape}");
@@ -34,13 +46,13 @@ describe("ChatRowActions Escape focus", () => {
 
   it("does not steal focus when Escape dismisses a menu from elsewhere", async () => {
     const user = userEvent.setup();
-    render(<><ChatRowActions actions={[{ label: "Copy message", value: "Hello" }]} /><button>Elsewhere</button></>);
+    render(<><Bubble value="Hello" /><button>Elsewhere</button></>);
     const trigger = screen.getByRole("button", { name: "Message actions" });
-    trigger.focus();
+    await user.tab();
+    expect(trigger).toHaveFocus();
     await user.keyboard("{Enter}");
-    await user.tab();
-    await user.tab();
     const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+    elsewhere.focus();
     expect(elsewhere).toHaveFocus();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
@@ -54,9 +66,9 @@ describe("gesture-lazy copy values", () => {
     const user = userEvent.setup();
     const oldValue = vi.fn(() => "old row");
     const currentValue = vi.fn(() => "current row");
-    const view = render(<ChatRowActions actions={[{ label: "Copy message", value: oldValue }]} />);
-    await user.click(screen.getByRole("button", { name: "Message actions" }));
-    view.rerender(<ChatRowActions actions={[{ label: "Copy message", value: currentValue }]} />);
+    const view = render(<Bubble value={oldValue} />);
+    openMenu();
+    view.rerender(<Bubble value={currentValue} />);
     expect(oldValue).not.toHaveBeenCalled();
     expect(currentValue).not.toHaveBeenCalled();
     await user.click(screen.getByRole("menuitem", { name: "Copy message" }));
@@ -70,8 +82,8 @@ describe("gesture-lazy copy values", () => {
     const browserWrite = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     vi.mocked(writeText).mockRejectedValue(new Error("Native clipboard unavailable"));
     const value = vi.fn(() => "exact bytes\nincluding order\n");
-    render(<ChatRowActions actions={[{ label: "Copy message", value }]} />);
-    if (gesture === "menu") await user.click(screen.getByRole("button", { name: "Message actions" }));
+    render(gesture === "menu" ? <Bubble value={value} /> : <CopyIconButton label="Copy message" value={value} />);
+    if (gesture === "menu") openMenu();
     expect(value).not.toHaveBeenCalled();
     await user.click(screen.getByRole(gesture === "menu" ? "menuitem" : "button", { name: "Copy message" }));
     await waitFor(() => expect(browserWrite).toHaveBeenCalledWith("exact bytes\nincluding order\n"));
@@ -85,8 +97,8 @@ describe("gesture-lazy copy values", () => {
     const user = userEvent.setup();
     const value = vi.fn<() => string>().mockImplementationOnce(() => { throw new Error("Formatting failed"); })
       .mockReturnValue("recovered");
-    render(<ChatRowActions actions={[{ label: "Copy message", value }]} />);
-    if (gesture === "menu") await user.click(screen.getByRole("button", { name: "Message actions" }));
+    render(gesture === "menu" ? <Bubble value={value} /> : <CopyIconButton label="Copy message" value={value} />);
+    if (gesture === "menu") openMenu();
     const role = gesture === "menu" ? "menuitem" : "button";
     await user.click(screen.getByRole(role, { name: "Copy message" }));
     expect(screen.getByRole(role, { name: "Copy message failed" })).toBeInTheDocument();
@@ -100,10 +112,11 @@ describe("gesture-lazy copy values", () => {
   it.each([false, true])("keeps an empty %s-factory value a no-op", async (factory) => {
     const user = userEvent.setup();
     const empty = vi.fn(() => "");
-    render(<ChatRowActions actions={[{ label: "Copy message", value: factory ? empty : "" }]} />);
-    await user.click(screen.getByRole("button", { name: "Copy message" }));
+    render(<Bubble value={factory ? empty : ""} />);
+    openMenu();
+    await user.click(screen.getByRole("menuitem", { name: "Copy message" }));
     expect(writeText).not.toHaveBeenCalled();
     expect(empty).toHaveBeenCalledTimes(factory ? 1 : 0);
-    expect(screen.getByRole("button", { name: "Copy message" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Copy message" })).toBeInTheDocument();
   });
 });
