@@ -283,6 +283,63 @@ fn client_namespace_router<R: Runtime>(context: RemoteGatewayContext<R>) -> Rout
         .with_state(state)
 }
 
+/// Whether saved settings admit requests for the gateway a router was built for.
+fn same_client_gateway(config: &RemoteGatewayConfig, bound: &RemoteGatewayConfig) -> bool {
+    same_client_authority(config, bound)
+        && config.gateway_identity_public_key == bound.gateway_identity_public_key
+}
+
+/// Whether saved settings issue authority records that look like the bound
+/// gateway's. Records carry only the canonical origin and identity
+/// fingerprint, so a replacement that keeps both owns the same records.
+fn same_client_authority(config: &RemoteGatewayConfig, bound: &RemoteGatewayConfig) -> bool {
+    config.enabled
+        && config.canonical_origin == bound.canonical_origin
+        && config.gateway_identity_fingerprint == bound.gateway_identity_fingerprint
+}
+
+/// Revoke client authority that the saved configuration no longer grants.
+///
+/// A request's earlier read of the configuration can be stale by the time it
+/// gets here: the setting may have been restored, or the gateway replaced, and
+/// a client authenticated again in between. So the decision is made again from
+/// storage while holding `remote_gateway_config_lock`, which saves and client
+/// authentication also hold, and it only reaches authority issued under this
+/// router's own binding. A replacement that keeps the origin and fingerprint
+/// owns records indistinguishable from this binding's; its save already
+/// revoked the old ones, so only a removed origin is revoked then. The lock is
+/// released before the request is dispatched.
+async fn revoke_unsaved_client_authority<R: Runtime>(
+    context: &RemoteGatewayContext<R>,
+    removed_origin: Option<&str>,
+) {
+    let state = context.app.state::<crate::state::AppState>();
+    let _config_guard = state.remote_gateway_config_lock.lock().await;
+    let current_config = tokio::task::spawn_blocking(crate::remote::storage::load_remote_config)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    let mut runtime = state.remote_runtime.lock().await;
+    match current_config {
+        Some(config) if same_client_authority(&config, &context.config) => {
+            if let Some(origin) = removed_origin.filter(|origin| {
+                !crate::remote::policy::is_approved_client_origin(
+                    &config.client_origin_allowlist,
+                    origin,
+                )
+            }) {
+                crate::remote::auth::invalidate_client_origin_authority(&mut runtime, origin);
+            }
+        }
+        _ => crate::remote::auth::invalidate_client_authority_for_gateway(
+            &mut runtime,
+            &context.config.canonical_origin,
+            &context.config.gateway_identity_fingerprint,
+        ),
+    }
+}
+
 async fn dispatch_client_namespace<R: Runtime>(
     State(namespace): State<ClientNamespaceState<R>>,
     request: Request<Body>,
@@ -335,31 +392,18 @@ async fn dispatch_client_namespace<R: Runtime>(
         );
         return finish_client_response(response, allowed_origin.as_deref()).await;
     }
-    let gateway_binding_matches = current_config.as_ref().is_some_and(|config| {
-        config.enabled
-            && config.canonical_origin == namespace.context.config.canonical_origin
-            && config.gateway_identity_fingerprint
-                == namespace.context.config.gateway_identity_fingerprint
-            && config.gateway_identity_public_key
-                == namespace.context.config.gateway_identity_public_key
-    });
-    if !gateway_binding_matches {
-        let state = namespace.context.app.state::<crate::state::AppState>();
-        let mut runtime = state.remote_runtime.lock().await;
-        crate::remote::auth::invalidate_all_client_runtime_authority(&mut runtime);
-    } else if allowed_origin.is_none()
-        && origin.as_deref().is_some_and(|origin| {
-            crate::remote::policy::is_approved_client_origin(
+    let gateway_binding_matches = current_config
+        .as_ref()
+        .is_some_and(|config| same_client_gateway(config, &namespace.context.config));
+    let removed_origin = origin.as_deref().filter(|origin| {
+        allowed_origin.is_none()
+            && crate::remote::policy::is_approved_client_origin(
                 &namespace.context.config.client_origin_allowlist,
                 origin,
             )
-        })
-    {
-        if let Some(origin) = origin.as_deref() {
-            let state = namespace.context.app.state::<crate::state::AppState>();
-            let mut runtime = state.remote_runtime.lock().await;
-            crate::remote::auth::invalidate_client_origin_authority(&mut runtime, origin);
-        }
+    });
+    if !gateway_binding_matches || removed_origin.is_some() {
+        revoke_unsaved_client_authority(&namespace.context, removed_origin).await;
     }
     let Some(origin) = allowed_origin.as_deref() else {
         return finish_client_response(
@@ -3284,6 +3328,7 @@ impl IntoResponse for RemoteGatewayError {
 mod tests {
     use super::*;
     mod attachments_tests;
+    mod listener_tests;
     use crate::remote::models::{
         DeviceCredentialKind, DeviceRecord, RemoteCredentialAudience, RemoteGatewayConfig,
         RemoteReadGrant, RemoteSessionRecord, REMOTE_AUDIT_SCHEMA_VERSION,

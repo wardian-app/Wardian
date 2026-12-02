@@ -208,7 +208,9 @@ The Remote Access settings can also configure a paired web client. Add the exact
 browser origin to the client origin allowlist before creating its pairing
 offer. Use an HTTPS origin for deployed clients. HTTP is accepted only for an
 explicitly configured loopback origin during local development. An empty
-allowlist disables client pairing.
+allowlist disables client pairing. Saving an allowlist change takes effect
+immediately and keeps the gateway and its connected clients running; removing
+an origin revokes that client's existing sessions.
 
 For the Even-Wardian HUD, keep the existing Tailscale Serve forwarding rule
 for the Wardian gateway. Enter the gateway origin
