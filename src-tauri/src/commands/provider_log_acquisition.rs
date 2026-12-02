@@ -660,7 +660,7 @@ fn acquire_provider_log_batch_bounded(
         &row_offsets,
         first_sequence,
     );
-    if let Err(error) = next_normalizer.validate_serialized_size() {
+    if let Err(error) = next_normalizer.fit_serialized_size() {
         state.status = "incomplete".into();
         state.reason = Some(format!("provider_log_normalization_state_limit: {error}"));
         return Ok(ProviderLogBatch {
@@ -2661,22 +2661,27 @@ mod tests {
     }
 
     #[test]
-    fn tool_root_state_limit_fails_without_eviction_or_cursor_progress() {
+    fn tool_roots_beyond_the_state_bound_keep_capture_progressing() {
+        // A long Claude session makes more tool calls than the saved-state
+        // bound. Capture keeps advancing instead of stopping for the session.
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join("provider.jsonl");
-        let content = (0..=crate::providers::chat_transcript::MAX_TOOL_REQUEST_ROOTS)
-            .map(|index| {
-                format!(
-                    "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"call-{index}\",\"input\":{{\"command\":\"true\"}}}}]}}}}"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        assert!(content.len() < PROVIDER_LOG_BATCH_BYTES as usize);
-        std::fs::write(&path, content).expect("write excessive tool roots");
+        let tool_count = crate::providers::chat_transcript::MAX_TOOL_REQUEST_ROOTS + 200;
+        let tool_use = |index: usize| {
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"call-{index}\",\"input\":{{\"command\":\"true\"}}}}]}}}}\n"
+            )
+        };
+        let tool_result = |index: usize| {
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"call-{index}\",\"content\":\"ok\"}}]}}}}\n"
+            )
+        };
+        let calls = (0..tool_count).map(tool_use).collect::<String>();
+        assert!(calls.len() < PROVIDER_LOG_BATCH_BYTES as usize);
+        std::fs::write(&path, &calls).expect("write many tool calls");
 
-        let batch = acquire_provider_log_batch(
+        let first = acquire_provider_log_batch(
             "agent-1",
             "claude",
             &path,
@@ -2684,16 +2689,37 @@ mod tests {
             None,
             true,
         )
-        .expect("state limit is represented as capture status");
+        .expect("acquire tool calls");
+        assert_ne!(first.next.status, "incomplete", "{:?}", first.next.reason);
+        assert_eq!(first.next.committed_offset, calls.len() as u64);
+        assert_eq!(
+            first
+                .events
+                .iter()
+                .filter(|event| event.kind == AgentChatEventKind::ToolCall)
+                .count(),
+            tool_count
+        );
 
-        assert!(batch.events.is_empty());
-        assert_eq!(batch.next.status, "incomplete");
-        assert!(batch
-            .next
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("tool-root limit exceeded")));
-        assert_eq!(batch.next.committed_offset, 0);
+        // Results for an evicted call and for the newest call both continue
+        // capture from the saved state.
+        let results = tool_result(0) + &tool_result(tool_count - 1);
+        std::fs::write(&path, calls.clone() + &results).expect("append tool results");
+        let second = acquire_provider_log_batch(
+            "agent-1",
+            "claude",
+            &path,
+            "claude:session:one",
+            Some(first.next),
+            true,
+        )
+        .expect("acquire tool results");
+        assert_ne!(second.next.status, "incomplete", "{:?}", second.next.reason);
+        assert_eq!(
+            second.next.committed_offset,
+            (calls.len() + results.len()) as u64
+        );
+        assert!(!second.events.is_empty());
     }
 
     #[test]
