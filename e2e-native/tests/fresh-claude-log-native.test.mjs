@@ -81,11 +81,14 @@ setInterval(() => {}, 1000);
 
 async function waitForTranscript(driver, agentSessionId) {
   return await driver.wait(async () => {
-    const events = await invokeTauri(driver, "load_agent_chat_transcript", {
+    const page = await invokeTauri(driver, "load_agent_chat_page", {
       sessionId: agentSessionId,
     });
-    return Array.isArray(events) && events.some((event) => event?.text === freshMarker)
-      ? events
+    assert.equal(page.session_id, agentSessionId);
+    // Recent reports pending archive admission as page progress while the
+    // new provider log is being discovered and captured.
+    return page.progress === "ready" && page.events.some((event) => event?.text === freshMarker)
+      ? page.events
       : false;
   }, 20_000, "fresh Claude log never reached the chat transcript");
 }
