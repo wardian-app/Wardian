@@ -6,6 +6,7 @@ import { ChatRowActions } from "../grid/chatCopy";
 import { ChatMarkdown, type ChatMarkdownLinkHandling } from "../grid/markdown/ChatMarkdown";
 import { ChatEventDetails } from "./ChatTranscriptRows";
 import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
+import { ChatMessageScrollAnchor } from "./ChatMessageScrollAnchor";
 import { hasChatBodyDetails, messageCopyActions, useFullMessageText, type ChatDetailLoader as DetailLoader } from "./chatFullText";
 import { inboundMessage, unwrapPastedContent, type DeliveredContext, type InboundMessage } from "./inboundMessages";
 
@@ -86,19 +87,21 @@ function DeliveredMessageRow({ event, message, linkHandling, onLoadDetail }: {
     <div className="chat-message-layout chat-message-layout--assistant">
       <ChatRowActions actions={messageCopyActions(copyText, incomplete, body)}>{(anchor) =>
         <div {...anchor} className="chat-message-content min-w-0 max-w-[92%] rounded-[var(--density-card-radius)] border border-wardian-light px-3 py-2">
-          {shown ? <>
-            <Delivered message={shown.primary} linkHandling={linkHandling} collapsible={false} />
-            <Carried items={shown.carried} linkHandling={linkHandling} />
-          </> : <>
-            {raw !== null ? <ChatMarkdown source={raw} linkHandling={linkHandling} />
-              : preview ? <Delivered message={preview} linkHandling={linkHandling} collapsible={false} />
-              : <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
-                <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Message delivered by Wardian</span>
-              </div>}
-          </>}
-          <ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
-            pending={event.metadata.chat_body_pending === true} />
+          <ChatMessageScrollAnchor fullText={body.text}>
+            {shown ? <>
+              <Delivered message={shown.primary} linkHandling={linkHandling} collapsible={false} />
+              <Carried items={shown.carried} linkHandling={linkHandling} />
+            </> : <>
+              {raw !== null ? <ChatMarkdown source={raw} linkHandling={linkHandling} />
+                : preview ? <Delivered message={preview} linkHandling={linkHandling} collapsible={false} />
+                : <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Message delivered by Wardian</span>
+                </div>}
+            </>}
+            <ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
+              pending={event.metadata.chat_body_pending === true} />
+          </ChatMessageScrollAnchor>
         </div>}
       </ChatRowActions>
     </div>

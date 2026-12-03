@@ -21,7 +21,7 @@ import { useChatPages } from "../chat/useChatPages";
 import { loadChatPage } from "../chat/chatPageLoader";
 import { chatReadProgress } from "../chat/chatReadState";
 import { chatEventDisplayKey } from "../chat/chatEventIdentity";
-import { captureChatScrollAnchor, restoreChatScrollAnchor, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
+import { captureChatScrollAnchor, ChatBodyScroll, isNearTranscriptBottom, restoreChatScrollAnchor, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
 import { useChatReadingPresentation } from "../chat/useChatReadingPresentation";
 import { matchingSlashCommands } from "../chat/slashCommands";
 import {
@@ -76,7 +76,6 @@ const CHAT_REFRESH_INTERVAL_MS = 3000;
 
 type AwaitingResponseMarker = { id: string; response_ids: Set<string> };
 
-const CHAT_SCROLL_BOTTOM_THRESHOLD_PX = 48;
 
 export function AgentChatView({
   sessionId,
@@ -251,7 +250,7 @@ export function AgentChatView({
     setAttachments([]);
   }, [sessionId]);
 
-  const restoreTranscriptScroll = (snapshot: TranscriptScrollSnapshot | null) => {
+  const restoreTranscriptScroll = (snapshot: TranscriptScrollSnapshot | null, followLoadedBody: boolean) => {
     const previous = scrollScopeRef.current;
     scrollScopeRef.current = scrollScope;
     // A verified handoff can add conversation identity without retiring the visible window.
@@ -270,7 +269,7 @@ export function AgentChatView({
       return;
     }
 
-    if (visibleChatRows.length && (jumpToLatestRef.current || (snapshot?.followTail && !chat.browsingOlder))) {
+    if (visibleChatRows.length && (jumpToLatestRef.current || (!chat.browsingOlder && (snapshot?.followTail || followLoadedBody)))) {
       scrollRegion.scrollTop = scrollRegion.scrollHeight;
       jumpToLatestRef.current = false;
     } else if (snapshot) {
@@ -404,6 +403,7 @@ export function AgentChatView({
           conversation: page.conversation_id, generation: page.generation,
           epoch: page.source_epoch, revision: page.revision, admission: page.recent_admission ?? null }) : undefined}
         onScroll={handleTranscriptScroll}
+        canFollowLoadedBodies={() => !chat.browsingOlder && prependScrollSnapshotRef.current === null}
       >
         {loadState === "loading" ? <LoadingState /> : null}
         {chat.waiting ? <WaitingState compact={events.length > 0} /> : null}
@@ -493,13 +493,32 @@ type TranscriptScrollBoundaryProps = {
   bridgeGeneration: string | null;
   layout: string;
   pageScope: string | undefined;
-  onCommit: (snapshot: TranscriptScrollSnapshot | null) => void;
+  onCommit: (snapshot: TranscriptScrollSnapshot | null, followLoadedBody: boolean) => void;
   onScroll: () => void;
+  canFollowLoadedBodies: () => boolean;
   children: ReactNode;
 };
 
 /** Read the old viewport before React mutates its rows and restore it before paint. */
 class TranscriptScrollBoundary extends Component<TranscriptScrollBoundaryProps, object, TranscriptScrollSnapshot | null> {
+  private followLoadedBody = false;
+
+  private readonly bodyScroll = {
+    followsTail: () => {
+      const scroll = this.props.scrollRef.current;
+      return Boolean(scroll && this.props.canFollowLoadedBodies() && isNearTranscriptBottom(scroll));
+    },
+    restoreTail: () => {
+      const scroll = this.props.scrollRef.current;
+      if (!scroll || !this.props.canFollowLoadedBodies()) return;
+      scroll.scrollTop = scroll.scrollHeight;
+      this.followLoadedBody = true;
+      // A body can commit on its own. Keep the intent until the parent restore
+      // in this commit, if any, and clear it before later layout changes.
+      queueMicrotask(() => { this.followLoadedBody = false; });
+    },
+  };
+
   getSnapshotBeforeUpdate(previous: TranscriptScrollBoundaryProps): TranscriptScrollSnapshot | null {
     const { scrollRef, rows, eventKeys, bridgeGeneration, layout } = this.props;
     const scroll = scrollRef.current;
@@ -513,9 +532,10 @@ class TranscriptScrollBoundary extends Component<TranscriptScrollBoundaryProps, 
     return { anchor: captureChatScrollAnchor(scroll), followTail };
   }
 
-  componentDidMount() { this.props.onCommit(null); }
+  componentDidMount() { this.props.onCommit(null, false); }
   componentDidUpdate(_previous: TranscriptScrollBoundaryProps, _state: object, snapshot: TranscriptScrollSnapshot | null) {
-    this.props.onCommit(snapshot);
+    this.props.onCommit(snapshot, this.followLoadedBody);
+    this.followLoadedBody = false;
   }
   render() {
     const { scrollRef, pageScope, onScroll, children } = this.props;
@@ -527,16 +547,13 @@ class TranscriptScrollBoundary extends Component<TranscriptScrollBoundaryProps, 
         onScroll={onScroll}
         ref={scrollRef}
       >
-        {children}
+        <ChatBodyScroll.Provider value={this.bodyScroll}>
+          {children}
+        </ChatBodyScroll.Provider>
       </div>
     );
   }
 }
-
-function isNearTranscriptBottom(scrollRegion: HTMLElement): boolean {
-  return scrollRegion.scrollHeight - scrollRegion.scrollTop - scrollRegion.clientHeight <= CHAT_SCROLL_BOTTOM_THRESHOLD_PX;
-}
-
 
 function ChatComposer({
   agent,

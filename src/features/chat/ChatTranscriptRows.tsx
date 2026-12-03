@@ -7,6 +7,7 @@ import { InboundMessageRow } from "./InboundMessageRow";
 import { inboundMessage, unwrapPastedContent } from "./inboundMessages";
 import { hasChatBodyDetails, messageCopyActions, useFullMessageText, type ChatDetailLoader } from "./chatFullText";
 import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
+import { ChatMessageScrollAnchor } from "./ChatMessageScrollAnchor";
 import { TurnWork } from "./TurnWork";
 import { utf8Window } from "./chatReadState";
 import {
@@ -303,12 +304,17 @@ function PlainMessageRow({
   const copyText = !preview && markdown ? source ?? text : text;
   const isAssistant = role === "assistant";
   const isCardRole = role === "system" || role === "tool";
-  const content = <>{text ? (
-    <ChatMarkdown linkHandling={linkHandling} source={text} />
-  ) : (
-    <div className="text-[13px] leading-5 text-muted-neutral">No message content</div>
-  )}<ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
-    pending={event.metadata.chat_body_pending === true} /></>;
+  const content = (
+    <ChatMessageScrollAnchor fullText={body.text}>
+      {text ? (
+        <ChatMarkdown linkHandling={linkHandling} source={text} />
+      ) : (
+        <div className="text-[13px] leading-5 text-muted-neutral">No message content</div>
+      )}
+      <ChatMessageBodyControl body={body} unavailable={event.metadata.chat_body_unavailable === true}
+        pending={event.metadata.chat_body_pending === true} />
+    </ChatMessageScrollAnchor>
+  );
 
   if (isCardRole) {
     return (

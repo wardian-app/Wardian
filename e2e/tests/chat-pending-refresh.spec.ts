@@ -57,6 +57,73 @@ test("Desktop pending Chat keeps its answer in view when earlier history arrives
   }
 });
 
+
+test("Desktop Chat keeps the viewport anchored while inline messages load", async ({ page }) => {
+  const fixture = committedChatFixture();
+  const answer = { ...fixture.events[fixture.events.length - 1], metadata: {} };
+  const messages = Array.from({ length: 36 }, (_, index) => ({
+    ...answer, id: "note-" + index, text: "Synthetic note " + (index + 1),
+    metadata: index === 31 || index === 34 ? { chat_detail_ref: "body-" + index } : {},
+  }));
+  const initial = { ...fixture.page, presentation: null, events: [...messages, answer].map((event) => ({ ...event, metadata: {} })) };
+  const withDetails = { ...initial, revision: "inline-details-admitted", events: [...messages, answer] };
+  await page.addInitScript(() => localStorage.setItem("wardian-settings", JSON.stringify({ state: { gridCardDisplayMode: "chat" }, version: 2 })));
+  const document = makeWorkbenchDocument({ surfaces: [makeWorkbenchSurface("overview", "agents-overview")],
+    shell: { left_sidebar_collapsed: true, right_sidebar_collapsed: true } });
+  await installWorkbenchIpcMock(page, { agents: [{ session_id: initial.session_id, session_name: "Synthetic report review",
+    agent_class: "Coder", provider: "codex", folder: "/workspace/sample", is_off: false }], responses: {
+      load_agent_chat_page: initial,
+      list_provider_model_catalog: { provider: "codex", models: [], default_effort: null, refresh_error: null },
+    },
+    load_result: { source: "primary", document, notice: null, durable_revision: document.revision, durable_token: "synthetic-state" } });
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const scroll = page.getByTestId("agent-chat-scroll-region");
+  const answerText = scroll.getByText("All 42 tests passed.", { exact: true });
+  await expect(page.getByTestId("chat-composer")).toBeInViewport({ ratio: 1 });
+  await expect(answerText).toBeInViewport();
+  await page.evaluate((fixturePage) => {
+    const { __TAURI_INTERNALS__: ipc } = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
+    };
+    const invoke = ipc.invoke;
+    ipc.invoke = (command, args) => {
+      if (command !== "load_agent_chat_page") return invoke(command, args);
+      if (typeof args?.detailRef !== "string") return Promise.resolve(fixturePage);
+      const index = args.detailRef === "body-31" ? 31 : 34;
+      window.document.documentElement.setAttribute("data-synthetic-detail", String(index));
+      return new Promise((resolve) => window.document.addEventListener("release-synthetic-detail-" + index, () => resolve({
+        ...fixturePage, events: [], detail: {
+          event_id: "note-" + index, complete: true, next: null,
+          text: Array.from({ length: 70 }, (_, paragraph) => "Paragraph " + (paragraph + 1) + " of saved note " + index + ".").join("\n\n"),
+        },
+      }), { once: true }));
+    };
+  }, withDetails);
+  const documentRoot = page.locator("html");
+  await expect(documentRoot).toHaveAttribute("data-synthetic-detail", "31");
+  await scroll.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await expect(scroll.getByText("Synthetic note 32", { exact: true })).toBeInViewport();
+  await expect(answerText).toBeInViewport();
+  await page.evaluate(() => window.document.dispatchEvent(new Event("release-synthetic-detail-31")));
+  await expect(scroll.getByText("Paragraph 70 of saved note 31.", { exact: true })).toBeAttached();
+  await expect(answerText).toBeInViewport();
+
+  const directory = process.env.WARDIAN_PENDING_REFRESH_SCREENSHOT_DIR;
+  if (directory) {
+    fs.mkdirSync(directory, { recursive: true });
+    await page.getByTestId("agent-chat-view").screenshot({ path: path.join(directory, "desktop-inline-body-position.png"), animations: "disabled" });
+  }
+
+  const reading = scroll.getByText("Paragraph 35 of saved note 31.", { exact: true });
+  await reading.scrollIntoViewIfNeeded();
+  await expect(reading).toBeInViewport();
+  const before = await reading.evaluate((element) => element.getBoundingClientRect().top);
+  await expect(documentRoot).toHaveAttribute("data-synthetic-detail", "34");
+  await page.evaluate(() => window.document.dispatchEvent(new Event("release-synthetic-detail-34")));
+  await expect(scroll.getByText("Paragraph 70 of saved note 34.", { exact: true })).toBeAttached();
+  expect(Math.abs(await reading.evaluate((element) => element.getBoundingClientRect().top) - before)).toBeLessThanOrEqual(2);
+});
+
 test("Desktop Chat keeps the prompt in the composer while sending", async ({ page }) => {
   const { page: initial } = committedChatFixture();
   await page.addInitScript(() => localStorage.setItem("wardian-settings", JSON.stringify({ state: { gridCardDisplayMode: "chat" }, version: 2 })));
