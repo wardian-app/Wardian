@@ -382,7 +382,7 @@ fn same_registered_identity(
         && saved.agent_class == live.agent_class
         && saved.folder == live.folder
         && saved.resume_session == live.resume_session
-        && saved.fresh_provider_session_id == live.fresh_provider_session_id
+        && saved.pending_pi_session_id() == live.pending_pi_session_id()
 }
 
 #[cfg(test)]
@@ -832,6 +832,9 @@ mod tests {
             ..Default::default()
         };
         assert!(saved_registration(&plan, std::slice::from_ref(&config)).is_ok());
+        let mut live = config.clone();
+        live.fresh_provider_session_id = config.resume_session.clone();
+        assert!(same_registered_identity(&config, &live));
         for field in ["name", "provider", "class", "workspace", "native_id"] {
             let saved = config.clone();
             match field {
