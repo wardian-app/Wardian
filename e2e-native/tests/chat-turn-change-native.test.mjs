@@ -1334,7 +1334,10 @@ test("chat transcript renders the per-turn change surface", { timeout: 600_000 }
   assert.equal(edits[0].metadata.files_written[0], "src/features/chat/chatPresentation.ts");
   const write = events.find((event) => event?.metadata?.tool_name === "Write");
   assert.ok(write.metadata.tool_input.content.includes("Mock spec"));
-  assert.ok(events.some((event) => event.kind === "tool_result" && event.title === "Edit" && event.text === "applied"));
+  const editCall = edits[0];
+  assert.ok(editCall.turn_id, "the first Mock Edit must have a call identity");
+  const editResult = events.find((event) => event.kind === "tool_result" && event.turn_id === editCall.turn_id);
+  assert.equal(editResult?.text, "applied");
   const card = await visible(driver, '[data-testid="turn-change-card"]', surface);
   const cardText = await card.getText();
   assert.match(cardText, /changed files?/);
