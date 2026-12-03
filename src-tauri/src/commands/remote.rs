@@ -74,8 +74,22 @@ pub fn load_remote_gateway_config() -> Result<Option<RemoteGatewayConfig>, Strin
 }
 
 #[tauri::command]
-pub async fn load_remote_setup_check() -> Result<RemoteSetupCheckResult, String> {
-    Ok(crate::remote::setup_check::load_remote_setup_check().await)
+pub async fn load_remote_gateway_bind_failure(
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let Some(config) = crate::remote::storage::load_remote_config()? else {
+        return Ok(None);
+    };
+    let state = app.state::<crate::state::AppState>();
+    Ok(state.remote_listener.bind_failure(&config).await)
+}
+
+#[tauri::command]
+pub async fn load_remote_setup_check(
+    app: tauri::AppHandle,
+) -> Result<RemoteSetupCheckResult, String> {
+    let state = app.state::<crate::state::AppState>();
+    Ok(crate::remote::setup_check::load_remote_setup_check(&state.remote_listener).await)
 }
 
 #[tauri::command]
