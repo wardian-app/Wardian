@@ -191,6 +191,21 @@ function assertClientBoundary(response, expectedOrigin) {
   assert.ok(String(response.headers.vary).split(",").some((value) => value.trim().toLowerCase() === "origin"));
 }
 
+function assertBrowserAuthenticationResponses(observations, clientOrigin) {
+  const paths = [
+    "/remote/client/v1/auth/challenge",
+    "/remote/client/v1/auth/token",
+  ];
+  // A browser can reuse cached CORS preflights. Only the authentication
+  // requests themselves must be observed exactly once and in order.
+  const responses = observations.filter(({ method, path }) => method !== "OPTIONS" && paths.includes(path));
+  assert.deepEqual(
+    responses.map(({ method, path }) => [method, path]),
+    paths.map((path) => ["POST", path]),
+  );
+  for (const response of responses) assertClientBoundary(response, clientOrigin);
+}
+
 function encodeRemoteChatQueryComponent(value) {
   return Array.from(Buffer.from(value, "utf8"), (byte) => {
     if (
@@ -573,13 +588,7 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   assert.equal(browserAuthentication.challengeCacheControl, "no-store");
   assert.equal(browserAuthentication.tokenStatus, 200);
   assert.equal(browserAuthentication.tokenCacheControl, "no-store");
-  const authenticationResponses = testSupport.responsesSince(authenticationCursor)
-    .filter((item) => [
-      "/remote/client/v1/auth/challenge",
-      "/remote/client/v1/auth/token",
-    ].includes(item.path));
-  assert.equal(authenticationResponses.length, 2);
-  for (const response of authenticationResponses) assertClientBoundary(response, clientOrigin);
+  assertBrowserAuthenticationResponses(testSupport.responsesSince(authenticationCursor), clientOrigin);
   const challenge = browserAuthentication.challenge;
   assert.equal(challenge.origin, tlsFixture.ready.gateway_origin);
   assert.equal(challenge.client_origin, clientOrigin);
@@ -1100,13 +1109,7 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   ), tlsFixture.ready.gateway_origin);
   assert.equal(browserRefresh.challengeStatus, 200);
   assert.equal(browserRefresh.tokenStatus, 200);
-  const refreshResponses = testSupport.responsesSince(refreshCursor)
-    .filter((item) => [
-      "/remote/client/v1/auth/challenge",
-      "/remote/client/v1/auth/token",
-    ].includes(item.path));
-  assert.equal(refreshResponses.length, 2);
-  for (const response of refreshResponses) assertClientBoundary(response, clientOrigin);
+  assertBrowserAuthenticationResponses(testSupport.responsesSince(refreshCursor), clientOrigin);
   const refreshedToken = browserRefresh.token;
   assert.notEqual(refreshedToken.access_token, token.access_token);
   assert.equal(refreshedToken.idempotency_namespace, token.idempotency_namespace);
