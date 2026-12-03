@@ -16,6 +16,7 @@ import { defaultTerminalFontFamily, useSettingsStore } from "../../store/useSett
 import { useQueueStore } from "../../store/useQueueStore";
 import { resetTerminalSessionClientsForTesting } from "./terminalSessionClient";
 import { terminalRendererBudget } from "./terminalRendererBudget";
+import { revealLayoutMatches, type TerminalRevealSample } from "./terminalReveal";
 import { useAppShellWorkbenchNavigation } from "../../layout/AppShell";
 import type { WorkbenchNavigationService } from "../workbench/navigationService";
 import { mockOpenFileResource } from "../../test/fileResourceMock";
@@ -1060,6 +1061,13 @@ describe("AgentTerminal scrollback", () => {
       if (command === "subscribe_terminal_events") return {
         broker_state: broker, initial_snapshot: initial,
       };
+      if (command === "update_terminal_presentation") {
+        const request = (args as { request: { visibility: "visible" | "hidden" } }).request;
+        const { presentation } = modernRegistrationResult(presentationId);
+        return { broker_state: broker, presentation: { ...presentation, visibility: request.visibility } };
+      }
+      if (command === "read_terminal_events") return modernCaughtUpBatch();
+      if (command === "ack_terminal_events") return undefined;
       if (command === "report_terminal_presentation_viewport") {
         return modernRegistrationResult(presentationId).presentation;
       }
@@ -1073,7 +1081,8 @@ describe("AgentTerminal scrollback", () => {
     } as DOMRect);
     fitDimensions = { cols: 74, rows: 45 };
 
-    render(<AgentTerminal sessionId="modern-agent" presentationId="pane-scrollbar-reveal" provider="codex" theme="dark" />);
+    const props = { sessionId: "modern-agent", presentationId: "pane-scrollbar-reveal", provider: "codex", theme: "dark" as const };
+    const view = render(<AgentTerminal {...props} />);
     const host = screen.getByTestId("agent-terminal-host");
     Object.defineProperties(host, {
       clientWidth: { configurable: true, value: 520 },
@@ -1090,6 +1099,39 @@ describe("AgentTerminal scrollback", () => {
     await waitFor(() => expect(host).toHaveStyle({ visibility: "visible" }));
     expect(getLatestTerminalInstance().cols).toBe(102);
     expect(getLatestTerminalInstance().rows).toBe(31);
+
+    view.rerender(<AgentTerminal {...props} visibility="hidden" />);
+    await waitFor(() => expect(host).toHaveStyle({ visibility: "hidden" }));
+    const hidden = window.__wardianTerminalDebug!.snapshot(props.presentationId)!;
+    view.rerender(<AgentTerminal {...props} visibility="visible" />);
+    await waitFor(() => expect(host).toHaveStyle({ visibility: "visible" }));
+    const shown = window.__wardianTerminalDebug!.snapshot(props.presentationId)!;
+    expect(shown.renderer?.instanceId).toBe(hidden.renderer?.instanceId);
+    expect(shown.fitCount).toBe(hidden.fitCount);
+
+    view.rerender(<AgentTerminal {...props} visibility="hidden" />);
+    await waitFor(() => expect(host).toHaveStyle({ visibility: "hidden" }));
+    fitDimensions = { cols: 72, rows: 43 };
+    view.rerender(<AgentTerminal {...props} visibility="visible" />);
+    await waitFor(() => expect(host).toHaveStyle({ visibility: "visible" }));
+    const afterCellChange = window.__wardianTerminalDebug!.snapshot(props.presentationId)!;
+    expect(afterCellChange.fitCount).toBe(shown.fitCount + 1);
+    expect(afterCellChange.renderer).toMatchObject({ instanceId: shown.renderer?.instanceId, ...geometry });
+  });
+
+  it("requires a current broker fit after a write even when the grid proposal is unchanged", () => {
+    const frame = { cols: 70, rows: 24 };
+    const before: TerminalRevealSample = {
+      ...frame, width: 520, height: 408, backend: "dom",
+      proposedCols: Math.floor(520 / 7.34), proposedRows: 24, canonicalFit: true,
+    };
+    // Font metrics changed during the write, but the rounded grid did not.
+    const after = { ...before, proposedCols: Math.floor(520 / 7.42), canonicalFit: false };
+    expect(after.proposedCols).toBe(before.proposedCols);
+    expect(revealLayoutMatches(before, after, frame)).toBe(false);
+    expect(revealLayoutMatches(before, after, null)).toBe(true);
+    expect(revealLayoutMatches(before, before, { cols: 71, rows: 24 })).toBe(false);
+    expect(revealLayoutMatches(before, before, frame)).toBe(true);
   });
 
   it("settles an in-flight broker snapshot write before disposing its retired renderer", async () => {
