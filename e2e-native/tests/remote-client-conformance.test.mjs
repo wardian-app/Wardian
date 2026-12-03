@@ -695,9 +695,11 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
       timeoutMs,
     }),
     inspect: (response) => {
-      assert.equal(response.status, 200, response.body);
       assertClientBoundary(response, clientOrigin);
       const candidate = JSON.parse(response.body);
+      // A newly spawned agent can have a transiently busy archive read.
+      if (response.status === 503 && candidate.error === "service_unavailable") return { ready: false };
+      assert.equal(response.status, 200, response.body);
       return {
         ready: candidate.events?.length === 80
           && candidate.progress === "ready"
