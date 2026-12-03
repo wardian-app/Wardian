@@ -24,6 +24,7 @@ export function terminalViewportSize(container: HTMLDivElement) {
 export function revealLayoutMatches(
   before: TerminalRevealSample,
   after: TerminalRevealSample,
+  frame: { cols: number; rows: number } | null,
 ) {
   return before.width === after.width &&
     before.height === after.height &&
@@ -31,5 +32,7 @@ export function revealLayoutMatches(
     before.proposedRows === after.proposedRows &&
     before.backend === after.backend &&
     after.cols === before.cols && after.rows === before.rows &&
-    (after.canonicalFit || (after.cols === after.proposedCols && after.rows === after.proposedRows));
+    (frame
+      ? after.canonicalFit && after.cols === frame.cols && after.rows === frame.rows
+      : after.cols === after.proposedCols && after.rows === after.proposedRows);
 }
