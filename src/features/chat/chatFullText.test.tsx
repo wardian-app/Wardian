@@ -95,7 +95,7 @@ describe("full message text", () => {
     const turn = withCollapsedTurnWork(derivePresentedChatRows(events)).find((item): item is TurnWorkRow => item.kind === "turn_work")!;
     render(<ChatTranscriptRow row={turn} agentIsWorking={false} isSubmitting={false} onApprovalSubmit={() => undefined} onLoadDetail={load} />);
     expect(load).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /Worked · 1 step/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
     expect(await screen.findByText("Full narration")).toBeInTheDocument();
     expect(screen.queryByText("Narration preview")).toBeNull();
   });

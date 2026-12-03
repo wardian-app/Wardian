@@ -7,6 +7,21 @@ import { coldSourcePreviewIdentityFixture, previewIdentityFixture } from "../fix
 import { qualifiedChatPreviewBridge, sourceLegacyBridgeCoversWindow } from "../../src/features/chat/chatPreviewIdentity";
 import { installWorkbenchIpcMock, makeWorkbenchDocument, makeWorkbenchSurface } from "../fixtures/workbenchIpcMock";
 
+function workList(turn: Locator) {
+  return turn.getByTestId("chat-turn-work").locator(".overflow-auto").first();
+}
+
+function listPosition(list: Locator) {
+  return list.evaluate(async (element) => {
+    // Observe the reader's final position after scroll events and ResizeObserver callbacks.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    return {
+      top: element.scrollTop, height: element.clientHeight, contentHeight: element.scrollHeight,
+      remaining: element.scrollHeight - element.clientHeight - element.scrollTop,
+    };
+  });
+}
+
 // Synthetic fixtures only: actual desktop and Remote components, not native/provider acquisition.
 for (const surface of ["desktop", "mobile"] as const) {
   test(`${surface} committed turn keeps output inside its step`, async ({ page }) => {
@@ -58,7 +73,12 @@ for (const surface of ["desktop", "mobile"] as const) {
     const turn = page.getByTestId("chat-committed-turn");
     await expect(turn).toBeVisible({ timeout: 15_000 });
     await expect(turn.getByText("All 42 tests passed.")).toBeVisible();
-    await expect(turn.getByRole("button", { name: "Show output" })).toHaveCount(0);
+    const header = turn.getByRole("button", { name: "Worked for 12s", exact: true });
+    const read = turn.getByRole("button", { name: "Output for Read sample.json", exact: true });
+    const requests = () => surface === "desktop"
+      ? page.evaluate(() => (window as unknown as { stepRequests: string[] }).stepRequests) : detailRequests;
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await expect(read).toHaveCount(0);
     const capture = async (state: string) => {
       const directory = process.env.WARDIAN_COMMITTED_TURN_SCREENSHOT_DIR;
       if (!directory) return;
@@ -66,18 +86,37 @@ for (const surface of ["desktop", "mobile"] as const) {
       await page.screenshot({ path: path.join(directory, `${surface}-${state}.png`), animations: "disabled" });
     };
     await capture("collapsed");
-    await turn.getByRole("button", { name: /Worked.*2 steps/ }).click();
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "true");
     await expect(turn.getByText(/The configuration looks consistent/)).toBeVisible();
     const narrationColor = await turn.getByText(/The configuration looks consistent/).evaluate((element) => getComputedStyle(element).color);
     const answerColor = await turn.getByText("All 42 tests passed.").evaluate((element) => getComputedStyle(element).color);
     expect(narrationColor).not.toBe(answerColor);
-    await turn.getByRole("button", { name: "Show output", exact: true }).first().click();
+    await expect(read).toHaveAttribute("aria-expanded", "false");
+    expect(await requests()).toEqual([]);
+    await read.click();
+    await expect(read).toHaveAttribute("aria-expanded", "true");
     await expect(turn.getByText(/"valid": true/)).toBeVisible();
     await expect(turn.getByText("3 checks")).toBeVisible();
-    const requests = surface === "desktop" ? await page.evaluate(() => (window as unknown as { stepRequests: string[] }).stepRequests) : detailRequests;
-    expect(requests).toEqual(["step:read"]);
+    expect(await requests()).toEqual(["step:read"]);
     expect(await turn.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     await capture("detail");
+
+    const list = workList(turn);
+    const position = () => listPosition(list);
+    const width = page.viewportSize()!.width;
+    await page.setViewportSize({ width, height: 300 });
+    await expect.poll(async () => (await position()).height).toBe(150);
+    await list.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await expect.poll(async () => (await position()).remaining).toBeLessThanOrEqual(1);
+    expect((await position()).top).toBeGreaterThan(20);
+    await page.setViewportSize({ width, height: 240 });
+    await expect.poll(position).toMatchObject({ height: 120, remaining: 0 });
+    await list.evaluate((element) => { element.scrollTop = 10; });
+    await expect.poll(async () => (await position()).top).toBe(10);
+    await page.setViewportSize({ width, height: 200 });
+    await expect.poll(position).toMatchObject({ height: 100, top: 10 });
+    expect((await position()).remaining).toBeGreaterThan(20);
   });
 }
 
@@ -257,55 +296,70 @@ for (const surface of ["desktop", "remote"] as const) {
       return relativeTop(anchor);
     };
     const turn = page.getByTestId("chat-committed-turn");
-    const legacy = page.getByTestId("chat-work-group");
-    // The legacy work sits inside the turn's collapsed work summary until opened.
+    const legacy = page.getByTestId("chat-turn-work-summary");
     await page.getByTestId("chat-turn-work-summary").getByRole("button").first().click({ timeout: 15_000 });
     await expect(legacy).toBeVisible({ timeout: 15_000 });
     await expect(turn).toHaveCount(0);
-    await legacy.getByTitle("Show all work").click();
-    const legacyKeys = JSON.parse(await legacy.locator("[data-chat-anchor-keys]").getAttribute("data-chat-anchor-keys") ?? "[]") as string[];
+    await expect(legacy).toHaveAttribute("data-expanded", "true");
+    const legacyKeys = JSON.parse(await legacy.locator("button[data-chat-anchor-keys]").getAttribute("data-chat-anchor-keys") ?? "[]") as string[];
     expect(legacyKeys.length).toBeGreaterThan(0);
-    const initialAnchor = await pinToViewportTop(legacy.locator("[data-chat-anchor-keys]"));
+    const initialAnchor = await pinToViewportTop(legacy.locator("button[data-chat-anchor-keys]"));
     await capture("legacy");
     await advance("bridge");
     await expect(turn).toBeVisible({ timeout: 15_000 });
     await expect(legacy).toHaveCount(0);
     const shared = await turn.elementHandle();
-    await expect(turn.getByRole("button", { name: /Working.*In progress/ })).toHaveAttribute("aria-expanded", "true");
+    await expect(turn.getByRole("button", { name: /^Working for 12s Run focused tests$/ })).toHaveAttribute("aria-expanded", "true");
     await expect.poll(async () => Math.abs(await relativeTop(turn.locator("button[data-chat-anchor-keys]")) - initialAnchor)).toBeLessThanOrEqual(2);
     const bridgeAnchor = await relativeTop(turn.locator("button[data-chat-anchor-keys]"));
-    await expect(turn.getByText("Provisional · history is updating")).toBeVisible();
+    await expect(turn.getByText("Provisional · history is updating")).toHaveCount(0);
     const sharedKeys = JSON.parse(await turn.locator("button[data-chat-anchor-keys]").getAttribute("data-chat-anchor-keys") ?? "[]") as string[];
     expect(sharedKeys).toEqual(expect.arrayContaining(legacyKeys));
     const promptId = pages.legacy.events.find((event) => event.role === "user")!.id;
     await expect(turn.locator("[data-chat-anchor-key]").first()).toHaveAttribute("data-chat-anchor-key", promptId);
-    await expect(turn.getByRole("button", { name: "Show output", exact: true })).toHaveCount(0);
+    await expect(turn.getByRole("button", { name: /^Output for / })).toHaveCount(0);
     await expect(turn.getByText(/4 steps/)).toHaveCount(0);
     await expect(turn.getByText("All 42 tests passed.")).toHaveCount(0);
     await capture("bridge");
+
+    const viewport = page.viewportSize()!;
+    await page.setViewportSize({ ...viewport, height: 160 });
+    const list = workList(turn);
+    await expect.poll(async () => (await listPosition(list)).height).toBe(80);
+    const follow = surface === "desktop";
+    await list.evaluate((element, follow) => { element.scrollTop = follow ? element.scrollHeight : 5; }, follow);
+    const initial = await listPosition(list);
+    expect(initial.contentHeight - initial.height).toBeGreaterThan(10);
+    if (follow) expect(initial.remaining).toBeLessThanOrEqual(1);
+    else expect(initial.top).toBe(5);
+
     await advance("running");
     await expect(turn.getByText("The focused check is still running.")).toBeVisible({ timeout: 15_000 });
     expect(await turn.evaluate((element, original) => element === original, shared)).toBe(true);
     await expect(legacy).toHaveCount(0);
-    await expect(turn.getByRole("button", { name: /Working.*In progress/ })).toHaveAttribute("aria-expanded", "true");
+    await expect(turn.getByRole("button", { name: /^Working for 12s Run focused tests$/ })).toHaveAttribute("aria-expanded", "true");
     await expect(turn.getByText("All 42 tests passed.")).toHaveCount(0);
+    await expect.poll(async () => (await listPosition(list)).contentHeight).toBeGreaterThan(initial.contentHeight);
+    if (follow) await expect.poll(async () => (await listPosition(list)).remaining).toBeLessThanOrEqual(1);
+    else expect((await listPosition(list)).top).toBe(initial.top);
+    await page.setViewportSize(viewport);
     await capture("running");
     const certifiedKeys = await turn.locator("[data-step-key]").evaluateAll((elements) => elements.map((element) => element.getAttribute("data-step-key")));
     await advance("extension");
     await page.getByTestId("chat-turn-work-summary").getByRole("button").first().click({ timeout: 15_000 });
     await expect(legacy).toBeVisible({ timeout: 15_000 });
     expect(await turn.evaluate((element, original) => element === original, shared)).toBe(true);
-    await expect(turn.getByRole("button", { name: /Incomplete.*Incomplete history/ })).toHaveAttribute("aria-expanded", "true");
-    await expect(turn.getByText("No final answer recorded")).toBeVisible();
+    await expect(turn.getByRole("button", { name: "Incomplete", exact: true })).toHaveAttribute("aria-expanded", "true");
+    await expect(turn.getByText("No final answer recorded")).toHaveCount(0);
     expect(await turn.locator("[data-step-key]").evaluateAll((elements) => elements.map((element) => element.getAttribute("data-step-key")))).toEqual(certifiedKeys);
     await expect(turn.getByText("All 42 tests passed.")).toHaveCount(0);
-    await legacy.getByTitle("Show all work").click();
-    const extensionKeys = JSON.parse(await legacy.locator("[data-chat-anchor-keys]").getAttribute("data-chat-anchor-keys") ?? "[]") as string[];
+    await expect(legacy).toHaveAttribute("data-expanded", "true");
+    const extensionKeys = JSON.parse(await legacy.locator("button[data-chat-anchor-keys]").getAttribute("data-chat-anchor-keys") ?? "[]") as string[];
     await capture("extension");
-    const extensionAnchor = await pinToViewportTop(legacy.locator("[data-chat-anchor-keys]"));
+    const extensionAnchor = await pinToViewportTop(legacy.locator("button[data-chat-anchor-keys]"));
     await advance("canonical");
     // Waiting for this shared section's final state catches fallback to a legacy Worklog.
-    await expect(turn.getByRole("button", { name: /Worked.*7 steps/ })).toHaveAttribute("aria-expanded", "true", { timeout: 15_000 });
+    await expect(turn.getByRole("button", { name: "Worked for 12s", exact: true })).toHaveAttribute("aria-expanded", "true", { timeout: 15_000 });
     await expect.poll(async () => Math.abs(await relativeTop(turn.locator("button[data-chat-anchor-keys]")) - extensionAnchor)).toBeLessThanOrEqual(2);
     const canonicalAnchor = await relativeTop(turn.locator("button[data-chat-anchor-keys]"));
     await expect(turn.getByText("All 42 tests passed.")).toBeVisible();
@@ -315,6 +369,7 @@ for (const surface of ["desktop", "remote"] as const) {
     await expect(turn.locator("[data-chat-anchor-key]").first()).toHaveAttribute("data-chat-anchor-key", promptId);
     const provenKeys = JSON.parse(await turn.locator("button[data-chat-anchor-keys]").getAttribute("data-chat-anchor-keys") ?? "[]") as string[];
     expect(provenKeys).toEqual(expect.arrayContaining(extensionKeys));
+    await expect(turn.locator("[data-step-key]")).toHaveCount(7);
     await expect(turn.locator('[data-step-key^="item:proven-extension:"]')).toHaveCount(3);
     const observed = surface === "desktop" ? await page.evaluate(() => (window as unknown as { previewReads: typeof reads }).previewReads) : reads;
     expect(observed.some((read) => read.phase === "canonical")).toBe(true);

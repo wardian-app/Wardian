@@ -163,7 +163,7 @@ describe("AgentChatView", () => {
       await act(async () => {});
       openTurnWork();
       expect(screen.queryByTestId("chat-committed-turn")).toBeNull();
-      fireEvent.click(screen.getByTitle("Show all work"));
+      expect(screen.queryByTestId("chat-work-group")).toBeNull();
 
       const scroll = screen.getByTestId("agent-chat-scroll-region");
       Object.defineProperty(scroll, "scrollHeight", { configurable: true,
@@ -184,7 +184,7 @@ describe("AgentChatView", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       const section = screen.getByTestId("chat-committed-turn");
       expect(screen.queryByTestId("chat-work-group")).toBeNull();
-      expect(screen.getByRole("button", { name: /Working.*In progress/ })).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: /^Working for 12s Run focused tests$/ })).toHaveAttribute("aria-expanded", "true");
       const anchor = section.querySelector("[data-chat-anchor-key]");
       expect(anchor).toHaveAttribute("data-chat-anchor-key", anchorKey);
       expect(anchor?.getBoundingClientRect().top).toBe(70);
@@ -193,9 +193,9 @@ describe("AgentChatView", () => {
         current = next;
         await act(async () => { await vi.advanceTimersByTimeAsync(100); });
         expect(screen.getByTestId("chat-committed-turn")).toBe(section);
-        expect(screen.queryByTestId("chat-work-group")).toBeNull();
+        expect(screen.queryByTestId("chat-turn-work-summary")).toBeNull();
       }
-      expect(screen.getByRole("button", { name: /Worked.*4 steps/ })).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: "Worked for 12s" })).toHaveAttribute("aria-expanded", "true");
       expect(screen.getByText("All 42 tests passed.")).toBeVisible();
     } finally {
       geometry.mockRestore();
@@ -218,7 +218,7 @@ describe("AgentChatView", () => {
       await act(async () => {});
       openTurnWork();
       expect(screen.queryByTestId("chat-committed-turn")).toBeNull();
-      expect(screen.getByTestId("chat-work-group")).toBeVisible();
+      expect(screen.getByTestId("chat-turn-work-summary")).toHaveAttribute("data-expanded", "true");
 
       await poll(provisional);
       const section = screen.getByTestId("chat-committed-turn");
@@ -240,7 +240,7 @@ describe("AgentChatView", () => {
       for (const page of [...pending, replacement]) {
         await poll(page);
         expect(screen.getAllByTestId("chat-committed-turn")).toEqual([section]);
-        expect(screen.queryByTestId("chat-work-group")).toBeNull();
+        expect(screen.queryByTestId("chat-turn-work-summary")).toBeNull();
         const anchor = section.querySelector("[data-chat-anchor-key]");
         expect(anchor).toHaveAttribute("data-chat-anchor-key", anchorKey);
         expect(anchor?.getBoundingClientRect().top).toBe(70);
@@ -424,8 +424,7 @@ describe("AgentChatView", () => {
     expect(screen.queryByText("You")).not.toBeInTheDocument();
     expect(screen.queryByText("Agent")).not.toBeInTheDocument();
     expect(screen.queryByText("Assistant")).not.toBeInTheDocument();
-    expect(screen.getByText("Read test output")).toBeInTheDocument();
-    expect(screen.getByText("npm run test")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Output for Running npm run test", expanded: false }));
     expect(container.querySelector('code[data-language="shell"]')?.textContent).toContain("tests failed in AgentChatView");
     expect(invokeMock).toHaveBeenCalledWith("load_agent_chat_page", { sessionId: "agent-1", cursor: undefined, revision: undefined, detailRef: undefined, recentPreview: true, previewBackingIds: [] });
     expect(screen.queryByText("codex")).not.toBeInTheDocument();
@@ -742,7 +741,7 @@ describe("AgentChatView", () => {
     dotGlyphs.forEach((dot) => expect(dot).toHaveTextContent("."));
   });
 
-  it("keeps the subtle working indicator as the latest row when a running tool row is visible", async () => {
+  it("shows the current command in the working header while the tool runs", async () => {
     invokeMock.mockResolvedValue([
       event({
         id: "user-before-tool",
@@ -764,8 +763,8 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" status="Processing" />);
     await expandTurnWork();
 
-    expect(await screen.findByText("Run command")).toBeInTheDocument();
-    expect(screen.getByText("Working...")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Working Running npm run test", expanded: true })).toBeVisible();
+    expect(screen.queryByLabelText("agent working")).toBeNull();
   });
 
   it("hides empty running tool placeholders", async () => {
@@ -810,8 +809,8 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    expect(await screen.findByText("shell command")).toBeInTheDocument();
-    expect(screen.getByText("running")).toBeInTheDocument();
+    expect(await screen.findByText("shell_command")).toBeInTheDocument();
+    expect(screen.queryByText("running")).toBeNull();
   });
 
   it("renders approval events as warning activity", async () => {
@@ -974,35 +973,31 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    expect(await screen.findByText("Edit file")).toBeInTheDocument();
+    expect(await screen.findByText("Edited src/features/grid/AgentChatView.tsx")).toBeInTheDocument();
     expect(screen.queryByText("Work log")).not.toBeInTheDocument();
-    expect(screen.getByText("Patch applied")).toBeInTheDocument();
-    expect(screen.getAllByText("Changed files").length).toBeGreaterThan(0);
-    expect(screen.getByText(".../grid/AgentChatView.tsx")).toBeInTheDocument();
-    expect(screen.getByText(".../grid/activityBlocks.ts")).toBeInTheDocument();
+    expect(screen.getByText("Patch applied")).toBeVisible();
+    expect(screen.getByTitle("src/features/grid/activityBlocks.ts")).toBeVisible();
     expect(screen.getByText("Done.")).toBeInTheDocument();
   });
 
-  it("groups only larger adjacent work batches", async () => {
+  it("shows every step in a larger batch after one expansion", async () => {
     invokeMock.mockResolvedValue([
       event({ id: "tool-1", kind: "tool_call", title: "Read file", text: "reading", sequence: 1 }),
       event({ id: "tool-2", kind: "tool_result", title: "Read output", text: "content", sequence: 2 }),
       event({ id: "tool-3", kind: "tool_call", title: "Search files", text: "rg AgentChatView", sequence: 3 }),
-      event({ id: "tool-4", kind: "tool_result", title: "Search output", text: "matches", sequence: 4 }),
+      event({ id: "tool-4", kind: "tool_result", title: "Search output", text: "Search failed", status: "failed", sequence: 4 }),
     ]);
 
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const group = await screen.findByText("Work log");
-    const article = group.closest("article") as HTMLElement;
-    // The collapsed group keeps only a compact latest-step summary; the
-    // detailed work rail stays behind an explicit toggle.
-    expect(article).toHaveTextContent("4 events");
-    expect(article).toHaveTextContent("Search output");
-    await userEvent.click(within(article).getByRole("button", { name: "Show all" }));
-    expect(article).toHaveTextContent("4 events");
-    expect(within(article).getByText("Read file")).toBeInTheDocument();
+    const list = screen.getByTestId("chat-turn-work-summary");
+    expect(within(list).getByRole("button", { name: "Worked 1 failed step", expanded: true })).toBeVisible();
+    expect(within(list).queryByTestId("chat-work-group")).toBeNull();
+    expect(Array.from(list.querySelectorAll("[data-step-key]"), (step) => step.getAttribute("data-step-key")))
+      .toEqual(["tool-1", "tool-2", "tool-3", "tool-4"]);
+    expect(within(list).getByText("Read file")).toBeVisible();
+    expect(within(list).getByText("Search output")).toBeVisible();
   });
 
   it("shows a single exec command as a compact row by default", async () => {
@@ -1021,8 +1016,8 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const summary = await screen.findByTestId("chat-tool-call-summary");
-    expect(summary).toHaveTextContent("$ npm test -- chat");
+    const summary = await screen.findByText("Ran npm test -- chat");
+    expect(summary).toBeVisible();
     expect(summary).not.toHaveTextContent("exec command begin");
     expect(summary).not.toHaveTextContent("No activity content");
   });
@@ -1070,13 +1065,11 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const group = await screen.findByText("Work log");
-    const article = group.closest("article") as HTMLElement;
-    await userEvent.click(within(article).getByRole("button", { name: "Show all" }));
+    const article = screen.getByTestId("chat-turn-work-summary");
 
-    expect(within(article).getByText("Get-ChildItem src/features/grid")).toBeInTheDocument();
-    expect(within(article).getByText("cargo test -p Wardian commands::terminal::tests")).toBeInTheDocument();
-    expect(within(article).getByText("npm run test -- src/features/grid/AgentChatView.test.tsx")).toBeInTheDocument();
+    expect(within(article).getByText("Ran Get-ChildItem src/features/grid")).toBeInTheDocument();
+    expect(within(article).getByText("Ran cargo test -p Wardian commands::terminal::tests")).toBeInTheDocument();
+    expect(within(article).getByText("Ran npm run test -- src/features/grid/AgentChatView.test.tsx")).toBeInTheDocument();
     expect(within(article).queryAllByText("running")).toHaveLength(0);
   });
 
@@ -1093,16 +1086,12 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const group = await screen.findByText("Work log");
-    const article = group.closest("article") as HTMLElement;
+    const article = screen.getByTestId("chat-turn-work-summary");
 
-    expect(article).toHaveTextContent("4 events");
-    expect(article).toHaveTextContent("Output");
-    await userEvent.click(within(article).getByRole("button", { name: "Show all" }));
 
-    expect(within(article).getByText("git status --short --branch")).toBeInTheDocument();
-    expect(within(article).getByText("git log -1 --oneline --decorate")).toBeInTheDocument();
-    expect(within(article).getByText("npm run docs:build")).toBeInTheDocument();
+    expect(within(article).getByText("Ran git status --short --branch")).toBeInTheDocument();
+    expect(within(article).getByText("Ran git log -1 --oneline --decorate")).toBeInTheDocument();
+    expect(within(article).getByText("Ran npm run docs:build")).toBeInTheDocument();
     expect(within(article).queryAllByText("Tool result")).toHaveLength(0);
     expect(within(article).queryAllByText("Exit code: 0")).toHaveLength(0);
   });
@@ -1131,7 +1120,7 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const activityArticle = (await screen.findByText("git status --short --branch")).closest("article") as HTMLElement;
+    const activityArticle = screen.getByRole("button", { name: "Output for Ran git status --short --branch" });
     fireEvent.contextMenu(activityArticle);
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy activity output" }));
 
@@ -1171,6 +1160,8 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
+    fireEvent.click(screen.getByRole("button", { name: "Output for apply_patch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Output for todowrite" }));
     const diffPanel = await screen.findByTestId("tool-diff-panel");
     expect(diffPanel).toHaveTextContent("1 file");
     // Scoped to the panel: the turn change card reports the same counts for the
@@ -1206,6 +1197,7 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
+    fireEvent.click(screen.getByRole("button", { name: "Output for Edited src/features/grid/workLogPresentation.ts" }));
     const panel = await screen.findByTestId("tool-structured-edit");
     expect(panel).toHaveTextContent("Before/after");
     expect(panel).toHaveTextContent("+1");
@@ -1409,6 +1401,7 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
+    fireEvent.click(screen.getByRole("button", { name: "Output for Edited docs/specs/new-spec.md" }));
     const panel = await screen.findByTestId("tool-structured-edit");
     expect(panel).toHaveTextContent("New contents");
     expect(panel).toHaveTextContent("+3");
@@ -1443,6 +1436,7 @@ describe("AgentChatView", () => {
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
+    fireEvent.click(screen.getByRole("button", { name: "Output for apply_patch" }));
     const panel = await screen.findByTestId("tool-diff-panel");
     expect(panel).toHaveTextContent("2 files");
     expect(within(panel).getByText("+2")).toBeInTheDocument();
@@ -1492,9 +1486,12 @@ Visible second line`, exit_code: 0 });
     const scroll = screen.getByTestId("agent-chat-scroll-region");
     const workRow = scroll.querySelector<HTMLElement>('[data-chat-row-key="turn-work:visible-two"]')!;
     const answer = scroll.querySelector<HTMLElement>('[data-chat-row-key="answer"]')!;
-    expect(workRow).toHaveTextContent("2 steps");
+    expect(within(workRow).getByRole("button", { name: "Earlier work", expanded: false })).toBeVisible();
     expect(screen.queryByText(/Full output visible-one/)).toBeNull();
     fireEvent.click(within(workRow).getByRole("button", { name: /Earlier work/ }));
+    const firstStep = within(workRow).getAllByRole("button", { name: "Output for Output", expanded: false });
+    expect(firstStep).toHaveLength(2);
+    fireEvent.click(firstStep[0]);
     expect(await within(workRow).findByText(/Full output visible-one/)).toBeVisible();
     scroll.getBoundingClientRect = () => new DOMRect(0, 0, 300, 600);
     scroll.querySelectorAll<HTMLElement>("[data-chat-row-key], [data-chat-inner-row-key]").forEach((element, index) => {
@@ -1507,8 +1504,9 @@ Visible second line`, exit_code: 0 });
     expect(screen.getByText("Run the checks")).toBeInTheDocument();
     expect(scroll.querySelector('[data-chat-row-key="turn-work:visible-two"]')).toBe(workRow);
     expect(scroll.querySelector('[data-chat-row-key="answer"]')).toBe(answer);
-    expect(workRow).toHaveTextContent("3 steps");
-    expect(within(workRow).getByRole("button", { name: /Worked · 3 steps/ })).toHaveAttribute("aria-expanded", "true");
+    expect(within(workRow).getByRole("button", { name: "Worked" })).toHaveAttribute("aria-expanded", "true");
+    expect(within(workRow).getAllByRole("button", { name: "Output for Output" })).toHaveLength(3);
+    expect(firstStep[0]).toHaveAttribute("aria-expanded", "true");
     expect(within(workRow).getByText(/Full output visible-one/)).toBeVisible();
   });
 
@@ -1874,8 +1872,9 @@ Visible second line`, exit_code: 0 });
 
     expect(await screen.findByText("Approval required")).toBeInTheDocument();
     expect(screen.queryByText("Work log")).not.toBeInTheDocument();
-    expect(screen.getByText("Prepare command")).toBeInTheDocument();
-    expect(screen.getByText("Command result")).toBeInTheDocument();
+    expect(screen.getByText("Ran Get-ChildItem")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Output for Output", expanded: false }));
+    expect(screen.getByText("Approved output")).toBeVisible();
   });
 
   it("keeps action-required tool calls outside adjacent work groups", async () => {
@@ -1913,14 +1912,15 @@ Visible second line`, exit_code: 0 });
     // The live permission request is visible before any work is expanded.
     expect(await screen.findByText("Approval required")).toBeVisible();
     expect(screen.getByText("Do you want to proceed?")).toBeVisible();
-    expect(screen.queryByText("Prepare command")).not.toBeInTheDocument();
+    expect(screen.queryByText("Ran Get-ChildItem")).not.toBeInTheDocument();
     await expandTurnWork();
 
     expect(await screen.findByText("Approval required")).toBeInTheDocument();
     expect(screen.queryByText("Work log needs attention")).not.toBeInTheDocument();
     expect(screen.queryByText("3 events")).not.toBeInTheDocument();
-    expect(screen.getByText("Prepare command")).toBeInTheDocument();
-    expect(screen.getByText("Command result")).toBeInTheDocument();
+    expect(screen.getByText("Ran Get-ChildItem")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Output for Output", expanded: false }));
+    expect(screen.getByText("Approved output")).toBeVisible();
   });
 
   it("collapses long activity blocks by default and expands them on demand", async () => {
@@ -1938,15 +1938,11 @@ Visible second line`, exit_code: 0 });
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const block = await screen.findByText("Long terminal output");
-    const activity = block.closest("article");
-    expect(activity).not.toBeNull();
-    expect(within(activity as HTMLElement).getByText(/Output collapsed/)).toBeInTheDocument();
-    expect(within(activity as HTMLElement).queryByText("line 45")).not.toBeInTheDocument();
-
-    fireEvent.click(within(activity as HTMLElement).getByRole("button", { name: "Show output" }));
-
-    expect(within(activity as HTMLElement).getByText(/line 45/)).toBeInTheDocument();
+    const block = await screen.findByRole("button", { name: "Output for Long terminal output", expanded: false });
+    expect(screen.queryByText(/line 45/)).toBeNull();
+    fireEvent.click(block);
+    expect(block).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/line 45/)).toBeVisible();
   });
 
   it("keeps raw terminal fallback compact until expanded", async () => {
@@ -1964,14 +1960,10 @@ Visible second line`, exit_code: 0 });
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const row = await screen.findByTestId("terminal-fallback-row");
-    expect(within(row).getByText("Terminal fallback")).toBeInTheDocument();
-    expect(within(row).getByText(/Raw watch output - 47 lines/)).toBeInTheDocument();
-    expect(within(row).queryByText(/line 44/)).not.toBeInTheDocument();
-
-    fireEvent.click(within(row).getByRole("button", { name: "Show terminal" }));
-
-    expect(within(row).getByText(/line 44/)).toBeInTheDocument();
+    const output = screen.getByRole("button", { name: "Output for Terminal output", expanded: false });
+    expect(screen.queryByText(/line 44/)).toBeNull();
+    fireEvent.click(output);
+    expect(screen.getByText(/line 44/)).toBeVisible();
   });
 
   it("hides provider launch screens from the transcript", async () => {
@@ -2099,9 +2091,8 @@ Visible second line`, exit_code: 0 });
     render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    expect(await screen.findByText("Tool result")).toBeInTheDocument();
-    expect(screen.getByText("Changed files")).toBeInTheDocument();
-    expect(screen.getByText(".../grid/AgentChatView.tsx")).toBeInTheDocument();
+    expect(await screen.findByText("Output")).toBeVisible();
+    expect(screen.getByTitle("src/features/grid/AgentChatView.tsx")).toBeVisible();
   });
 
   it("shows changed-file system-viewer failures in the chat", async () => {
@@ -2228,7 +2219,7 @@ Visible second line`, exit_code: 0 });
 
     const message = await screen.findByText("Copy this message.");
     const messageArticle = message.closest("article") as HTMLElement;
-    const activityArticle = screen.getByText("Tool output").closest("article") as HTMLElement;
+    const activityArticle = screen.getByRole("button", { name: "Output for Tool output" });
 
     fireEvent.contextMenu(message);
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy message" }));
@@ -2245,7 +2236,7 @@ Visible second line`, exit_code: 0 });
     fireEvent.keyDown(activityMenu, { key: "Escape" });
     expect(screen.queryByRole("menu", { name: "Activity actions" })).not.toBeInTheDocument();
 
-    const changedFilesArticle = screen.getByText("Changed files").closest("article") as HTMLElement;
+    const changedFilesArticle = screen.getByRole("button", { name: "Output for Edited src/features/grid/AgentChatView.tsx" });
     fireEvent.contextMenu(changedFilesArticle);
     const changedFilesMenu = screen.getByRole("menu", { name: "Activity actions" });
     fireEvent.click(within(changedFilesMenu).getByRole("menuitem", { name: "Copy changed file paths" }));
@@ -2283,9 +2274,10 @@ Visible second line`, exit_code: 0 });
     const { container } = render(<AgentChatView sessionId="agent-1" />);
     await expandTurnWork();
 
-    const jsonRow = (await screen.findByText("JSON output")).closest("article") as HTMLElement;
+    const jsonOutput = screen.getByRole("button", { name: "Output for JSON output", expanded: false });
     expect(container.querySelector('[data-token="json-key"]')).toBeNull();
-    fireEvent.click(within(jsonRow).getByRole("button", { name: "Show output" }));
+    fireEvent.click(jsonOutput);
+    fireEvent.click(screen.getByRole("button", { name: "Output for Diff output", expanded: false }));
     expect(container.querySelector('[data-token="json-key"]')).not.toBeNull();
     expect(container.querySelector('[data-token="json-string"]')).not.toBeNull();
     expect(container.querySelector('[data-token="diff-add"]')).not.toBeNull();

@@ -92,35 +92,21 @@ Each card can show either:
 Chat messages and activity rows share a centered, readable transcript column that
 expands fluidly on narrow surfaces.
 
-Qualified saved Codex and Claude turns show one collapsed work summary followed
-by the final answer, in both desktop and Remote Chat. Open the summary to see
-ordered steps and muted narration, then **Show output** on a step to inspect
-its input and retained output. JSON is formatted only inside that detail.
-Long output stays in a bounded scrolling area; **Earlier output not shown**
-marks a clipped tail. Counts marked **at least** are incomplete.
+In desktop and Remote Chat, each turn shows your prompt, a muted work line,
+and the agent's answer. **Worked for 2m 14s** shows the elapsed time when
+known. A small cross and count identify steps that failed. On a running turn,
+**Working** shows the elapsed time and current action when available.
 
-Every other turn reads the same way: your message, one collapsed
-**Worked · N steps** line, then the agent's last message as the answer. Open
-that line to see the turn's steps, Work logs and muted narration in order.
-**Working** marks a turn whose latest row is still a step. **Earlier work**
-marks steps whose prompt is on an older page. Approvals stay visible outside
-the summary.
+Open the work line to read the steps and narration in order. A step with
+retained input or output has a chevron. Select the row to read its detail.
+Long output scrolls within the row, and **Earlier output not shown** marks
+a clipped tail. Approvals stay visible while work is collapsed. Reported
+file changes stay in the change card.
 
-Chat opens with the available recent messages while turn qualification runs
-later. Running agents keep the composer available before the turn view appears.
-
-Qualified running turns show **Working**. Their counts are in progress, and
-assistant narration stays inside the work summary until completion proves a
-final answer. Content awaiting saved capture is marked **Provisional** and has
-no saved-output controls. When a preview becomes qualified, Chat keeps the
-reading position and open work summary as it switches to the turn view. A turn
-interrupted without completion evidence shows **Incomplete** and retains its
-partial output. Replaced sources and privacy changes retract the old view.
-
-Codex custom `exec` calls appear as work steps even when their input is code
-rather than a shell command. Open **Show output** (or the chevron below the preview in
-legacy Work logs) on the step to inspect
-the original input alongside the tool's output.
+Chat opens with available recent messages. As saved history arrives, it
+preserves the reading position and open work. Saved-output controls become
+available when their references are verified. Replaced sources and privacy
+changes retract the old view.
 
 Chat can stay open before the first turn. Readable messages appear automatically
 as history becomes available, including when a large source record is skipped.

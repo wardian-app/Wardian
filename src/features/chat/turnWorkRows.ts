@@ -1,117 +1,115 @@
 import { useMemo, useRef } from "react";
 import type { AgentChatEvent } from "../../types";
-import type { PresentedChatRow } from "../grid/workLogPresentation";
+import { toActivityBlock } from "../grid/activityBlocks";
+import type { PresentedChatRow, PresentedWorkEntry } from "../grid/workLogPresentation";
 import type { ChatTranscriptRowModel, TurnWorkRow } from "./chatTurns";
 import { chatEventDisplayKey } from "./chatEventIdentity";
-import { isApprovalEvent, isThinkingIndicator } from "./chatPresentation";
+import { isApprovalEvent, isThinkingIndicator, stringMetadata, toolNameFromEvent, toolPresentation } from "./chatPresentation";
+import { workKind } from "./TurnWorkLog";
 
-type EventRow = Extract<PresentedChatRow, { kind: "event" }>;
+type WorkGroup = Extract<PresentedChatRow, { kind: "work_group" }>;
 
-const isEventRow = (row: ChatTranscriptRowModel): row is EventRow => row.kind === "event";
-const isPrompt = (row: ChatTranscriptRowModel) => isEventRow(row) && row.event.kind === "message" && row.event.role === "user";
-const isAssistantMessage = (row: ChatTranscriptRowModel) =>
-  isEventRow(row) && row.event.kind === "message" && row.event.role === "assistant";
-/** A turn-ending failure or cancellation notice, which must not hide behind collapsed work. */
+const isPrompt = (row: ChatTranscriptRowModel) => row.kind === "event" && row.event.kind === "message" && row.event.role === "user";
+const isAssistantMessage = (row: PresentedChatRow) =>
+  row.kind === "event" && row.event.kind === "message" && row.event.role === "assistant";
 const isEndingNotice = (event: AgentChatEvent) => event.kind === "status" && (event.status === "failed" || event.status === "cancelled");
-/** Rows a reader must see without expanding work: permission requests, ending notices and the live thinking indicator. */
-const staysVisible = (row: ChatTranscriptRowModel) => row.kind === "turn_change_summary" || row.kind === "committed_turn"
-  || row.kind === "turn_work" || (isEventRow(row) && (isApprovalEvent(row.event) || isEndingNotice(row.event) || isThinkingIndicator(row.event)));
+const isWorkContent = (row: ChatTranscriptRowModel): row is PresentedChatRow => row.kind === "work_group"
+  || (row.kind === "event" && !isApprovalEvent(row.event) && !isEndingNotice(row.event) && !isThinkingIndicator(row.event));
+const isStep = (row: PresentedChatRow) => row.kind === "work_group" || (row.event.kind !== "message" && row.event.kind !== "status");
 
-function rowEvents(row: ChatTranscriptRowModel): AgentChatEvent[] {
-  if (row.kind === "event") return [row.event, ...(row.entry?.merged_result_events ?? [])];
-  if (row.kind === "work_group") return row.entries.flatMap((entry) => [entry.primary_event, ...entry.merged_result_events]);
-  if (row.kind === "turn_work") return row.rows.flatMap(rowEvents);
-  return [];
+export interface LegacyWorkItem {
+  event: AgentChatEvent;
+  entry?: PresentedWorkEntry;
+  group?: WorkGroup;
+}
+
+/** Flatten the visible list while retaining each cohort for its original copy and viewport behavior. */
+export function turnWorkItems(rows: PresentedChatRow[]): LegacyWorkItem[] {
+  return rows.flatMap((row): LegacyWorkItem[] => row.kind === "event" ? [row]
+    : row.entries.map((entry) => ({ event: entry.primary_event, entry, group: row })));
+}
+
+export function workItemEvents({ event, entry }: LegacyWorkItem): AgentChatEvent[] {
+  return [event, ...(entry?.merged_result_events ?? [])];
 }
 
 /** Display keys of the events a row renders, for scroll anchoring and expansion memory. */
 export function turnWorkAnchorKeys(row: TurnWorkRow): string[] {
-  return rowEvents(row).map(chatEventDisplayKey);
+  return turnWorkItems(row.rows).flatMap(workItemEvents).map(chatEventDisplayKey);
 }
 
-const failed = (event: AgentChatEvent) => event.status === "failed" || (event.exit_code != null && event.exit_code !== 0);
+export const failedWorkEvent = (event: AgentChatEvent) => event.kind === "error" || event.status === "failed"
+  || (event.exit_code != null && event.exit_code !== 0);
 
-function steps(row: ChatTranscriptRowModel): { count: number; failed: number; latest: string | null } {
-  if (row.kind === "work_group") {
-    const last = row.entries[row.entries.length - 1];
-    return { count: row.entries.length,
-      failed: row.entries.filter((entry) => [entry.primary_event, ...entry.merged_result_events].some(failed)).length,
-      latest: last ? label(last.title, last.summary) : null };
+/** Use invocation fields for a concise label; result text and serialized payloads belong in output. */
+export function describeWorkItem({ event, entry }: LegacyWorkItem, live = false): TurnWorkRow["latest_step"] {
+  const name = toolNameFromEvent(event) ?? event.title ?? "";
+  const presentation = toolPresentation(event, entry?.block ?? toActivityBlock(event));
+  const category = presentation.kind === "diff" ? "edit" : presentation.kind === "file" ? "read" : presentation.kind;
+  const kind = workKind(category, name);
+  const input = event.metadata.tool_input;
+  const fields = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
+  const path = event.path || stringMetadata(fields, "file_path") || stringMetadata(fields, "path") || stringMetadata(event.metadata, "file_path");
+  const command = event.command || stringMetadata(fields, "command");
+  const active = live && !entry?.merged_result_events.length && event.exit_code == null
+    && (event.status === "running" || event.status === "processing");
+  const description = stringMetadata(fields, "description") ?? stringMetadata(event.metadata, "description");
+  let label = entry?.title ?? presentation.title;
+  if (description) label = description;
+  else if (kind === "command" && command) label = `${active ? "Running" : "Ran"} ${command}`;
+  else if (kind === "read" && path) label = `${active ? "Reading" : "Read"} ${path}`;
+  else if (kind === "edit" && path) label = `${active ? "Editing" : "Edited"} ${path}`;
+  else if (kind === "search" || kind === "web") {
+    const query = stringMetadata(fields, "query") || stringMetadata(fields, "pattern");
+    const url = stringMetadata(fields, "url");
+    if (query) label = `${active ? "Searching" : "Searched"} for ${query}`;
+    else if (url) label = `${active ? "Opening" : "Opened"} ${url}`;
   }
-  if (row.kind !== "event" || row.event.kind === "message" || row.event.kind === "status") return { count: 0, failed: 0, latest: null };
-  const events = rowEvents(row);
-  return { count: 1, failed: events.some(failed) ? 1 : 0,
-    latest: row.entry ? label(row.entry.title, row.entry.summary) : label(row.event.title ?? row.event.kind, row.event.command ?? "") };
+  const line = label.trim().split(/\r?\n/, 1)[0].trim();
+  return { kind, label: /^[[{]/.test(line) || !line ? "Tool activity" : line.length > 100 ? line.slice(0, 99) + "…" : line };
 }
 
-function label(title: string, summary: string): string {
-  const detail = summary.split("\n").find((line) => line.trim())?.trim() ?? "";
-  return detail && detail !== title ? `${title} · ${detail}` : title;
-}
-
-/**
- * Collapse each turn's work into one summary row: the prompt, a single
- * "Worked · N steps" line, then the answer. A turn is the span between user
- * messages, the same boundary the change summary uses. The answer is the last
- * assistant message when no work follows it; otherwise the turn is still
- * working and everything after the prompt is work.
- */
+/** Collapse work between prompts. An assistant message after the last step is the visible answer. */
 export function withCollapsedTurnWork(rows: ChatTranscriptRowModel[], options: { has_older_events?: boolean } = {}): ChatTranscriptRowModel[] {
   const result: ChatTranscriptRowModel[] = [];
   let segment: ChatTranscriptRowModel[] = [];
-  let opened = false;
-  let promptKey: string | null = null;
+  let prompt: AgentChatEvent | null = null;
   const flush = () => {
-    if (segment.length === 0) return;
-    const content = segment.filter((row) => !staysVisible(row));
-    // The answer is the last assistant message with no step after it; trailing
-    // status rows carry no steps and do not disqualify it.
-    let lastStep = -1;
-    content.forEach((row, index) => { if (steps(row).count > 0) lastStep = index; });
-    let answer: ChatTranscriptRowModel | null = null;
-    for (let index = content.length - 1; index > lastStep; index -= 1) {
-      if (isAssistantMessage(content[index])) { answer = content[index]; break; }
-    }
-    const work = content.filter((row) => row !== answer);
-    const tally = work.map(steps);
-    const stepCount = tally.reduce((total, step) => total + step.count, 0);
-    if (stepCount === 0) {
+    const content = segment.filter(isWorkContent);
+    const reversed = content.slice().reverse();
+    const lastStep = reversed.findIndex(isStep);
+    if (lastStep === -1) {
       result.push(...segment);
     } else {
-      // Keyed by the turn's prompt, which stays put as older steps load and new
-      // ones arrive; a turn whose prompt is off-page uses its latest step.
-      const lastEvents = rowEvents(work[work.length - 1]);
-      const id = promptKey ?? (lastEvents.length ? chatEventDisplayKey(lastEvents[lastEvents.length - 1]) : String(result.length));
-      const workRow: TurnWorkRow = { kind: "turn_work", id: `turn-work:${id}`,
-        rows: work, step_count: stepCount, failed_step_count: tally.reduce((total, step) => total + step.failed, 0),
-        latest_step: tally.map((step) => step.latest).filter((value): value is string => value !== null).pop() ?? null,
-        answered: answer !== null, leading: !opened && options.has_older_events === true, trailing: false };
-      let placed = false;
+      const answer = reversed.slice(0, lastStep).find(isAssistantMessage);
+      const work = content.filter((row) => row !== answer);
+      const items = turnWorkItems(work);
+      const events = items.flatMap(workItemEvents);
+      const steps = items.filter(({ event }) => event.kind !== "message" && event.kind !== "status");
+      const id = chatEventDisplayKey(prompt ?? events[events.length - 1]);
+      const times = [prompt, ...events, answer?.kind === "event" ? answer.event : null]
+        .map((event) => Date.parse(event?.created_at ?? "")).filter(Number.isFinite);
+      const leading = !prompt && options.has_older_events === true;
+      const workRow: TurnWorkRow = { kind: "turn_work", id: `turn-work:${id}`, rows: work,
+        step_count: steps.length, failed_step_count: steps.filter((item) => workItemEvents(item).some(failedWorkEvent)).length,
+        latest_step: describeWorkItem(steps[steps.length - 1], true),
+        started_at: !leading && times.length ? new Date(Math.min(...times)).toISOString() : null,
+        duration_ms: !leading && times.length > 1 ? Math.max(...times) - Math.min(...times) : null,
+        answered: Boolean(answer), leading, trailing: false };
+      const members = new Set<ChatTranscriptRowModel>(work);
       for (const row of segment) {
-        if (work.includes(row)) {
-          if (!placed) { result.push(workRow); placed = true; }
-        } else {
-          result.push(row);
-        }
+        if (row === work[0]) result.push(workRow);
+        else if (!members.has(row)) result.push(row);
       }
     }
     segment = [];
   };
   for (const row of rows) {
-    if (isPrompt(row)) {
+    if (isPrompt(row) || row.kind === "committed_turn") {
       flush();
       result.push(row);
-      opened = true;
-      promptKey = chatEventDisplayKey((row as EventRow).event);
-      continue;
-    }
-    if (row.kind === "committed_turn") {
-      flush();
-      result.push(row);
-      promptKey = null;
-      continue;
-    }
-    segment.push(row);
+      prompt = row.kind === "event" ? row.event : null;
+    } else segment.push(row);
   }
   flush();
   return result;
@@ -121,11 +119,12 @@ export function withCollapsedTurnWork(rows: ChatTranscriptRowModel[], options: {
 export function markTrailingTurnWork(rows: ChatTranscriptRowModel[]): ChatTranscriptRowModel[] {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index];
-    if (isPrompt(row) || row.kind === "committed_turn") return rows;
+    if (isPrompt(row) || row.kind === "committed_turn" || (row.kind === "event" && isEndingNotice(row.event))) return rows;
     if (row.kind === "turn_work") {
       const next = rows.slice();
       next[index] = { ...row, trailing: true };
-      return next;
+      return row.answered ? next : next.filter((item, position) =>
+        position <= index || item.kind !== "event" || !isThinkingIndicator(item.event));
     }
   }
   return rows;

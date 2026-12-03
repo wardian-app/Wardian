@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentChatEvent } from "../../types";
 import { derivePresentedChatRows } from "../grid/workLogPresentation";
 import type { ChatTranscriptRowModel, TurnWorkRow } from "./chatTurns";
-import { markTrailingTurnWork, useStableTurnWorkIds, withCollapsedTurnWork } from "./turnWorkRows";
+import { describeWorkItem, markTrailingTurnWork, turnWorkAnchorKeys, useStableTurnWorkIds, withCollapsedTurnWork } from "./turnWorkRows";
 
 let sequence = 0;
 function event(fields: Partial<AgentChatEvent> & Pick<AgentChatEvent, "id" | "kind">): AgentChatEvent {
@@ -31,7 +31,38 @@ describe("withCollapsedTurnWork", () => {
   it("treats a turn whose last row is a step as still working, with no answer", () => {
     const result = rows([prompt("p1"), say("n1"), run("s1")]);
     expect(shape(result)).toEqual(["p1", "turn_work"]);
-    expect(work(result)[0]).toMatchObject({ answered: false, trailing: true, latest_step: "Bash · echo s1" });
+    expect(work(result)[0]).toMatchObject({ answered: false, trailing: true, latest_step: { kind: "command", label: "Ran echo s1" } });
+  });
+
+  it("replaces the synthetic thinking indicator only when the trailing work owns it", () => {
+    const thinking = event({ id: "thinking", kind: "status", metadata: { chat_thinking_indicator: true } });
+    expect(shape(rows([prompt("p"), run("s"), thinking]))).toEqual(["p", "turn_work"]);
+    expect(shape(rows([prompt("p"), thinking]))).toEqual(["p", "thinking"]);
+    expect(shape(rows([run("s"), say("answer"), thinking]))).toEqual(["turn_work", "answer", "thinking"]);
+    expect(shape(rows([run("s"), prompt("next"), thinking]))).toEqual(["turn_work", "next", "thinking"]);
+    expect(work(rows([run("s"), event({ id: "stop", kind: "status", status: "cancelled" })]))[0].trailing).toBe(false);
+  });
+
+  it("measures known turn timestamps and keeps paired result display anchors", () => {
+    const call = run("call", { turn_id: "one" });
+    const result = event({ id: "result", kind: "tool_result", turn_id: "one", exit_code: 1,
+      metadata: { chat_display_key: "physical-result" } });
+    const timed = rows([{ ...prompt("p"), created_at: "2026-01-01T12:00:00Z" }, call, result,
+      { ...say("answer"), created_at: "2026-01-01T12:02:14Z" }]);
+    expect(work(timed)[0]).toMatchObject({ duration_ms: 134000, started_at: "2026-01-01T12:00:00.000Z", failed_step_count: 1 });
+    expect(turnWorkAnchorKeys(work(timed)[0])).toEqual(["call", "physical-result"]);
+    expect(work(rows([call]))[0].duration_ms).toBeNull();
+  });
+
+  it.each([
+    ["Read", { file_path: "src/app.ts" }, "read", "Read src/app.ts"],
+    ["Edit", { file_path: "src/app.ts" }, "edit", "Edited src/app.ts"],
+    ["Grep", { pattern: "call_id" }, "search", "Searched for call_id"],
+    ["WebFetch", { url: "https://example.org" }, "web", "Opened https://example.org"],
+    ["Agent", { description: "Check coverage" }, "agent", "Check coverage"],
+  ] as const)("describes %s from the invocation without exposing output", (name, input, kind, label) => {
+    const item = run("s", { command: null, title: name, text: '{"large":"result"}', metadata: { tool_input: input } });
+    expect(describeWorkItem({ event: item })).toEqual({ kind, label });
   });
 
   it("keeps approvals outside the collapsed work", () => {

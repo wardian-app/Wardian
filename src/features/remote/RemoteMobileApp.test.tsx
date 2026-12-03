@@ -2031,12 +2031,16 @@ Visible second line` : `Message ${i + 1}`,
     await screen.findByText("Message 45");
     const workRow = document.querySelector<HTMLElement>('[data-chat-row-key="turn-work:row-44"]')!;
     const answer = document.querySelector<HTMLElement>('[data-chat-row-key="row-45"]')!;
-    expect(workRow).toHaveTextContent("Earlier work · 2 steps");
+    expect(within(workRow).getByRole("button", { name: "Earlier work", expanded: false })).toBeVisible();
     expect(screen.queryByText(/Full output 6/)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Load older transcript" }));
-    await waitFor(() => expect(workRow).toHaveTextContent("Worked · 3 steps"));
+    const header = await within(workRow).findByRole("button", { name: "Worked", expanded: false });
+    expect(header).toBeVisible();
     expect(document.querySelector('[data-chat-row-key="turn-work:row-44"]')).toBe(workRow);
     expect(document.querySelector('[data-chat-row-key="row-45"]')).toBe(answer);
+    await userEvent.click(header);
+    expect(Array.from(workRow.querySelectorAll("[data-step-key]"), (step) => step.getAttribute("data-step-key")))
+      .toEqual(["row-5", "row-6", "row-7"]);
   });
 
   it("loads older remote chat pages from the latest transcript window", async () => {
@@ -2107,16 +2111,16 @@ Visible second line` : `Message ${i + 1}`,
     await userEvent.click(await screen.findByRole("button", { name: "Chat" }));
     await expandTurnWork();
 
-    const row = await screen.findByTestId("terminal-fallback-row");
-    expect(row).toHaveTextContent("terminal line 1");
-    expect(row).not.toHaveTextContent("terminal line 45");
+    const row = screen.getByRole("button", { name: "Output for Terminal output", expanded: false });
+    expect(screen.queryByText(/terminal line 45/)).toBeNull();
 
     fireEvent.contextMenu(row);
     await userEvent.click(screen.getByRole("menuitem", { name: "Copy terminal output" }));
     await waitFor(() => expect(clipboardWriteTextMock).toHaveBeenCalledWith(terminalOutput));
 
-    await userEvent.click(within(row).getByRole("button", { name: "Show terminal" }));
-    expect(row).toHaveTextContent("terminal line 45");
+    await userEvent.click(row);
+    expect(screen.getByText(/terminal line 1\b/)).toBeVisible();
+    expect(screen.getByText(/terminal line 45/)).toBeVisible();
   });
 
   it("hides remote provider launch screens from the chat transcript", async () => {
@@ -2315,19 +2319,16 @@ Visible second line` : `Message ${i + 1}`,
     await userEvent.click(await screen.findByRole("button", { name: "Chat" }));
     await expandTurnWork();
 
-    const group = await screen.findByText("Work log");
-    const article = group.closest("article") as HTMLElement;
+    const article = screen.getByTestId("chat-turn-work-summary");
 
-    expect(article).toHaveTextContent("4 events");
-    expect(article).toHaveTextContent("npm run test -- src/features/grid/AgentChatView.test.tsx");
-    await userEvent.click(within(article).getByRole("button", { name: "Show all" }));
+    expect(within(article).queryByTestId("chat-work-group")).toBeNull();
 
     expect(article).toHaveTextContent("Get-ChildItem src/features/grid");
     expect(article).toHaveTextContent("cargo test -p Wardian commands::terminal::tests");
     expect(article).toHaveTextContent("npm run test -- src/features/grid/AgentChatView.test.tsx");
     expect(article).not.toHaveTextContent("running");
 
-    fireEvent.contextMenu(within(article).getByRole("button", { name: /4 events/ }));
+    fireEvent.contextMenu(within(article).getByText("Running Get-ChildItem src/features/grid"));
     await userEvent.click(screen.getByRole("menuitem", { name: "Copy work log" }));
     await waitFor(() => {
       expect(clipboardWriteTextMock).toHaveBeenCalledWith(expect.stringContaining("Get-ChildItem src/features/grid"));
@@ -2377,11 +2378,12 @@ Visible second line` : `Message ${i + 1}`,
     await userEvent.click(await screen.findByRole("button", { name: "Chat" }));
     await expandTurnWork();
 
-    const summary = await screen.findByTestId("chat-tool-call-summary");
-    expect(summary).toHaveTextContent("$ npm test -- chat");
+    const work = screen.getByTestId("chat-turn-work-summary");
+    const step = work.querySelector<HTMLElement>('[data-step-key]')!;
+    expect(within(step).getByText("Running npm test -- chat")).toBeVisible();
     expect(screen.queryByText("exec starting")).not.toBeInTheDocument();
     expect(screen.queryByText("exec running")).not.toBeInTheDocument();
-    expect(screen.getAllByTestId("chat-tool-call-summary")).toHaveLength(1);
+    expect(work.querySelectorAll("[data-chat-inner-row-key]")).toHaveLength(1);
   });
 
   it("renders remote diff and todo tool activity with desktop-style structure", async () => {
@@ -2434,6 +2436,8 @@ Visible second line` : `Message ${i + 1}`,
     await userEvent.click(await screen.findByRole("button", { name: "Chat" }));
     await expandTurnWork();
 
+    fireEvent.click(screen.getByRole("button", { name: "Output for Output" }));
+    fireEvent.click(screen.getByRole("button", { name: "Output for todowrite" }));
     expect(await screen.findByTestId("tool-diff-panel")).toHaveTextContent("1 file");
     expect(screen.getByTestId("tool-diff-panel")).toHaveTextContent("+1");
     expect(screen.getByTestId("tool-diff-panel")).toHaveTextContent("-1");
@@ -2529,12 +2533,11 @@ Visible second line` : `Message ${i + 1}`,
     await userEvent.click(await screen.findByRole("button", { name: "Chat" }));
     await expandTurnWork();
 
-    const group = (await screen.findByText("Work log")).closest("article") as HTMLElement;
-    await userEvent.click(within(group).getByRole("button", { name: "Show all" }));
-    expect(group).toHaveTextContent("Changed files");
-    expect(group).toHaveTextContent("src/remote.ts");
+    const group = screen.getByTestId("chat-turn-work-summary");
+    expect(within(screen.getByTestId("turn-change-card")).getByTitle("src/remote.ts")).toBeVisible();
 
-    fireEvent.contextMenu(within(group).getByText("Work log"));
+    expect(within(group).getByRole("button", { name: "Worked for 3s", expanded: true })).toBeVisible();
+    fireEvent.contextMenu(within(group).getByText("Ran git status --short"));
     const workLogMenu = screen.getByRole("menu", { name: "Work log actions" });
     await userEvent.click(within(workLogMenu).getByRole("menuitem", { name: "Copy changed file paths" }));
     await waitFor(() => expect(clipboardWriteTextMock).toHaveBeenCalledWith("src/remote.ts"));

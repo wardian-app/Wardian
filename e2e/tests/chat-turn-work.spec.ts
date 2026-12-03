@@ -25,7 +25,7 @@ test("opens the action menu on narration inside expanded turn work", async ({ pa
     load_result: { source: "primary", document, notice: null, durable_revision: document.revision, durable_token: "turn-fixture" } });
   await browser.goto("/", { waitUntil: "domcontentloaded" });
   const summary = browser.getByTestId("chat-turn-work-summary");
-  await summary.getByRole("button", { name: /Worked · 1 step/ }).click();
+  await summary.getByRole("button", { name: "Worked", exact: true }).click();
   const narration = summary.locator("[data-chat-action-anchor]").filter({ hasText: "I'll run the settings tests." });
   await narration.hover();
   await expect(browser.getByRole("menu")).toHaveCount(0);

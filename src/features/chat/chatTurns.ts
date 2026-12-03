@@ -4,6 +4,7 @@ import { toolPatchText } from "./chatPresentation";
 import { chatEventDisplayKey } from "./chatEventIdentity";
 import { structuredEditFromEvent } from "./structuredEdit";
 import type { CommittedTurnRow } from "./committedChatPresentation";
+import type { WorkKind } from "./TurnWorkLog";
 
 /**
  * Turn segmentation for the chat transcript.
@@ -55,16 +56,18 @@ export interface TurnChangeSummaryRow {
 
 /**
  * A turn's work (steps and narration) collapsed into one summary row, so the
- * prompt and the answer read as a conversation. The wrapped rows render
- * unchanged when it is expanded.
+ * prompt and the answer read as a conversation. Keep the original cohorts for
+ * scroll anchoring and copy actions while displaying their steps in one list.
  */
 export interface TurnWorkRow {
   kind: "turn_work";
   id: string;
-  rows: ChatTranscriptRowModel[];
+  rows: PresentedChatRow[];
   step_count: number;
   failed_step_count: number;
-  latest_step: string | null;
+  latest_step: { label: string; kind: WorkKind };
+  started_at: string | null;
+  duration_ms: number | null;
   /** An answer follows this work in the same turn. */
   answered: boolean;
   /** The turn's prompt is not loaded, so this is only its later work. */
@@ -211,15 +214,13 @@ function changesFromEvent(event: AgentChatEvent): TurnChangeFile[] {
     ];
   }
 
-  // Providers that report only a path still prove the file was touched; the
-  // card shows them without counts rather than inventing zeros.
-  return writtenPaths(event).map((path) => ({
-    path,
-    added: 0,
-    removed: 0,
-    kind: "edited" as const,
-    counts_unknown: true,
-  }));
+  // Legacy diff events can carry a path without parsable hunks. Explicit
+  // provider declarations are collected across the entire action below.
+  return isDiffEvent(event) && !writtenPaths(event).length ? changedPathsFromEvents([event]).map(reportedChange) : [];
+}
+
+function reportedChange(path: string): TurnChangeFile {
+  return { path, added: 0, removed: 0, kind: "edited", counts_unknown: true };
 }
 
 function changeSignature(file: TurnChangeFile): string {
@@ -229,8 +230,8 @@ function changeSignature(file: TurnChangeFile): string {
 /**
  * Totals the turn from its actions rather than its raw events.
  *
- * Two things would otherwise count one edit twice. An action's own results are
- * merged into it, so only the first event that proves anything contributes.
+ * An action uses the first event with diff evidence for its counts and keeps
+ * any additional file declarations from its paired results.
  * And a provider may restate the change in a separate result event — Codex
  * echoes its patch back on success — which is skipped when a preceding call
  * already claimed exactly that change.
@@ -244,18 +245,23 @@ function collectTurnChanges(actions: ChatAction[]): TurnChangeFile[] {
   const claimedByCalls = new Set<string>();
 
   actions.forEach((action) => {
+    // A result may also name files beyond those in the call's patch. Keep the
+    // distinct paths without counting a metadata echo as another edit.
+    const reported = new Set(action.flatMap(writtenPaths));
     for (const event of action) {
       const changes = changesFromEvent(event);
       if (changes.length === 0) continue;
 
       const signatures = changes.map(changeSignature);
+      changes.forEach((file) => reported.delete(file.path));
       const restatesACall = event.kind === "tool_result" && signatures.every((signature) => claimedByCalls.has(signature));
       if (!restatesACall) {
         changes.forEach((file) => mergeFile(files, file));
         if (event.kind === "tool_call") signatures.forEach((signature) => claimedByCalls.add(signature));
       }
-      return;
+      break;
     }
+    reported.forEach((path) => mergeFile(files, reportedChange(path)));
   });
 
   return [...files.values()];
@@ -267,15 +273,10 @@ function collectTurnChanges(actions: ChatAction[]): TurnChangeFile[] {
  * write signal from the provider is required first.
  */
 function writtenPaths(event: AgentChatEvent): string[] {
-  const declared = event.metadata.files_written;
-  if (Array.isArray(declared)) {
-    const paths = declared.filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-    if (paths.length > 0) return paths;
-  }
-  if (isDiffEvent(event)) {
-    return changedPathsFromEvents([event]);
-  }
-  return [];
+  return [event.metadata.files_written, event.metadata.changed_files, event.metadata.changedFiles]
+    .flatMap((field): string[] => Array.isArray(field)
+      ? field.filter((value): value is string => typeof value === "string" && Boolean(value.trim())).map((path) => path.trim())
+      : []);
 }
 
 function isDiffEvent(event: AgentChatEvent): boolean {
