@@ -150,6 +150,174 @@ async fn stop_running(state: &mut ListenerState) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    mod socket_inheritance {
+        use super::*;
+        use std::ffi::OsString;
+        use std::io;
+        use std::os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        };
+        use std::ptr::{null, null_mut};
+        use winapi::shared::winerror::WAIT_TIMEOUT;
+        use winapi::um::{
+            processthreadsapi::{
+                CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess,
+                PROCESS_INFORMATION, STARTUPINFOW,
+            },
+            synchapi::WaitForSingleObject,
+            winbase::{CREATE_NO_WINDOW, CREATE_SUSPENDED, WAIT_OBJECT_0},
+        };
+
+        const FIXTURE: &str =
+            "remote::listener::tests::socket_inheritance::isolated_rebind_fixture";
+        const FIXTURE_ARGS: [&str; 3] = ["--exact", FIXTURE, "--ignored"];
+        const FIXTURE_SUCCESS: u32 = 73;
+        const CHILD_TIMEOUT_MS: u32 = 5_000;
+
+        struct TestChild {
+            process: OwnedHandle,
+            primary_thread: OwnedHandle,
+        }
+
+        impl TestChild {
+            fn spawn(arguments: &[&str], inherit_handles: bool) -> io::Result<Self> {
+                let executable = std::env::current_exe()?;
+                let program: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
+                let mut command = OsString::from("\"");
+                command.push(executable.as_os_str());
+                command.push("\" ");
+                command.push(arguments.join(" "));
+                let mut command: Vec<_> = command.encode_wide().chain([0]).collect();
+
+                // SAFETY: These Win32 records permit zero initialization.
+                let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+                startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                let mut child: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: The strings are NUL-terminated. The command line
+                // and both Win32 records remain valid and writable for the call.
+                let created = unsafe {
+                    CreateProcessW(
+                        program.as_ptr(),
+                        command.as_mut_ptr(),
+                        null_mut(),
+                        null_mut(),
+                        i32::from(inherit_handles),
+                        CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                        null_mut(),
+                        null(),
+                        &mut startup,
+                        &mut child,
+                    )
+                };
+                if created == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: Successful creation transfers both handles.
+                unsafe {
+                    Ok(Self {
+                        process: OwnedHandle::from_raw_handle(child.hProcess.cast()),
+                        primary_thread: OwnedHandle::from_raw_handle(child.hThread.cast()),
+                    })
+                }
+            }
+
+            fn resume(&self) -> io::Result<()> {
+                // SAFETY: The owned primary thread handle has suspend access.
+                let resumed = unsafe { ResumeThread(self.primary_thread.as_raw_handle().cast()) };
+                if resumed == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+
+            fn is_alive(&self) -> bool {
+                // SAFETY: The owned process handle remains valid.
+                unsafe {
+                    WaitForSingleObject(self.process.as_raw_handle().cast(), 0) == WAIT_TIMEOUT
+                }
+            }
+
+            fn exit_code(&self) -> io::Result<u32> {
+                let process = self.process.as_raw_handle().cast();
+                let mut code = 0;
+                // SAFETY: The owned process handle and out parameter are valid.
+                unsafe {
+                    match WaitForSingleObject(process, CHILD_TIMEOUT_MS) {
+                        WAIT_OBJECT_0 if GetExitCodeProcess(process, &mut code) != 0 => Ok(code),
+                        WAIT_TIMEOUT => Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "isolated socket test",
+                        )),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                }
+            }
+        }
+
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                if self.is_alive() {
+                    // SAFETY: This test owns the child. Termination releases
+                    // the handles copied into it at creation.
+                    unsafe {
+                        let process = self.process.as_raw_handle().cast();
+                        TerminateProcess(process, 0);
+                        WaitForSingleObject(process, CHILD_TIMEOUT_MS);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn child_cannot_keep_the_gateway_port_bound_after_shutdown() {
+            // The isolated test inherits no handles from the normal test
+            // runner. Its job owns both generations if the test times out.
+            let job =
+                crate::utils::process::create_kill_on_close_job("gateway socket test").unwrap();
+            let fixture = TestChild::spawn(&FIXTURE_ARGS, false).unwrap();
+            job.assign_process(fixture.process.as_raw_handle() as isize)
+                .unwrap();
+            fixture.resume().unwrap();
+            assert_eq!(
+                fixture.exit_code().unwrap(),
+                FIXTURE_SUCCESS,
+                "isolated socket test failed or was not selected"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "invoked in isolation by child_cannot_keep_the_gateway_port_bound_after_shutdown"]
+        async fn isolated_rebind_fixture() {
+            assert!(std::env::args().skip(1).eq(FIXTURE_ARGS));
+
+            let gateway = RemoteListener::default();
+            let addr = unused_addr().await;
+            gateway
+                .configure(config(addr.port()), addr, Router::new())
+                .await
+                .unwrap();
+            // Windows copies inheritable handles at creation. The primary
+            // thread stays suspended, so it holds them without executing code.
+            let child = TestChild::spawn(&[], true).unwrap();
+            assert!(child.is_alive());
+
+            gateway.shutdown().await.unwrap();
+            let rebound = tokio::net::TcpListener::bind(addr).await;
+            assert!(child.is_alive());
+            assert!(
+                rebound.is_ok(),
+                "child retained the gateway listener: {rebound:?}"
+            );
+            drop(rebound);
+            drop(child);
+            // Libtest returns zero when a filter matches nothing. Only the
+            // isolated fixture can report that it completed these assertions.
+            std::process::exit(FIXTURE_SUCCESS as i32);
+        }
+    }
+
     fn config(port: u16) -> RemoteGatewayConfig {
         RemoteGatewayConfig {
             schema_version: 1,
