@@ -1334,25 +1334,29 @@ test("chat transcript renders the per-turn change surface", { timeout: 600_000 }
   assert.equal(edits[0].metadata.files_written[0], "src/features/chat/chatPresentation.ts");
   const write = events.find((event) => event?.metadata?.tool_name === "Write");
   assert.ok(write.metadata.tool_input.content.includes("Mock spec"));
-  const card = await visible(driver, '[data-testid="chat-committed-turn"] [data-testid="turn-change-card"]', surface);
+  assert.ok(events.some((event) => event.kind === "tool_result" && event.title === "Edit" && event.text === "applied"));
+  const card = await visible(driver, '[data-testid="turn-change-card"]', surface);
   const cardText = await card.getText();
   assert.match(cardText, /changed files?/);
   assert.match(cardText, /chatPresentation\.ts/);
   assert.doesNotMatch(cardText, /Created/);
-  const turn = await card.findElement(By.xpath('./ancestor::section[@data-testid="chat-committed-turn"][1]'));
-  const work = await visible(driver, '[data-testid="chat-turn-work"] > button', turn);
-  await work.click();
-  const edit = await turn.findElement(By.xpath('.//*[@data-step-key][.//span[normalize-space(.)="Edit"]]'));
-  const showOutput = await visible(driver, 'button[aria-expanded="false"]', edit);
-  const outputId = await showOutput.getAttribute("aria-controls");
-  assert.ok(outputId, "the committed edit must identify its output panel");
-  await showOutput.click();
-  const panel = await visible(driver, `[id="${outputId}"]`, edit);
-  await driver.wait(async () => {
-    const text = await panel.getText();
-    const input = edits[0].metadata.tool_input;
-    return text.includes(input.old_string) && text.includes(input.new_string) && text.includes("applied");
-  }, 10_000, "committed Edit output did not show its original input and result");
+
+  // Mock turns use the fallback renderer. Open the work belonging to this prompt,
+  // then its grouped Edit output through the user-facing disclosures.
+  const promptRow = await surface.findElement(By.xpath(
+    './/li[@data-chat-row-key][.//*[@data-testid="chat-user-bubble" and normalize-space(.)="Lower the work-log grouping threshold and record a spec."]]'));
+  const work = await promptRow.findElement(By.xpath('./following-sibling::li[1]//*[@data-testid="chat-turn-work-summary"]'));
+  await (await visible(driver, 'button[aria-expanded="false"]', work)).click();
+  const group = await visible(driver, '[data-testid="chat-work-group"]', work);
+  await (await visible(driver, 'button[title="Show all work"]', group)).click();
+  const edit = await group.findElement(By.xpath(
+    './/div[div[normalize-space(.)="Edit"] and div[@title="src/features/chat/chatPresentation.ts"] and button[normalize-space(.)="Show output"]]'));
+  await (await visible(driver, 'button[aria-expanded="false"]', edit)).click();
+  const panel = await visible(driver, '[data-testid="tool-structured-edit"]', edit);
+  const panelText = await panel.getText();
+  assert.match(panelText, /Before\/after/);
+  assert.ok(panelText.includes(edits[0].metadata.tool_input.old_string));
+  assert.ok(panelText.includes(edits[0].metadata.tool_input.new_string));
   evidence.live = await readObservation(driver);
   const presentations = (await readObservation(driver)).presentations;
   const preview = presentations.find((item) => item.admission);
