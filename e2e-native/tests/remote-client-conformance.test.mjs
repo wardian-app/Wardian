@@ -16,7 +16,6 @@ import { createNativeAcceptanceFixture } from "../lib/nativeAcceptanceFixture.mj
 import {
   REMOTE_CHAT_READY_TIMEOUT_MS,
   countMockTranscriptNonceEvents,
-  mockTranscriptDelta,
   sha256Bytes,
   waitForRemoteClientCondition,
 } from "../lib/remoteClientAcceptanceFixture.mjs";
@@ -949,6 +948,13 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   });
   assert.ok(sinkAgent.session_id);
 
+  const sinkIsIdle = (response) => {
+    assert.equal(response.status, 200, response.body);
+    assertClientBoundary(response, clientOrigin);
+    return JSON.parse(response.body).agents.some((agent) =>
+      agent.session_id === sinkAgent.session_id && agent.status?.toLowerCase() === "idle");
+  };
+
   await waitForRemoteClientCondition({
     timeoutMs: 10_000,
     intervalMs: 100,
@@ -958,14 +964,7 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
       signal,
       timeoutMs,
     }),
-    inspect: (response) => {
-      assert.equal(response.status, 200, response.body);
-      const currentRoster = JSON.parse(response.body);
-      const currentAgent = currentRoster.agents.find(
-        (agent) => agent.session_id === sinkAgent.session_id,
-      );
-      return { ready: currentAgent?.status?.toLowerCase() === "idle", value: currentAgent };
-    },
+    inspect: (response) => ({ ready: sinkIsIdle(response) }),
   });
 
   owned.acceptanceFixture.ready({
@@ -1094,6 +1093,16 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
     assistant_echo_count: 1,
   }, "the raw mock transcript must contain one input and one assistant echo");
   const sinkTranscriptBeforeSha256 = sha256Bytes(sinkTranscriptBeforeRestart);
+  const mockStartup = (transcript) => {
+    const endOfLine = transcript.indexOf(10);
+    if (endOfLine < 0) return null;
+    const record = JSON.parse(transcript.subarray(0, endOfLine).toString("utf8"));
+    assert.equal(record.type, "init", "a mock log must start with its provider initialization");
+    assert.equal(typeof record.timestamp, "string");
+    return record.timestamp;
+  };
+  const originalStartup = mockStartup(sinkTranscriptBeforeRestart);
+  assert.ok(originalStartup);
 
   const restart = await testSupport.restart();
   assert.equal(restart.previous_session_joined, true);
@@ -1140,19 +1149,63 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   assert.equal(restartedSinkOperation.request_id, sinkRequestId);
   assert.equal(restartedSinkOperation.idempotency_expires_at, token.idempotency_expires_at);
 
+  // Gateway health and durable operation lookup can precede provider restore.
+  // Observe the ready sink and a fresh log before retrying the same request.
+  const restartedStartup = await waitForRemoteClientCondition({
+    timeoutMs: 20_000,
+    intervalMs: 100,
+    label: "restarted sink mock agent and log",
+    request: ({ signal, timeoutMs }) => tlsRequest(tlsFixture, "/remote/client/v1/agents", {
+      headers: clientBearerHeaders(refreshedToken.access_token, clientOrigin),
+      signal,
+      timeoutMs,
+    }),
+    inspect: (response) => {
+      if (!sinkIsIdle(response)) return { ready: false };
+      let startup;
+      try {
+        startup = mockStartup(testSupport.readMockTranscript(sinkAgent.session_id));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return { ready: false };
+      }
+      return { ready: startup !== null && startup !== originalStartup, value: startup };
+    },
+  });
+
   const restartedDuplicate = await submitToSink(refreshedToken.access_token);
   assert.equal(restartedDuplicate.status, 202, restartedDuplicate.body);
   assertClientBoundary(restartedDuplicate, clientOrigin);
   assert.equal(JSON.parse(restartedDuplicate.body).operation_id, settledSinkStatus.operation_id);
 
-  const sinkTranscriptAfterRestart = testSupport.readMockTranscript(sinkAgent.session_id);
-  const sinkTranscriptAfterCounts = countMockTranscriptNonceEvents(sinkTranscriptAfterRestart, sinkText);
-  const sinkTranscriptDelta = mockTranscriptDelta(sinkTranscriptBeforeRestart, sinkTranscriptAfterRestart);
-  const sinkTranscriptDeltaCounts = countMockTranscriptNonceEvents(sinkTranscriptDelta, sinkText, {
-    allowEmpty: true,
+  const restartedSinkPage = await waitForRemoteClientCondition({
+    timeoutMs: 20_000,
+    intervalMs: 100,
+    label: "archived sink Chat after restart",
+    request: ({ signal, timeoutMs }) => tlsRequest(tlsFixture, sinkChatPath, {
+      headers: clientBearerHeaders(refreshedToken.access_token, clientOrigin),
+      signal,
+      timeoutMs,
+    }),
+    inspect: (response) => {
+      assertClientBoundary(response, clientOrigin);
+      const page = JSON.parse(response.body);
+      if (response.status === 503 && page.error === "service_unavailable") return { ready: false };
+      assert.equal(response.status, 200, response.body);
+      assert.equal(page.session_id, sinkAgent.session_id);
+      return { ready: page.progress === "ready", value: page };
+    },
   });
-  assert.deepEqual(sinkTranscriptAfterCounts, sinkTranscriptBeforeCounts);
-  assert.deepEqual(sinkTranscriptDeltaCounts, {
+  assert.equal(
+    restartedSinkPage.events.filter((event) => event.role === "user" && event.text === sinkText).length,
+    1,
+    "the archive must retain the original sink message across restart",
+  );
+
+  const sinkTranscriptAfterRestart = testSupport.readMockTranscript(sinkAgent.session_id);
+  assert.equal(mockStartup(sinkTranscriptAfterRestart), restartedStartup);
+  const restartedTranscriptCounts = countMockTranscriptNonceEvents(sinkTranscriptAfterRestart, sinkText);
+  assert.deepEqual(restartedTranscriptCounts, {
     user_input_count: 0,
     assistant_echo_count: 0,
   }, "restart and duplicate lookup must add no provider input or assistant echo");
@@ -1161,7 +1214,7 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
     before_sha256: sinkTranscriptBeforeSha256,
     after_sha256: sha256Bytes(sinkTranscriptAfterRestart),
     before_counts: sinkTranscriptBeforeCounts,
-    restart_delta_counts: sinkTranscriptDeltaCounts,
+    restarted_log_counts: restartedTranscriptCounts,
     operation_id: restartedSinkOperation.operation_id,
   })}\n`);
 
