@@ -151,8 +151,9 @@ process.stdin.resume();
     if (probe.broker_state.owner_presentation_id !== presentationId || measurement?.visibility !== "visible") return false;
     if (measurement.width - measurement.terminalWidth > 20 ||
         measurement.height - measurement.terminalHeight > 25) return false;
+    if (!(snapshot.geometry.cols > 80 && snapshot.geometry.rows > 24)) return false;
     return { snapshot, measurement, text };
-  }, 40_000, "Restored terminal stayed suppressed, passive, or letterboxed");
+  }, 40_000, "Restored terminal did not reach visible, owned layout with PTY geometry above 80 columns and 24 rows");
   assert.ok(!restored.text.includes("LAUNCH_ENV_SUPPRESSED"));
   assert.ok(restored.snapshot.geometry.cols > 80);
   assert.ok(restored.snapshot.geometry.rows > 24);
