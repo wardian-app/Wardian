@@ -84,6 +84,11 @@ async function waitForStableRenderers(driver, presentations, expected = null) {
       const snapshot = await readTerminalDebugSnapshot(driver, presentationId);
       if (!snapshot?.renderer) return false;
       if (!snapshot.renderer.allLines?.join("\n").includes("first-paint-row-08")) return false;
+      // The first visible frame can still have the startup grid while the
+      // owner's reported resize is in flight. Mirrors keep the source grid.
+      if (snapshot.broker?.ownerPresentationId === presentationId
+        && (snapshot.renderer.cols !== snapshot.lastReportedSize?.cols
+          || snapshot.renderer.rows !== snapshot.lastReportedSize?.rows)) return false;
       snapshots[sessionId] = snapshot;
     }
     const hostState = await driver.executeScript((pairs) => pairs.map(([sessionId, presentationId]) => {
