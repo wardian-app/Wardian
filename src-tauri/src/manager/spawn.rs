@@ -5222,8 +5222,10 @@ async fn spawn_agent_inner(
                                     )
                                 {
                                     if let Ok(mut cfg) = watcher_config.lock() {
-                                        cfg.resume_session = Some(provider_session_id);
-                                        cfg.fresh_provider_session_id = None;
+                                        // This log was not present at launch. Preserve its fresh
+                                        // provenance so the archive captures its opening rows.
+                                        cfg.resume_session = Some(provider_session_id.clone());
+                                        cfg.fresh_provider_session_id = Some(provider_session_id);
                                         captured_identity = true;
                                     }
                                     *lock = Some(path);
