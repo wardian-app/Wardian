@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { By } from "selenium-webdriver";
+import { By, error as webdriverError } from "selenium-webdriver";
 
 import {
   createNativeHarness,
@@ -1088,8 +1088,6 @@ function canonicalHistoryReceipts(receipts, sessionId) {
 
 /** Real scroll/click demand only; opaque cursors are compared, never decoded. */
 async function exerciseHistory(driver, sessionId, fixture) {
-  const surface = await ownedSurface(driver, sessionId);
-  const scroll = await visible(driver, '[data-testid="agent-chat-scroll-region"]', surface);
   await driver.wait(async () => canonicalHistoryReceipts((await readObservation(driver)).receipts, sessionId)
     .some((receipt) => receipt.next),
   30_000, "normal canonical page/cursor never arrived");
@@ -1115,23 +1113,41 @@ async function exerciseHistory(driver, sessionId, fixture) {
     assert.equal(used.has(cursor), false, "opaque Older cursor repeated");
     used.add(cursor);
     const count = older.length;
+    const surface = await ownedSurface(driver, sessionId);
+    const scroll = await visible(driver, '[data-testid="agent-chat-scroll-region"]', surface);
     await driver.actions({ async: true }).scroll(0, 0, 0, -10000, scroll).perform();
-    const buttons = await surface.findElements(By.xpath('.//button[contains(., "Load older transcript")]'));
-    if (buttons.length && await buttons[0].isDisplayed()) await buttons[0].click();
+    let clicked = false;
     await driver.wait(async () => {
-      const received = canonicalHistoryReceipts((await readObservation(driver)).receipts, sessionId)
+      const pending = await readObservation(driver);
+      const received = canonicalHistoryReceipts(pending.receipts, sessionId)
         .filter((receipt) => receipt.older === true);
-      if (received.length <= count) return false;
+      if (received.length <= count) {
+        if (clicked || pending.calls.some((call) => call.session === sessionId && call.before === cursor)) return false;
+        // Wheel scrolling can start Older and replace the button before a
+        // click is needed. Retry stale handles only until the demand is seen.
+        try {
+          const root = await driver.executeScript((owner) => window.__chatAcceptance.container(owner), sessionId);
+          const [button] = await root?.findElements(By.xpath('.//button[contains(., "Load older transcript")]')) ?? [];
+          if (button && await button.isDisplayed() && await button.isEnabled()) {
+            await button.click();
+            clicked = true;
+          }
+        } catch (error) {
+          if (!(error instanceof webdriverError.StaleElementReferenceError)) throw error;
+        }
+        return false;
+      }
       // The RPC receipt precedes bounded renewal of the whole candidate.
       // Another gesture before its UI commit is the same pending demand.
-      return driver.executeScript((root, revision) => {
-        const raw = root.querySelector('[data-testid="agent-chat-scroll-region"]')
+      return driver.executeScript((owner, revision) => {
+        const root = window.__chatAcceptance.container(owner);
+        const raw = root?.querySelector('[data-testid="agent-chat-scroll-region"]')
           ?.getAttribute("data-chat-page-scope");
         const scope = raw ? JSON.parse(raw) : null;
         return scope?.revision === revision && !root.querySelector('[role="alert"]')
           && !Array.from(root.querySelectorAll("button"))
             .some((button) => button.textContent.includes("Loading older transcript"));
-      }, surface, received.at(-1).revision);
+      }, sessionId, received.at(-1).revision);
     },
     10_000, "trusted Older demand produced no normal page");
   }
@@ -1155,6 +1171,7 @@ async function exerciseHistory(driver, sessionId, fixture) {
   assert.equal(new Set(repeats.map((row) => row.turn)).size, 2);
   const long = [...rows.values()].find((row) => row.role === "assistant" && row.turn === "chat-acceptance-long");
   assert.ok(long, "independent full-body owner absent from actual pages");
+  const surface = await ownedSurface(driver, sessionId);
   const longRow = await visible(driver, `[data-chat-row-key="${long.key}"]`, surface);
   const body = await visible(driver, ".chat-message-content .chat-markdown", longRow);
   await driver.wait(async () => (await body.getText()) === fixture.longBody, 10_000,
