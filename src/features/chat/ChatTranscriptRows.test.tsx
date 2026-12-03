@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import type { AgentChatDetail, AgentChatEvent, AgentChatPage } from '../../types';
 import producerFixture from './__fixtures__/chat-row-revalidation-producer-consumer-order-r3.json';
 import { ChatTranscriptRow, WorkGroupRow } from './ChatTranscriptRows';
+import { formatApprovalInput, formatApprovalInputJson } from './ClaudePermissionApproval';
 import { ChatBodyLoading } from './chatFullText';
 import { derivePresentedChatRows } from '../grid/workLogPresentation';
 import * as workLogPresentation from '../grid/workLogPresentation';
@@ -693,4 +694,245 @@ describe('compact tool-call transcript row', () => {
     expect(screen.queryByTestId('chat-tool-call-summary')).toBeNull();
     expect(screen.getByTestId('chat-approval-notice')).toHaveTextContent('Action required');
   });
+});
+
+describe('Claude permission approval cards', () => {
+  const claudeApproval = (command: string): AgentChatEvent => ({
+    ...memoryEvent,
+    id: 'claude-permission-1',
+    provider: 'claude',
+    kind: 'approval',
+    role: null,
+    text: [
+      'Bash(gitstatus--short)',
+      'Requesting permission for: gitstatus--short',
+      'Do you want to proceed?',
+      '> 1. Yes',
+      '> 2. Yes, don\'t ask again for Bash commands',
+      '> 3. No',
+    ].join('\n'),
+    title: 'Bash',
+    status: 'action_required',
+    command,
+    language: 'shell',
+    metadata: {
+      approval_source: 'claude_permission_hook',
+      claude_tool_name: 'Bash',
+      claude_tool_kind: 'command',
+      claude_tool_input: { command },
+      claude_description: 'Check the working tree',
+      claude_approval_choices: [
+        { value: '1', label: 'Yes' },
+        { value: '2', label: 'Yes, don\'t ask again for Bash commands' },
+        { value: '3', label: 'No' },
+      ],
+    },
+  });
+
+  it('shows exact hook input and only Claude numbered choices in a compact card', async () => {
+    const user = userEvent.setup();
+    const onApprovalSubmit = vi.fn();
+    const event = claudeApproval('git status --short');
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={onApprovalSubmit}
+        row={row}
+      />,
+    );
+
+    expect(screen.getByTestId('claude-permission-approval')).toBeVisible();
+    expect(screen.getByText('Bash')).toBeVisible();
+    expect(screen.getByText('Check the working tree')).toBeVisible();
+    expect(screen.getByTestId('claude-permission-approval')).toHaveTextContent('git status --short');
+    expect(screen.getByText('Waiting for approval')).toBeVisible();
+    expect(screen.getByRole('button', { name: "Send approval response 2: Yes, don't ask again for Bash commands" })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Send approval response 3: No' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Send approval response y: Yes' })).toBeNull();
+    expect(screen.queryByText('Approval required')).toBeNull();
+    expect(screen.queryByText('Action required. Choose a response or type below.')).toBeNull();
+    expect(screen.getByText('Scroll to inspect the request')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Send approval response 2: Yes, don\'t ask again for Bash commands' }));
+    expect(onApprovalSubmit).toHaveBeenCalledExactlyOnceWith('2');
+  });
+
+  it('shows every edit argument for the same file and falls back to nested description', () => {
+    const event: AgentChatEvent = {
+      ...claudeApproval('src/main.rs'),
+      title: 'Edit',
+      command: 'src/main.rs',
+      metadata: {
+        approval_source: 'claude_permission_hook',
+        claude_tool_name: 'Edit',
+        claude_tool_kind: 'file_edit',
+        claude_tool_input: {
+          file_path: 'src/main.rs',
+          old_string: 'old function body',
+          new_string: 'new function body',
+          description: 'Replace the function body',
+        },
+        claude_description: null,
+        claude_approval_choices: [{ value: '1', label: 'Yes' }, { value: '2', label: 'No' }],
+      },
+    };
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={vi.fn()}
+        row={row}
+      />,
+    );
+
+    const card = screen.getByTestId('claude-permission-approval');
+    expect(card).toHaveTextContent('Edit');
+    expect(card).toHaveTextContent('Replace the function body');
+    expect(card).toHaveTextContent('old function body');
+    expect(card).toHaveTextContent('new function body');
+  });
+
+  it('names invisible controls and renders all bounded structured input inside a scrollable box', () => {
+    expect(formatApprovalInput({ command: 'git\tstatus\u001b\u200b' }))
+      .toContain('git%u{0009}[TAB]status%u{001B}[ESC]%u{200B}[ZERO WIDTH SPACE]');
+    const actualTab = formatApprovalInput({ command: 'git\tstatus' });
+    const literalAnnotation = formatApprovalInput({ command: 'git%u{0009}[TAB]status' });
+    expect(actualTab).toContain('git%u{0009}[TAB]status');
+    expect(literalAnnotation).toContain('git%%u{0009}[TAB]status');
+    expect(actualTab).not.toBe(literalAnnotation);
+    const formattedInput = formatApprovalInput({ command: 'git status --short' });
+    expect(formattedInput).toContain('\n  "command": "git status --short"');
+    expect(formattedInput).not.toContain('<LF>');
+
+    const long = `START${'x'.repeat(1_600)}MIDDLE${'y'.repeat(1_600)}END`;
+    const event = claudeApproval(long);
+    const serializedInput = JSON.stringify({ command: long }, null, 2);
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={vi.fn()}
+        row={row}
+      />,
+    );
+
+    const card = screen.getByTestId('claude-permission-approval');
+    expect(card.querySelector('[class*="overflow-auto"]')).toBeInTheDocument();
+    expect(card).toHaveTextContent('START');
+    expect(card).toHaveTextContent('MIDDLE');
+    expect(card).toHaveTextContent('END');
+    expect(card).not.toHaveTextContent('characters in the middle are not shown');
+    expect(card.querySelector('pre')?.textContent).toContain(serializedInput);
+  });
+
+  it('renders serialized hook input without rounding large numeric arguments', () => {
+    const serialized = '{\n  "resource_id": 9007199254740993, "fraction": 0.9999999999999999\n}';
+    expect(formatApprovalInputJson(serialized)).toBe(serialized);
+    expect(formatApprovalInputJson(JSON.stringify({ command: 'git\tstatus' }))).toContain('git%u{0009}[TAB]status');
+    expect(formatApprovalInputJson(serialized)).not.toContain('9007199254740992');
+    const event = claudeApproval('read resource');
+    event.metadata = {
+      ...event.metadata,
+      claude_tool_input: null,
+      claude_tool_input_json: serialized,
+      claude_request_inspectable: true,
+    };
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={vi.fn()}
+        row={row}
+      />,
+    );
+    expect(screen.getByTestId('claude-permission-approval').querySelector('pre')?.textContent)
+      .toContain('9007199254740993');
+  });
+
+  it('disables choices when the backend retained only a request excerpt', () => {
+    const event = claudeApproval('fallback command');
+    event.metadata = {
+      ...event.metadata,
+      claude_tool_input: null,
+      claude_tool_input_head: `START${'x'.repeat(600)}`,
+      claude_tool_input_tail: `${'y'.repeat(600)}END`,
+      claude_tool_input_omitted_characters: 850,
+    };
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={vi.fn()}
+        row={row}
+      />,
+    );
+
+    const card = screen.getByTestId('claude-permission-approval');
+    expect(card).toHaveTextContent('850 characters in the middle are not shown');
+    expect(card).toHaveTextContent('Review the full request in the terminal before responding');
+    expect(screen.getByRole('button', { name: /Send approval response 1:/ })).toBeDisabled();
+  });
+
+  it.each([
+    { label: 'missing', command: null, input: null },
+    { label: 'blank Bash command', command: ' ', input: { command: ' ' } },
+  ])('requires inspectable request input before enabling choices ($label)', ({ command, input }) => {
+    const event = claudeApproval(typeof command === 'string' ? command : '');
+    event.command = command;
+    event.metadata = { ...event.metadata, claude_tool_input: input };
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={vi.fn()}
+        row={row}
+      />,
+    );
+
+    expect(screen.getByText('Review request in terminal before responding')).toBeVisible();
+    expect(screen.getByRole('button', { name: /Send approval response 1:/ })).toBeDisabled();
+  });
+
+  it('does not turn historical screen text into choices without a verified menu projection', () => {
+    const event: AgentChatEvent = {
+      ...claudeApproval('git status --short'),
+      metadata: {},
+      text: 'Requesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. Yes, don\'t ask again for Bash commands\n> 3. No',
+    };
+    const row = derivePresentedChatRows([event])[0];
+    if (row.kind !== 'event') throw new Error('expected approval event row');
+
+    render(
+      <ChatTranscriptRow
+        agentIsWorking={false}
+        isSubmitting={false}
+        liveApprovalId={event.id}
+        onApprovalSubmit={vi.fn()}
+        row={row}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: /Send approval response/ })).toBeNull();
+  });
+
 });

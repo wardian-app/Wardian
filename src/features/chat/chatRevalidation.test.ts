@@ -438,6 +438,8 @@ describe("bounded Chat source revalidation", () => {
       next_before: null, progress: "archive_empty", revision: "archive1:archive_empty",
     };
     expect(chatPageScopeRelation(empty, empty)).toBe("canonical");
+    expect(chatPageScopeRelation(empty, { ...empty, removed_ids: ["permission"] })).toBe("unknown");
+    expect(chatPageScopeRelation(empty, { ...empty, live_removed_ids: ["permission"] })).toBe("canonical");
     for (const progress of ["archive_catalog_unavailable", "archive_tail_pending"]) {
       const unavailable = { ...empty, progress, revision: `archive1:${progress}` };
       expect(chatPageScopeRelation(empty, unavailable)).toBe("canonical");
@@ -445,6 +447,26 @@ describe("bounded Chat source revalidation", () => {
     }
     expect(chatPageScopeRelation(empty, page)).toBe("bootstrap");
     expect(chatPageScopeRelation(page, empty)).toBe("changed");
+  });
+
+  it("validates a live approval outside the positioned archive row limit", () => {
+    const generation = "a".repeat(64);
+    const archiveEvents = Array.from({ length: 80 }, (_, index) => ({
+      ...sourceEvent(index + 1), metadata: { chat_archive_positioned: true },
+    }));
+    const approval: AgentChatEvent = {
+      ...sourceEvent(100), provider: "claude", kind: "approval", role: null, status: "action_required",
+      metadata: { chat_live_projection: true, approval_source: "claude_permission_hook" },
+    };
+    const page: AgentChatPage = {
+      ...scope, generation, source_epoch: null, recent_admission: null,
+      revision: `archive1:${generation}:${"b".repeat(64)}`, progress: "ready",
+      events: archiveEvents, live_projections: [approval], archive_read_ready: true,
+    };
+    expect(isArchiveReadPage(page)).toBe(true);
+    expect(isArchiveReadPage({ ...page, live_projections: [{ ...approval, session_id: "other-session" }] })).toBe(false);
+    expect(isArchiveReadPage({ ...page, live_projections: [{ ...approval, id: archiveEvents[0]!.id }] })).toBe(false);
+    expect(isArchiveReadPage({ ...page, live_projections: [approval, { ...approval, id: "second-approval" }] })).toBe(false);
   });
 
   it("rejects malformed archive claims and retires qualification or generation transitions", () => {

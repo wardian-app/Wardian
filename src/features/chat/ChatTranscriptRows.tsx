@@ -18,7 +18,13 @@ import {
   toActivityBlock,
   type ActivityBlockModel,
 } from "../grid/activityBlocks";
-import { parseApprovalChoices } from "../grid/approvalChoices";
+import { parseApprovalChoices, type ApprovalChoice } from "../grid/approvalChoices";
+import {
+  ClaudePermissionApproval,
+  formatApprovalInput,
+  formatApprovalInputJson,
+  type ClaudePermissionToolKind,
+} from "./ClaudePermissionApproval";
 import { CodePanel, renderHighlightedCode } from "../grid/chatCode";
 import { ChatRowActions } from "../grid/chatCopy";
 import { ChatMarkdown, type ChatMarkdownLinkHandling } from "../grid/markdown/ChatMarkdown";
@@ -497,7 +503,12 @@ export function ActivityRow({
 }) {
   const block = withPatchContent(event, rawBlock);
   const isApproval = block.kind === "approval" || block.tone === "warning";
-  const approvalChoices = isApproval ? parseApprovalChoices(event.text ?? block.content) : [];
+  const isClaudeApproval = event.provider.toLowerCase() === "claude";
+  const approvalChoices = isApproval
+    ? isClaudeApproval
+      ? claudeApprovalChoices(event.metadata.claude_approval_choices)
+      : parseApprovalChoices(event.text ?? block.content)
+    : [];
   const presentation = toolPresentation(event, block);
   const details = entry?.details ?? presentation.details;
   const Icon = presentation.icon;
@@ -510,6 +521,65 @@ export function ActivityRow({
   const resultStatus = result?.status ?? event.status;
   const collapsedByDefault = shouldCollapseRoutineActivity({ ...event, status: resultStatus }, block, isApproval, structuredEdit, changedPaths);
   const [expanded, setExpanded] = useState(!collapsedByDefault);
+  if (event.metadata.approval_source === "claude_permission_hook"
+    || event.metadata.approval_source === "claude_screen_fallback") {
+    const rawKind = event.metadata.claude_tool_kind;
+    const kind: ClaudePermissionToolKind = rawKind === "command"
+      || rawKind === "file_edit"
+      || rawKind === "file_read"
+      || rawKind === "mcp"
+      ? rawKind
+      : "other";
+    const description = typeof event.metadata.claude_description === "string"
+      && event.metadata.claude_description.trim().length > 0
+      ? event.metadata.claude_description
+      : claudeInputDescription(event.metadata.claude_tool_input);
+    const toolInput = event.metadata.claude_tool_input;
+    const serializedToolInput = typeof event.metadata.claude_tool_input_json === "string"
+      ? event.metadata.claude_tool_input_json
+      : null;
+    const inputHead = typeof event.metadata.claude_tool_input_head === "string"
+      ? event.metadata.claude_tool_input_head
+      : null;
+    const inputTail = typeof event.metadata.claude_tool_input_tail === "string"
+      ? event.metadata.claude_tool_input_tail
+      : null;
+    const requestText = serializedToolInput !== null
+      ? formatApprovalInputJson(serializedToolInput)
+      : toolInput !== undefined && toolInput !== null
+      ? formatApprovalInput(toolInput)
+      : inputHead ?? (typeof event.command === "string" ? formatApprovalInput(event.command) : "");
+    const inputOmittedCharacters = typeof event.metadata.claude_tool_input_omitted_characters === "number"
+      ? event.metadata.claude_tool_input_omitted_characters
+      : 0;
+    const commandInput = typeof toolInput === "object" && toolInput !== null && !Array.isArray(toolInput)
+      ? (toolInput as Record<string, unknown>).command
+      : undefined;
+    const requestInspectable = typeof event.metadata.claude_request_inspectable === "boolean"
+      ? event.metadata.claude_request_inspectable
+      : event.metadata.approval_source === "claude_permission_hook"
+        ? kind === "command"
+          ? typeof commandInput === "string" && commandInput.trim().length > 0
+          : toolInput !== undefined && toolInput !== null
+        : typeof event.command === "string" && event.command.trim().length > 0;
+    return (
+      <ClaudePermissionApproval
+        kind={kind}
+        toolName={typeof event.metadata.claude_tool_name === "string"
+          ? event.metadata.claude_tool_name
+          : event.title ?? "Tool"}
+        text={requestText}
+        tailText={inputTail}
+        omittedCharacters={inputOmittedCharacters}
+        requestInspectable={requestInspectable}
+        description={description}
+        choices={approvalChoices}
+        approvalIsLive={approvalIsLive}
+        isSubmitting={isSubmitting}
+        onSubmit={onApprovalSubmit}
+      />
+    );
+  }
   const visibleContent = expanded ? block.content : previewContent(block.content);
   const copyValue = structuredEdit && entry?.merged_result_events.length
     ? `${structuredEditDiffText(structuredEdit)}\n\n${formatPresentedEntryForCopy(entry)}`
@@ -622,6 +692,23 @@ export function ActivityRow({
       <ChatEventDetails events={entry ? [event, ...entry.merged_result_events] : [event]} load={onLoadDetail} />
     </article>}</ChatRowActions>
   );
+}
+
+function claudeApprovalChoices(value: unknown): ApprovalChoice[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (typeof item !== "object" || item === null) return [];
+    const choice = item as Record<string, unknown>;
+    return typeof choice.value === "string" && typeof choice.label === "string"
+      ? [{ value: choice.value, label: choice.label }]
+      : [];
+  });
+}
+
+function claudeInputDescription(value: unknown): string | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const description = (value as Record<string, unknown>).description;
+  return typeof description === "string" && description.trim().length > 0 ? description : null;
 }
 
 /** A specialized invocation panel must not replace the tool's result evidence. */

@@ -3,7 +3,7 @@ import type { AgentChatEvent, AgentChatPage } from "../../types";
 import { chatPresentationV1 } from "./committedChatPresentation";
 import { previewBackingIdsForWindow } from "./chatPreviewBacking";
 import { holdsBoundChatWindow, qualifiedChatPreviewBridge } from "./chatPreviewIdentity";
-import { applyChatPage, canAdmitOlderChatPage, chatRecentRefreshDelay, type ChatWindowDirection } from "./chatReadState";
+import { absentLiveProjectionIds, applyChatPage, canAdmitOlderChatPage, chatRecentRefreshDelay, type ChatWindowDirection } from "./chatReadState";
 import {
   ChatRevalidationError,
   archiveStepDisplayRevision,
@@ -81,17 +81,25 @@ function patchLoadedChatMembers(current: AgentChatEvent[], next: AgentChatPage):
       && (binding !== oldBinding || event.metadata.chat_body_unavailable === true)) return [event];
     // An unproved conflicting body identity cannot overwrite a readable prefix.
     if (oldBinding !== undefined && binding !== undefined && oldBinding !== binding) return [];
-    const metadata = { ...old.metadata, ...event.metadata };
+    const metadata = event.metadata.chat_live_projection === true
+      ? event.metadata
+      : { ...old.metadata, ...event.metadata };
     if (old.metadata.chat_body_pending === false) metadata.chat_body_pending = false;
     if (old.metadata.chat_detail_ref && !event.metadata.chat_detail_ref) metadata.chat_detail_ref = old.metadata.chat_detail_ref;
     const text = old.text && (!event.text || !event.text.startsWith(old.text)) ? old.text : event.text;
     return [{ ...event, text, metadata }];
   });
-  const patch = { ...next, reset: false, events, aliases, removed_ids: [] };
+  const removedIds = [...new Set([
+    ...(next.live_removed_ids ?? []),
+    ...absentLiveProjectionIds(current, next, "recent"),
+  ])];
+  const patch = { ...next, reset: false, events, aliases, removed_ids: [], live_removed_ids: removedIds };
   const result = applyChatPage(current, patch, "recent", "older");
   const retained = new Set(result.map((event) => event.id));
+  const removed = new Set(removedIds);
   const canonical = new Map(aliases.map((alias) => [alias.observation_id, alias.canonical_id]));
-  if (current.some((event) => !retained.has(event.id) && !retained.has(canonical.get(event.id) ?? ""))) {
+  if (current.some((event) => !removed.has(event.id) && !retained.has(event.id)
+    && !retained.has(canonical.get(event.id) ?? ""))) {
     throw new Error("Loaded metadata patch exceeds the visible window. Retry without advancing history.");
   }
   return result;
@@ -317,6 +325,8 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
             const updated = { ...latest.current!, revision: next.revision, progress: next.progress,
               presentation: retainedPresentation ? latest.current!.presentation : next.presentation,
               events: retainedPresentation ? latest.current!.events : next.events,
+              live_projections: next.live_projections,
+              live_removed_ids: next.live_removed_ids,
               aliases: next.aliases, removed_ids: next.removed_ids,
               archive_read_ready: next.archive_read_ready === true && isArchiveReadPage(next) ? true : undefined,
               next_before: olderCursor.current?.before ?? latest.current!.next_before };
@@ -367,7 +377,11 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
                 windowDirection.current = "older"; setBrowsingOlder(true);
                 setEvents(candidate);
                 olderCursor.current = { generation: next.generation, before: next.next_before };
-                latest.current = { ...next, revision: next.revision };
+                const retainedPresentation = next.unchanged && isArchiveReadPage(next) && latest.current !== null;
+                latest.current = retainedPresentation
+                  ? { ...latest.current!, ...next, presentation: latest.current!.presentation,
+                    events: latest.current!.events }
+                  : { ...next, revision: next.revision };
                 setPage(latest.current); setError(null);
               }
               failedReadDirection.current = "recent";
@@ -386,6 +400,8 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
             } else if (latest.current) {
               const updated = { ...latest.current, progress: next.progress,
                 archive_read_ready: next.archive_read_ready === true && isArchiveReadPage(next) ? true : undefined,
+                live_projections: next.live_projections,
+                live_removed_ids: next.live_removed_ids,
                 bytes_read: next.bytes_read, records_decoded: next.records_decoded };
               latest.current = updated; setPage(updated);
             }

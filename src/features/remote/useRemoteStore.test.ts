@@ -124,6 +124,114 @@ describe("useRemoteStore watchlists", () => {
     expect(useRemoteStore.getState().chatPresentationPage?.presentation).toEqual(older.presentation);
   });
 
+  it("retires a missing live approval after same-session runtime replacement while Remote is pinned to Older", async () => {
+    const generation = "a".repeat(64);
+    const revision = `archive1:${generation}:${"b".repeat(64)}`;
+    const approval: AgentChatEvent = {
+      ...chatMessage("permission", "Bash", 30), provider: "claude", kind: "approval", role: null,
+      status: "action_required", source: "claude_permission_hook",
+      metadata: { chat_live_projection: true, approval_source: "claude_permission_hook" },
+    };
+    const history = { ...chatMessage("history", "Archived answer", 20), metadata: { chat_archive_positioned: true } };
+    const olderHistory = { ...chatMessage("older-history", "Earlier archived answer", 10),
+      metadata: { chat_archive_positioned: true } };
+    const presentation = { version: 1 as const, payload: committedChatFixture().presentation };
+    const archiveFields = { generation, archive_read_ready: true, progress: "ready" as const };
+    const initial = stoppedArchivePage({ ...archiveFields, revision, events: [history], live_projections: [approval],
+      next_before: "R0", presentation });
+    const older = stoppedArchivePage({ ...archiveFields, revision, older_page: true, events: [olderHistory],
+      next_before: "R1", presentation });
+    const resolved = stoppedArchivePage({ ...archiveFields, revision, events: [], live_projections: [], unchanged: true,
+      next_before: "R1", presentation: undefined });
+    useRemoteStore.setState({ status: "ready", activeAgentId: "agent-1", activeAgentViewMode: "chat",
+      chatEvents: applyChatPage([], initial, "recent"), chatPage: initial, chatPresentationPage: initial,
+      chatBrowsingOlder: false, chatNextBefore: initial.next_before, chatHasOlder: true });
+    vi.mocked(remoteClient.loadAgentChatPage).mockResolvedValueOnce(older).mockResolvedValueOnce(resolved);
+
+    await useRemoteStore.getState().loadOlderActiveAgentChat();
+    await useRemoteStore.getState().refreshActiveAgentChat();
+
+    const state = useRemoteStore.getState();
+    expect(state.chatBrowsingOlder).toBe(true);
+    expect(state.chatEvents.map((event) => event.id)).toEqual([olderHistory.id, history.id]);
+    expect(state.chatEvents.some((event) => event.id === approval.id)).toBe(false);
+    expect(state.chatPage?.events.some((event) => event.id === approval.id)).toBe(false);
+    expect(state.chatPage?.live_projections).toEqual([]);
+    expect(state.chatPage?.presentation).toBe(presentation);
+    expect(state.chatNextBefore).toBe("R1");
+    expect(state.chatBrowsingOlder).toBe(true);
+  });
+
+  it("retires a resolved live approval on an unchanged empty archive", async () => {
+    const emptyArchive = (overrides: Partial<RemoteAgentChatPage> = {}) => stoppedArchivePage({
+      conversation_id: null, generation: null, source_epoch: null, archive_read_ready: false,
+      revision: "archive1:archive_empty", progress: "archive_empty", events: [], next_before: null,
+      ...overrides,
+    });
+    const approval: AgentChatEvent = {
+      ...chatMessage("empty-archive-permission", "Bash", 1), provider: "claude", kind: "approval", role: null,
+      status: "action_required", source: "claude_permission_hook",
+      metadata: { chat_live_projection: true, approval_source: "claude_permission_hook" },
+    };
+    const initial = emptyArchive({ live_projections: [approval] });
+    const resolved = emptyArchive({ live_removed_ids: [approval.id] });
+    useRemoteStore.setState({ status: "ready", activeAgentId: "agent-1", activeAgentViewMode: "chat",
+      chatEvents: applyChatPage([], initial, "recent"), chatPage: initial, chatPresentationPage: initial,
+      chatBrowsingOlder: false });
+    vi.mocked(remoteClient.loadAgentChatPage).mockResolvedValueOnce(resolved);
+
+    await useRemoteStore.getState().refreshActiveAgentChat();
+
+    const state = useRemoteStore.getState();
+    expect(state.chatEvents.some((event) => event.id === approval.id)).toBe(false);
+    expect(state.chatPage?.removed_ids).toEqual([]);
+    expect(state.chatPage?.live_removed_ids).toEqual([approval.id]);
+  });
+
+  it("clears withdrawn live Claude choices from a loaded approval while Remote is pinned to Older", async () => {
+    const generation = "a".repeat(64);
+    const revision = `archive1:${generation}:${"c".repeat(64)}`;
+    const history = chatMessage("choice-history", "Archived answer", 20);
+    history.metadata.chat_archive_positioned = true;
+    const olderHistory = { ...chatMessage("choice-older-history", "Earlier archived answer", 10),
+      metadata: { chat_archive_positioned: true } };
+    const approval: AgentChatEvent = {
+      ...chatMessage("permission-choice", "Bash", 30), provider: "claude", kind: "approval", role: null,
+      status: "action_required", source: "claude_permission_hook",
+      metadata: {
+        chat_live_projection: true,
+        approval_source: "claude_permission_hook",
+        claude_approval_choices: [{ value: "1", label: "Yes" }, { value: "2", label: "No" }],
+      },
+    };
+    const presentation = { version: 1 as const, payload: committedChatFixture().presentation };
+    const archiveFields = { generation, archive_read_ready: true, progress: "ready" as const };
+    const initial = stoppedArchivePage({ ...archiveFields, revision, events: [history], live_projections: [approval],
+      next_before: "R-choice", presentation });
+    const older = stoppedArchivePage({ ...archiveFields, revision, older_page: true, events: [olderHistory],
+      live_projections: [approval], next_before: "R-choice-older", presentation });
+    const refreshedApproval: AgentChatEvent = {
+      ...approval,
+      metadata: { chat_live_projection: true, approval_source: "claude_permission_hook" },
+    };
+    const refreshed = stoppedArchivePage({ ...archiveFields, revision, unchanged: true, events: [],
+      live_projections: [refreshedApproval], next_before: "R-choice-older", presentation: undefined });
+    useRemoteStore.setState({ status: "ready", activeAgentId: "agent-1", activeAgentViewMode: "chat",
+      chatEvents: applyChatPage([], initial, "recent"), chatPage: initial, chatPresentationPage: initial, chatBrowsingOlder: false,
+      chatNextBefore: initial.next_before, chatHasOlder: true });
+    vi.mocked(remoteClient.loadAgentChatPage).mockResolvedValueOnce(older).mockResolvedValueOnce(refreshed);
+
+    await useRemoteStore.getState().loadOlderActiveAgentChat();
+    await useRemoteStore.getState().refreshActiveAgentChat();
+
+    const state = useRemoteStore.getState();
+    const currentApproval = state.chatEvents.find((event) => event.id === approval.id);
+    expect(state.chatBrowsingOlder).toBe(true);
+    expect(currentApproval?.metadata.chat_live_projection).toBe(true);
+    expect(currentApproval?.metadata.claude_approval_choices).toBeUndefined();
+    expect(state.chatPage?.events.every((event) => event.metadata.chat_live_projection !== true)).toBe(true);
+  });
+
   it.each(["recent", "older"] as const)("loads bridged step detail with the current %s page revision and no hints", async (window) => {
     const { initial, older } = canonicalOlderIdentityFixture("agent-1");
     const current = window === "recent" ? initial : older;

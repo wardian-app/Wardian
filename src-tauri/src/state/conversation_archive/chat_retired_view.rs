@@ -91,6 +91,8 @@ fn empty(
         revision: format!("recent:{retired_admission}:retired"),
         presentation: None,
         events: Vec::new(),
+        live_projections: Vec::new(),
+        live_removed_ids: Vec::new(),
         next_before: None,
         unchanged: false,
         reset: true,

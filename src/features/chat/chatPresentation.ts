@@ -360,6 +360,9 @@ export function isApprovalEvent(event: AgentChatEvent): boolean {
  */
 export function liveApprovalEventId(events: readonly AgentChatEvent[]): string | null {
   if (!events.some((event) => event.status === "action_required")) return null;
+  const liveProjection = [...events].reverse().find((event) =>
+    event.metadata.chat_live_projection === true && isApprovalEvent(event));
+  if (liveProjection) return liveProjection.id;
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (isApprovalEvent(event)) return event.id;
@@ -380,6 +383,9 @@ export function hasMeaningfulToolIdentity(event: AgentChatEvent): boolean {
 
 export function sortTranscriptEvents(events: AgentChatEvent[]): AgentChatEvent[] {
   return [...events].sort((a, b) => {
+    const aLiveProjection = a.metadata.chat_live_projection === true;
+    const bLiveProjection = b.metadata.chat_live_projection === true;
+    if (aLiveProjection !== bLiveProjection) return aLiveProjection ? 1 : -1;
     if (typeof a.sequence === "number" && typeof b.sequence === "number" && a.sequence !== b.sequence) {
       return a.sequence - b.sequence;
     }

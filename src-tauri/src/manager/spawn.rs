@@ -5177,6 +5177,7 @@ async fn spawn_agent_inner(
         let watcher_folder = expected_folder.clone();
         let watcher_fresh_claude_log_paths = fresh_claude_log_paths;
         let watcher_watch_state = watch_state.clone();
+        let hook_watch_state = watch_state.clone();
         let watcher_skip_existing_log = is_restored;
         let hook_event_log = claude_hook.as_ref().map(|hook| hook.event_log_path.clone());
         let waiting_for_permission = std::sync::Arc::new(std::sync::Mutex::new(false));
@@ -5298,6 +5299,12 @@ async fn spawn_agent_inner(
                                                                 == ClaudeUserEventKind::ToolResult;
                                                     if is_tool_result {
                                                         *waiting = false;
+                                                        if let Ok(mut watch_state) =
+                                                            watcher_watch_state.lock()
+                                                        {
+                                                            watch_state
+                                                                .clear_claude_permission_request();
+                                                        }
                                                         apply_agent_status_event_with_policy(
                                                             &watcher_app,
                                                             &watcher_session,
@@ -5312,6 +5319,11 @@ async fn spawn_agent_inner(
                                             }
                                             AgentEvent::ModelResponse => {
                                                 *waiting = false;
+                                                if let Ok(mut watch_state) =
+                                                    watcher_watch_state.lock()
+                                                {
+                                                    watch_state.clear_claude_permission_request();
+                                                }
                                                 apply_agent_status_event_with_policy(
                                                     &watcher_app,
                                                     &watcher_session,
@@ -5332,6 +5344,11 @@ async fn spawn_agent_inner(
                                             AgentEvent::TurnCompleted
                                             | AgentEvent::TurnInterrupted => {
                                                 *waiting = false;
+                                                if let Ok(mut watch_state) =
+                                                    watcher_watch_state.lock()
+                                                {
+                                                    watch_state.clear_claude_permission_request();
+                                                }
                                                 apply_agent_status_event_with_policy(
                                                     &watcher_app,
                                                     &watcher_session,
@@ -5411,20 +5428,25 @@ async fn spawn_agent_inner(
                                     read as u64,
                                 );
                                 offset += read as u64;
-                                if let Ok(parsed) =
-                                    serde_json::from_str::<serde_json::Value>(line.trim())
+                                if let Some((parsed, permission_request)) =
+                                    parse_claude_permission_hook_record(&line)
                                 {
                                     if !hook_accepted_sessions.iter().any(|session_id| {
                                         claude_permission_hook_matches_session(&parsed, session_id)
                                     }) {
                                         continue;
                                     }
+                                    if let Ok(mut watch_state) = hook_watch_state.lock() {
+                                        watch_state.accept_claude_permission_request(
+                                            permission_request.clone(),
+                                        );
+                                    }
                                     if let Ok(mut waiting) = hook_waiting_for_permission.lock() {
                                         *waiting = true;
                                     }
-                                    let tool_name = parsed
-                                        .get("tool_name")
-                                        .and_then(|v| v.as_str())
+                                    let tool_name = permission_request
+                                        .tool_name
+                                        .as_deref()
                                         .unwrap_or("Tool approval required")
                                         .to_string();
                                     apply_agent_status_event(
@@ -5443,6 +5465,8 @@ async fn spawn_agent_inner(
                                                 "type": "system",
                                                 "subtype": "permission_request",
                                                 "tool_name": tool_name,
+                                                "tool_input": permission_request.tool_input,
+                                                "description": permission_request.description,
                                             }
                                         }),
                                     );

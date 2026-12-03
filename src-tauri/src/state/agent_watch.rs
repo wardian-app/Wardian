@@ -7,6 +7,8 @@ use std::sync::{
 use tokio::sync::Notify;
 use wardian_core::control::{WatchEvent, WatchOutput, WatchTranscript, WatchTranscriptMessage};
 
+use crate::utils::fs::ClaudePermissionRequestRecord;
+
 use super::terminal_text::strip_terminal_controls;
 
 #[derive(Debug)]
@@ -17,6 +19,10 @@ pub struct AgentWatchState {
     next_sequence: u64,
     live_chat_boundary: Option<(String, u64)>,
     recent_file_source: Option<(crate::commands::chat_recent_database::Source, u64)>,
+    active_claude_permission: Option<(ClaudePermissionRequestRecord, u64)>,
+    claude_permission_projection_sequences: VecDeque<u64>,
+    current_claude_permission_projection_sequence: Option<u64>,
+    claude_permission_fallback_after_sequence: Option<u64>,
     records: VecDeque<WatchRecord>,
     notify: Arc<Notify>,
     codex_attachment_ready: Arc<AtomicBool>,
@@ -31,6 +37,10 @@ impl AgentWatchState {
             next_sequence: 0,
             live_chat_boundary: None,
             recent_file_source: None,
+            active_claude_permission: None,
+            claude_permission_projection_sequences: VecDeque::new(),
+            current_claude_permission_projection_sequence: None,
+            claude_permission_fallback_after_sequence: None,
             records: VecDeque::new(),
             notify: Arc::new(Notify::new()),
             // Non-Codex and already-attached runtimes are ready by default;
@@ -83,9 +93,94 @@ impl AgentWatchState {
     }
 
     pub fn push_event(&mut self, kind: &str, payload: serde_json::Value) -> WatchCursor {
+        if kind == "status"
+            && payload
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|status| {
+                    wardian_core::identity::normalize_status(status) != "action_required"
+                })
+        {
+            self.active_claude_permission = None;
+            self.current_claude_permission_projection_sequence = None;
+            self.claude_permission_fallback_after_sequence = self.latest_output_sequence();
+        }
         self.push_record(WatchRecordKind::Event {
             kind: kind.to_string(),
             payload,
+        })
+    }
+
+    /// The Claude hook watcher calls this only after validating the hook's
+    /// provider session against the live runtime's accepted session set.
+    pub(crate) fn accept_claude_permission_request(
+        &mut self,
+        request: ClaudePermissionRequestRecord,
+    ) -> u64 {
+        let cursor = self.push_record(WatchRecordKind::Internal);
+        self.active_claude_permission = Some((request, cursor.sequence));
+        self.set_current_claude_permission_projection_sequence(Some(cursor.sequence));
+        cursor.sequence
+    }
+
+    pub(crate) fn remember_claude_permission_projection(&mut self, sequence: u64) {
+        if !self
+            .claude_permission_projection_sequences
+            .contains(&sequence)
+        {
+            self.claude_permission_projection_sequences
+                .push_back(sequence);
+            while self.claude_permission_projection_sequences.len() > 640 {
+                self.claude_permission_projection_sequences.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn clear_claude_permission_request(&mut self) {
+        self.active_claude_permission = None;
+        self.current_claude_permission_projection_sequence = None;
+        self.claude_permission_fallback_after_sequence = self.latest_output_sequence();
+    }
+
+    pub(crate) fn active_claude_permission_request(
+        &self,
+    ) -> Option<(ClaudePermissionRequestRecord, u64)> {
+        self.active_claude_permission.clone()
+    }
+
+    pub(crate) fn snapshot_after_sequence(
+        &self,
+        sequence: u64,
+        tail_bytes: Option<usize>,
+    ) -> Result<WatchSnapshot, WatchStateError> {
+        let cursor = self.cursor_for_sequence(sequence);
+        self.snapshot_since(Some(&cursor), tail_bytes)
+    }
+
+    pub(crate) fn claude_permission_projection_sequences(&self) -> Vec<u64> {
+        self.claude_permission_projection_sequences
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn set_current_claude_permission_projection_sequence(
+        &mut self,
+        sequence: Option<u64>,
+    ) {
+        if let Some(sequence) = sequence {
+            self.remember_claude_permission_projection(sequence);
+        }
+        self.current_claude_permission_projection_sequence = sequence;
+    }
+
+    pub(crate) fn claude_permission_fallback_after_sequence(&self) -> Option<u64> {
+        self.claude_permission_fallback_after_sequence
+    }
+
+    pub(crate) fn latest_output_sequence(&self) -> Option<u64> {
+        self.records.iter().rev().find_map(|record| {
+            matches!(&record.kind, WatchRecordKind::Output { .. }).then_some(record.sequence)
         })
     }
 
@@ -153,6 +248,7 @@ impl AgentWatchState {
                 WatchRecordKind::Transcript { message } => {
                     transcript_messages.push(message.clone());
                 }
+                WatchRecordKind::Internal => {}
             }
         }
 
@@ -410,6 +506,7 @@ enum WatchRecordKind {
     Delivery {
         payload: serde_json::Value,
     },
+    Internal,
 }
 
 fn utf8_tail_start(bytes: &[u8], limit: usize) -> usize {
@@ -471,6 +568,65 @@ mod tests {
 
         assert_eq!(first.output.text, "hello");
         assert_eq!(second.output.text, "hello");
+    }
+
+    #[test]
+    fn snapshot_after_permission_sequence_excludes_the_previously_visible_menu() {
+        let mut state = AgentWatchState::new("agent-1".to_string(), 16, 1024);
+        state.push_output(b"Bash(git status)\nDo you want to proceed?\n> 1. Yes");
+        let request_sequence =
+            state.accept_claude_permission_request(ClaudePermissionRequestRecord {
+                raw_tool_input: None,
+                session_id: Some("claude-session".to_string()),
+                tool_name: Some("Bash".to_string()),
+                tool_input: Some(serde_json::json!({ "command": "git status" })),
+                description: None,
+            });
+        state.push_output(b"Bash(git status)\nRequesting permission for: git status\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel");
+
+        let fresh = state
+            .snapshot_after_sequence(request_sequence, None)
+            .expect("the accepted request remains in the watch window");
+        assert!(fresh.output.text.starts_with("Bash(git status)"));
+        assert!(!fresh
+            .output
+            .text
+            .contains("> 1. Yes\nDo you want to proceed?"));
+    }
+
+    #[test]
+    fn accepted_claude_permission_tracks_one_current_request_until_resolution() {
+        let mut state = AgentWatchState::new("agent-1".to_string(), 16, 1024);
+        let first = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({ "command": "git status" })),
+            description: None,
+        };
+        let first_sequence = state.accept_claude_permission_request(first.clone());
+        assert_eq!(
+            state.active_claude_permission_request(),
+            Some((first, first_sequence))
+        );
+
+        state.push_event("status", serde_json::json!({ "status": "action_required" }));
+        assert!(state.active_claude_permission_request().is_some());
+
+        state.push_event("status", serde_json::json!({ "status": "processing" }));
+        assert!(state.active_claude_permission_request().is_none());
+
+        let second = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session".to_string()),
+            tool_name: Some("Read".to_string()),
+            tool_input: Some(serde_json::json!({ "file_path": "README.md" })),
+            description: None,
+        };
+        let second_sequence = state.accept_claude_permission_request(second.clone());
+        assert!(second_sequence > first_sequence);
+        state.clear_claude_permission_request();
+        assert!(state.active_claude_permission_request().is_none());
     }
 
     #[test]

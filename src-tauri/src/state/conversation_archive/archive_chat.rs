@@ -856,6 +856,8 @@ fn empty_page(agent_id: &str, progress: &str) -> AgentChatPage {
         revision: format!("{TOKEN}:{progress}"),
         presentation: None,
         events: Vec::new(),
+        live_projections: Vec::new(),
+        live_removed_ids: Vec::new(),
         next_before: None,
         unchanged: false,
         reset: false,

@@ -15,7 +15,9 @@ use crate::state::background_capture::{CaptureRequest, CaptureStop};
 use crate::state::conversation_archive::{
     effective_conversation_logging, ConversationArchiveContext, ConversationArchiveState,
 };
+use crate::state::terminal_text::strip_terminal_controls;
 use crate::state::{AgentWatchState, AppState};
+use crate::utils::fs::ClaudePermissionRequestRecord;
 use sha2::{Digest, Sha256};
 use tauri::{Manager, State};
 use wardian_core::control::{WatchEvent, WatchOutput, WatchTranscript, WatchTranscriptMessage};
@@ -178,26 +180,32 @@ pub(crate) async fn load_agent_chat_page_with_preview_for_state(
     if revalidate_ids.is_some() {
         return Err("archive cannot revalidate an unarchived source observation".into());
     }
-    read_owned_chat(state, &session_id, |archive, context, logging_enabled| {
-        archive.archive_chat_reader(
-            context,
-            crate::state::conversation_archive::archive_chat::Request {
-                before: cursor,
-                revision,
-                detail: detail_ref,
-                limit: recent.limit.unwrap_or(80),
-                logging_enabled,
-            },
-        )
-    })
-    .await
+    let overlay_live_permission = cursor.is_none() && detail_ref.is_none();
+    let (mut page, snapshot) =
+        read_owned_chat(state, &session_id, |archive, context, logging_enabled| {
+            archive.archive_chat_reader(
+                context,
+                crate::state::conversation_archive::archive_chat::Request {
+                    before: cursor,
+                    revision,
+                    detail: detail_ref,
+                    limit: recent.limit.unwrap_or(80),
+                    logging_enabled,
+                },
+            )
+        })
+        .await?;
+    if overlay_live_permission {
+        overlay_current_claude_permission_approval(&mut page, &snapshot);
+    }
+    Ok(page)
 }
 
 async fn read_owned_chat<T, F>(
     state: &AppState,
     session_id: &str,
     reader: impl FnOnce(&ConversationArchiveState, ConversationArchiveContext, bool) -> io::Result<F>,
-) -> Result<T, String>
+) -> Result<(T, AgentArchiveCaptureSnapshot), String>
 where
     T: Send + 'static,
     F: FnOnce() -> io::Result<T> + Send + 'static,
@@ -253,7 +261,7 @@ where
     {
         return Err("chat runtime changed during read".into());
     }
-    Ok(result)
+    Ok((result, current))
 }
 
 pub(crate) fn chat_read_snapshot_for_state(
@@ -505,6 +513,7 @@ pub async fn load_agent_chat_transcript_for_state(
         archive.archive_transcript_reader(context, logging_enabled)
     })
     .await
+    .map(|(transcript, _)| transcript)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -767,10 +776,27 @@ fn collect_agent_chat_events_with_provider_events(
         last_status_at: snapshot.last_status_at.as_deref(),
         events: &watch_snapshot.events,
         output: &watch_snapshot.output,
+        raw_output: &watch_snapshot.raw_output,
         transcript: &watch_snapshot.transcript,
         include_transcript: !provider_has_transcript,
         include_terminal_output: !provider_has_transcript,
+        claude_permission_request: None,
     });
+
+    let watch_events = if snapshot.provider.eq_ignore_ascii_case("claude") {
+        watch_events
+            .into_iter()
+            .filter(|event| {
+                !(event.kind == AgentChatEventKind::Approval
+                    && matches!(
+                        event.source.as_deref(),
+                        Some("watch_output" | "claude_permission_hook")
+                    ))
+            })
+            .collect()
+    } else {
+        watch_events
+    };
 
     let watch_mirrors = MockWatchAuthority::from_watch(snapshot, &watch_events);
     let events = merge_chat_events(watch_events, provider_events);
@@ -1555,9 +1581,11 @@ struct WatchSnapshotChatInput<'a> {
     last_status_at: Option<&'a str>,
     events: &'a [WatchEvent],
     output: &'a WatchOutput,
+    raw_output: &'a WatchOutput,
     transcript: &'a WatchTranscript,
     include_transcript: bool,
     include_terminal_output: bool,
+    claude_permission_request: Option<&'a ClaudePermissionRequestRecord>,
 }
 
 fn map_watch_snapshot_to_chat_events(input: WatchSnapshotChatInput<'_>) -> Vec<AgentChatEvent> {
@@ -1602,6 +1630,8 @@ fn map_watch_snapshot_to_chat_events(input: WatchSnapshotChatInput<'_>) -> Vec<A
         sequence.saturating_add(1),
         input.current_status,
         input.output,
+        &input.raw_output.text,
+        input.claude_permission_request,
     ) {
         sequence = sequence.saturating_add(1);
         chat_events.push(approval);
@@ -1639,52 +1669,678 @@ fn approval_event_from_watch_output(
     sequence: u64,
     current_status: Option<&str>,
     output: &WatchOutput,
+    raw_output: &str,
+    claude_permission_request: Option<&ClaudePermissionRequestRecord>,
 ) -> Option<AgentChatEvent> {
     let status = current_status.map(normalize_status)?;
     if status != "action_required" {
         return None;
     }
-
-    let text = output.text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if !(text.contains("Do you want to proceed?")
-        || text.contains("Requesting permission")
-        || text.contains("Identifying Approval Needs"))
-    {
-        return None;
-    }
-
-    let command = approval_command_from_text(text);
+    let claude_screen = provider
+        .eq_ignore_ascii_case("claude")
+        .then(|| current_terminal_render(raw_output));
+    let text = claude_screen.as_deref().unwrap_or(&output.text).trim();
     let mut metadata = serde_json::json!({
         "cursor": output.cursor,
         "watch_sequence": sequence_from_cursor(&output.cursor),
     });
+
+    let (title, source, language, command, event_text) = if provider.eq_ignore_ascii_case("claude")
+    {
+        if let Some(request) = claude_permission_request {
+            let tool_name = request
+                .tool_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty() && name.chars().count() <= 256)?;
+            let tool_kind = claude_permission_tool_kind(tool_name);
+            let tool_input = request
+                .tool_input
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            let (input_json, input_head, input_tail, omitted_characters) =
+                bounded_claude_tool_input(&tool_input, request.raw_tool_input.as_deref());
+            metadata["claude_tool_input_json"] = input_json
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null);
+            let request_inspectable = match tool_kind {
+                "command" => tool_input
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|command| !command.trim().is_empty()),
+                _ => request.raw_tool_input.is_some() || !tool_input.is_null(),
+            };
+            metadata["claude_request_inspectable"] = serde_json::json!(request_inspectable);
+            if let Some(head) = input_head {
+                metadata["claude_tool_input_head"] = serde_json::json!(head);
+                metadata["claude_tool_input_tail"] = serde_json::json!(input_tail);
+                metadata["claude_tool_input_omitted_characters"] =
+                    serde_json::json!(omitted_characters);
+            }
+            let description = request.description.clone().or_else(|| {
+                tool_input
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+            });
+            metadata["approval_source"] = serde_json::json!("claude_permission_hook");
+            metadata["chat_live_projection"] = serde_json::json!(true);
+            metadata["claude_tool_name"] = serde_json::json!(tool_name);
+            metadata["claude_tool_kind"] = serde_json::json!(tool_kind);
+            metadata["claude_description"] = description
+                .map(|description| serde_json::Value::String(clip_chars(&description, 512)))
+                .unwrap_or(serde_json::Value::Null);
+            if claude_permission_request_matches_menu(request, text) {
+                if let Some(choices) = current_claude_menu_choices(text) {
+                    metadata["claude_approval_choices"] =
+                        serde_json::to_value(choices).unwrap_or_default();
+                }
+            }
+            (
+                Some(tool_name.to_string()),
+                "claude_permission_hook".to_string(),
+                (tool_kind == "command").then(|| "shell".to_string()),
+                claude_permission_display_input(request),
+                Some(tool_name.to_string()),
+            )
+        } else {
+            let (tool_name, command) = claude_screen_request(text)?;
+            if !command
+                .as_deref()
+                .is_some_and(|command| !command.trim().is_empty())
+            {
+                return None;
+            }
+            let choices = current_claude_menu_choices(text)?;
+            let tool_kind = tool_name
+                .as_deref()
+                .map(claude_permission_tool_kind)
+                .unwrap_or("other");
+            metadata["approval_source"] = serde_json::json!("claude_screen_fallback");
+            metadata["chat_live_projection"] = serde_json::json!(true);
+            metadata["claude_tool_name"] =
+                serde_json::json!(tool_name.as_deref().unwrap_or("Approval required"));
+            metadata["claude_tool_kind"] = serde_json::json!(tool_kind);
+            metadata["claude_tool_input"] = serde_json::Value::Null;
+            metadata["claude_approval_choices"] = serde_json::to_value(choices).unwrap_or_default();
+            (
+                tool_name
+                    .clone()
+                    .or_else(|| Some("Approval required".to_string())),
+                "watch_output".to_string(),
+                (tool_kind == "command").then(|| "shell".to_string()),
+                command.clone(),
+                Some(
+                    command
+                        .as_ref()
+                        .map(|command| format!("Requesting permission for:\n{command}"))
+                        .unwrap_or_else(|| "Approval required in terminal".to_string()),
+                ),
+            )
+        }
+    } else {
+        if text.is_empty()
+            || !(text.contains("Do you want to proceed?")
+                || text.contains("Requesting permission")
+                || text.contains("Identifying Approval Needs"))
+        {
+            return None;
+        }
+        let command = approval_command_from_text(text);
+        (
+            Some("Approval required".to_string()),
+            "watch_output".to_string(),
+            Some("shell".to_string()),
+            command.clone(),
+            Some(
+                command
+                    .as_ref()
+                    .map(|command| format!("Requesting permission for:\n{command}"))
+                    .unwrap_or_else(|| "Approval required in terminal".to_string()),
+            ),
+        )
+    };
     let provider = provider_for_event(None, provider, &mut metadata);
 
     Some(AgentChatEvent {
-        id: event_id(session_id, sequence, "watch_approval"),
+        id: event_id(session_id, sequence, "claude_permission_approval"),
         session_id: session_id.to_string(),
         provider,
         kind: AgentChatEventKind::Approval,
         role: None,
-        text: command
-            .as_ref()
-            .map(|command| format!("Requesting permission for:\n{command}"))
-            .or_else(|| Some("Approval required in terminal".to_string())),
-        title: Some("Approval required".to_string()),
+        text: event_text,
+        title,
         status: Some(AgentChatStatus::ActionRequired),
         turn_id: None,
-        source: Some("watch_output".to_string()),
+        source: Some(source),
         command,
         exit_code: None,
         path: None,
-        language: Some("shell".to_string()),
+        language,
         created_at: None,
         sequence: Some(sequence),
         metadata,
     })
+}
+
+fn current_claude_permission_projection(
+    snapshot: &AgentArchiveCaptureSnapshot,
+) -> (Option<AgentChatEvent>, Vec<String>) {
+    if !snapshot.provider.eq_ignore_ascii_case("claude") {
+        return (None, Vec::new());
+    }
+    let (approval, current_sequence, projection_sequences) = {
+        let Ok(mut watch_state) = snapshot.watch_state.lock() else {
+            return (None, Vec::new());
+        };
+        let Ok(watch_snapshot) = watch_state.snapshot_since(None, None) else {
+            return (None, Vec::new());
+        };
+        let active_permission = watch_state.active_claude_permission_request();
+        let approval = if normalize_status(&snapshot.current_status) != "action_required" {
+            None
+        } else if let Some((request, sequence)) = active_permission.as_ref() {
+            let (post_request_output, post_request_raw_output) = watch_state
+                .snapshot_after_sequence(*sequence, None)
+                .map(|post_request| (post_request.output, post_request.raw_output))
+                .unwrap_or_else(|_| {
+                    let mut output = watch_snapshot.output.clone();
+                    output.text.clear();
+                    output.truncated = true;
+                    let mut raw_output = watch_snapshot.raw_output.clone();
+                    raw_output.text.clear();
+                    raw_output.truncated = true;
+                    (output, raw_output)
+                });
+            approval_event_from_watch_output(
+                &snapshot.session_id,
+                &snapshot.provider,
+                *sequence,
+                Some(&snapshot.current_status),
+                &post_request_output,
+                &post_request_raw_output.text,
+                Some(request),
+            )
+        } else {
+            let fallback_after = watch_state.claude_permission_fallback_after_sequence();
+            let (fallback_output, fallback_raw_output) = if let Some(sequence) = fallback_after {
+                watch_state
+                    .snapshot_after_sequence(sequence, None)
+                    .map(|fresh| (fresh.output, fresh.raw_output))
+                    .unwrap_or_else(|_| {
+                        let mut output = watch_snapshot.output.clone();
+                        output.text.clear();
+                        output.truncated = true;
+                        let mut raw_output = watch_snapshot.raw_output.clone();
+                        raw_output.text.clear();
+                        raw_output.truncated = true;
+                        (output, raw_output)
+                    })
+            } else {
+                (
+                    watch_snapshot.output.clone(),
+                    watch_snapshot.raw_output.clone(),
+                )
+            };
+            watch_state.latest_output_sequence().and_then(|sequence| {
+                if fallback_after.is_some_and(|boundary| sequence <= boundary) {
+                    return None;
+                }
+                approval_event_from_watch_output(
+                    &snapshot.session_id,
+                    &snapshot.provider,
+                    sequence,
+                    Some(&snapshot.current_status),
+                    &fallback_output,
+                    &fallback_raw_output.text,
+                    None,
+                )
+            })
+        };
+        let current_sequence = approval.as_ref().and_then(|approval| approval.sequence);
+        watch_state.set_current_claude_permission_projection_sequence(current_sequence);
+        let projection_sequences = watch_state.claude_permission_projection_sequences();
+        (approval, current_sequence, projection_sequences)
+    };
+    let removed = projection_sequences
+        .into_iter()
+        .filter(|sequence| Some(*sequence) != current_sequence)
+        .map(|sequence| event_id(&snapshot.session_id, sequence, "claude_permission_approval"))
+        .collect();
+    (approval, removed)
+}
+
+fn overlay_current_claude_permission_approval(
+    page: &mut AgentChatPage,
+    snapshot: &AgentArchiveCaptureSnapshot,
+) {
+    page.live_projections.clear();
+    page.live_removed_ids.clear();
+    let (approval, removed_ids) = current_claude_permission_projection(snapshot);
+    // Recent also retracts absent projections. Carry only the newest explicit retirements.
+    for id in removed_ids.into_iter().rev().take(16) {
+        if !page.live_removed_ids.contains(&id) {
+            page.live_removed_ids.push(id);
+        }
+    }
+    let Some(approval) = approval else {
+        return;
+    };
+    page.live_projections.push(approval);
+}
+
+fn claude_permission_request_matches_menu(
+    request: &ClaudePermissionRequestRecord,
+    screen_text: &str,
+) -> bool {
+    let Some(menu_start) = screen_text.rfind("Do you want to proceed?") else {
+        return false;
+    };
+    let before_menu = &screen_text[..menu_start];
+    let context_start = before_menu
+        .rfind("Do you want to proceed?")
+        .map(|index| index + "Do you want to proceed?".len())
+        .unwrap_or(0);
+    let request_context = &before_menu[context_start..];
+    let Some(tool_name) = request
+        .tool_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    else {
+        return false;
+    };
+    if tool_name.eq_ignore_ascii_case("Bash") {
+        let command = request
+            .tool_input
+            .as_ref()
+            .and_then(|input| input.get("command"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|command| !command.trim().is_empty());
+        let Some(command) = command else {
+            return false;
+        };
+        let requesting_line = request_context
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Requesting permission for:"))
+            .map(str::trim)
+            .next_back();
+        let tool_line = request_context
+            .lines()
+            .rev()
+            .find_map(parse_claude_tool_line);
+        let Some((screen_tool, screen_input)) = tool_line else {
+            return false;
+        };
+        if !screen_tool.eq_ignore_ascii_case("Bash") {
+            return false;
+        }
+        return command == screen_input
+            && requesting_line.is_none_or(|requesting_line| command == requesting_line);
+    }
+
+    if !tool_name.eq_ignore_ascii_case("Read") {
+        return false;
+    }
+    let Some(input) = request
+        .tool_input
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if input.len() != 1 {
+        return false;
+    }
+    let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let Some((screen_tool, screen_path)) = request_context
+        .lines()
+        .rev()
+        .find_map(parse_claude_tool_line)
+    else {
+        return false;
+    };
+    if !screen_tool.eq_ignore_ascii_case("Read") || screen_path != path {
+        return false;
+    }
+    let requesting_line = request_context
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Requesting permission for:"))
+        .map(str::trim)
+        .next_back();
+    requesting_line.is_none_or(|requesting_line| requesting_line == path)
+}
+
+fn current_claude_menu_choices(screen_text: &str) -> Option<Vec<ClaudeApprovalChoice>> {
+    let menu = screen_text.rsplit_once("Do you want to proceed?")?.1;
+    let mut lines = menu.lines().map(str::trim).collect::<Vec<_>>();
+    while lines.first().is_some_and(|line| line.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let footer = lines.pop()?;
+    if !is_claude_menu_footer(footer) {
+        return None;
+    }
+    let mut choices = Vec::new();
+    let mut expected = 1usize;
+    for line in lines {
+        if line.is_empty() {
+            return None;
+        }
+        let line = line.strip_prefix('>').map(str::trim_start).unwrap_or(line);
+        let (number, label) = line.split_once(". ")?;
+        if number.parse::<usize>().ok()? != expected
+            || label.trim().is_empty()
+            || choices.len() >= 9
+            || label.chars().count() > 256
+        {
+            return None;
+        }
+        choices.push(ClaudeApprovalChoice {
+            value: number.to_string(),
+            label: label.trim().to_string(),
+        });
+        expected = expected.saturating_add(1);
+    }
+    (choices.len() >= 2).then_some(choices)
+}
+
+fn current_terminal_render(raw_text: &str) -> String {
+    let bytes = raw_text.as_bytes();
+    let mut index = 0;
+    let mut current_render_start = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' if bytes.get(index + 1) != Some(&b'\n') => {
+                current_render_start = index + 1;
+                index += 1;
+            }
+            b'\r' => index += 2,
+            b'\x08' | b'\t' => {
+                current_render_start = index + 1;
+                index += 1;
+            }
+            b'\x1b' => match bytes.get(index + 1) {
+                Some(b'[') => {
+                    let mut end = index + 2;
+                    while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                        end += 1;
+                    }
+                    if end == bytes.len() {
+                        current_render_start = bytes.len();
+                        break;
+                    }
+                    if bytes[end] != b'm' {
+                        current_render_start = end + 1;
+                    }
+                    index = end + 1;
+                }
+                Some(b']') => {
+                    let mut end = index + 2;
+                    let mut terminated = false;
+                    while end < bytes.len() {
+                        if bytes[end] == 0x07 {
+                            end += 1;
+                            terminated = true;
+                            break;
+                        }
+                        if bytes[end] == 0x1b && bytes.get(end + 1) == Some(&b'\\') {
+                            end += 2;
+                            terminated = true;
+                            break;
+                        }
+                        end += 1;
+                    }
+                    if !terminated {
+                        current_render_start = bytes.len();
+                        break;
+                    }
+                    index = end;
+                }
+                _ => {
+                    current_render_start = bytes.len();
+                    break;
+                }
+            },
+            _ => index += 1,
+        }
+    }
+    strip_terminal_controls(&raw_text[current_render_start..])
+}
+
+fn is_claude_menu_footer(line: &str) -> bool {
+    [
+        "Press Esc to cancel",
+        "Esc to cancel",
+        "Enter to confirm Ã‚Â· Esc to cancel",
+    ]
+    .iter()
+    .any(|footer| line.eq_ignore_ascii_case(footer))
+}
+
+fn parse_claude_tool_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let (tool_name, input) = line.split_once('(')?;
+    let input = input.strip_suffix(')')?;
+    if tool_name.is_empty() || tool_name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((tool_name, input))
+}
+
+fn claude_screen_request(screen_text: &str) -> Option<(Option<String>, Option<String>)> {
+    let prompt_start = screen_text.rfind("Do you want to proceed?")?;
+    let before_prompt = &screen_text[..prompt_start];
+    let context_start = before_prompt
+        .rfind("Do you want to proceed?")
+        .map(|index| index + "Do you want to proceed?".len())
+        .unwrap_or(0);
+    let request_context = &before_prompt[context_start..];
+    let requesting_line = request_context
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Requesting permission for:"))
+        .map(str::trim)
+        .rfind(|line| !line.is_empty());
+    let tool_line = request_context
+        .lines()
+        .rev()
+        .find_map(parse_claude_tool_line);
+    let (tool_name, command) = match (requesting_line, tool_line) {
+        (Some(command), Some((tool, tool_input))) if tool_input == command => {
+            (Some(tool.to_string()), Some(command.to_string()))
+        }
+        (Some(_), Some(_)) => return None,
+        (Some(command), None) => (None, Some(command.to_string())),
+        (None, Some((tool, tool_input))) if !tool_input.trim().is_empty() => {
+            (Some(tool.to_string()), Some(tool_input.to_string()))
+        }
+        _ => return None,
+    };
+    Some((tool_name, command))
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ClaudeApprovalChoice {
+    value: String,
+    label: String,
+}
+
+const CLAUDE_APPROVAL_INPUT_MAX_BYTES: usize = 16 * 1024;
+const CLAUDE_APPROVAL_INPUT_HEAD_CHARS: usize = 600;
+const CLAUDE_APPROVAL_INPUT_TAIL_CHARS: usize = 600;
+
+fn bounded_claude_tool_input(
+    input: &serde_json::Value,
+    raw: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>, usize) {
+    let rendered = match raw {
+        Some(text) => text.to_owned(),
+        None if input.is_null() => return (None, None, None, 0),
+        None => serde_json::to_string_pretty(input).unwrap_or_default(),
+    };
+    if rendered.len() <= CLAUDE_APPROVAL_INPUT_MAX_BYTES {
+        return (Some(rendered), None, None, 0);
+    }
+    let Some(serialized) = visible_json_excerpt_source(&rendered) else {
+        return (None, None, None, 0);
+    };
+    let characters = serialized.chars().collect::<Vec<_>>();
+    let head_len = CLAUDE_APPROVAL_INPUT_HEAD_CHARS.min(characters.len());
+    let tail_len = CLAUDE_APPROVAL_INPUT_TAIL_CHARS.min(characters.len().saturating_sub(head_len));
+    let head = characters[..head_len].iter().collect();
+    let tail = characters[characters.len() - tail_len..].iter().collect();
+    let omitted = characters.len().saturating_sub(head_len + tail_len);
+    (None, Some(head), Some(tail), omitted)
+}
+
+/// Preserve numeric tokens verbatim, decoding only string tokens to name invisible characters.
+fn visible_json_excerpt_source(mut json: &str) -> Option<String> {
+    let mut output = String::with_capacity(json.len());
+    while let Some(start) = json.find('"') {
+        output.push_str(&json[..start]);
+        let mut strings = serde_json::Deserializer::from_str(&json[start..]).into_iter::<String>();
+        let value = strings.next()?.ok()?;
+        output.push_str(&serde_json::to_string(&visible_control_text(&value)).ok()?);
+        json = &json[start + strings.byte_offset()..];
+    }
+    output.push_str(json);
+    Some(output)
+}
+
+fn visible_control_text(text: &str) -> String {
+    use std::fmt::Write;
+    const C0: [&str; 32] = [
+        "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "TAB", "LF", "VT", "FF",
+        "CR", "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM",
+        "SUB", "ESC", "FS", "GS", "RS", "US",
+    ];
+    const C1: [&str; 33] = [
+        "DEL", "PAD", "HOP", "BPH", "NBH", "IND", "NEL", "SSA", "ESA", "HTS", "HTJ", "VTS", "PLD",
+        "PLU", "RI", "SS2", "SS3", "DCS", "PU1", "PU2", "STS", "CCH", "MW", "SPA", "EPA", "SOS",
+        "SGCI", "SCI", "CSI", "ST", "OSC", "PM", "APC",
+    ];
+    let mut rendered = String::new();
+    for character in text.chars() {
+        let code = character as u32;
+        let name = match code {
+            0..=31 => C0[code as usize],
+            127..=159 => C1[(code - 127) as usize],
+            0x00a0 => "NO-BREAK SPACE",
+            0x00ad => "SOFT HYPHEN",
+            0x034f => "COMBINING GRAPHEME JOINER",
+            0x061c => "ARABIC LETTER MARK",
+            0x115f => "HANGUL CHOSEONG FILLER",
+            0x1160 => "HANGUL JUNGSEONG FILLER",
+            0x17b4 => "KHMER VOWEL INHERENT AQ",
+            0x17b5 => "KHMER VOWEL INHERENT AA",
+            0x180e => "MONGOLIAN VOWEL SEPARATOR",
+            0x200b => "ZERO WIDTH SPACE",
+            0x200c => "ZERO WIDTH NON-JOINER",
+            0x200d => "ZERO WIDTH JOINER",
+            0x200e => "LEFT-TO-RIGHT MARK",
+            0x200f => "RIGHT-TO-LEFT MARK",
+            0x2028 => "LINE SEPARATOR",
+            0x2029 => "PARAGRAPH SEPARATOR",
+            0x202a => "LEFT-TO-RIGHT EMBEDDING",
+            0x202b => "RIGHT-TO-LEFT EMBEDDING",
+            0x202c => "POP DIRECTIONAL FORMATTING",
+            0x202d => "LEFT-TO-RIGHT OVERRIDE",
+            0x202e => "RIGHT-TO-LEFT OVERRIDE",
+            0x202f => "NARROW NO-BREAK SPACE",
+            0x205f => "MEDIUM MATHEMATICAL SPACE",
+            0x2060 => "WORD JOINER",
+            0x2061 => "FUNCTION APPLICATION",
+            0x2062 => "INVISIBLE TIMES",
+            0x2063 => "INVISIBLE SEPARATOR",
+            0x2064 => "INVISIBLE PLUS",
+            0x2066 => "LEFT-TO-RIGHT ISOLATE",
+            0x2067 => "RIGHT-TO-LEFT ISOLATE",
+            0x2068 => "FIRST STRONG ISOLATE",
+            0x2069 => "POP DIRECTIONAL ISOLATE",
+            0x3000 => "IDEOGRAPHIC SPACE",
+            0xfeff => "BYTE ORDER MARK",
+            0x2000 => "EN QUAD",
+            0x2001 => "EM QUAD",
+            0x2002 => "EN SPACE",
+            0x2003 => "EM SPACE",
+            0x2004 => "THREE-PER-EM SPACE",
+            0x2005 => "FOUR-PER-EM SPACE",
+            0x2006 => "SIX-PER-EM SPACE",
+            0x2007 => "FIGURE SPACE",
+            0x2008 => "PUNCTUATION SPACE",
+            0x2009 => "THIN SPACE",
+            0x200a => "HAIR SPACE",
+            0x3c => "LESS-THAN SIGN",
+            0x3e => "GREATER-THAN SIGN",
+            0x0600..=0x0605
+            | 0x06dd
+            | 0x070f
+            | 0x0890..=0x0891
+            | 0x08e2
+            | 0x2065
+            | 0x206a..=0x206f
+            | 0xfff9..=0xfffb
+            | 0x110bd
+            | 0x110cd
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0001
+            | 0xe0020..=0xe007f => "FORMAT",
+            _ => {
+                rendered.push(character);
+                if character == '%' {
+                    rendered.push('%');
+                }
+                continue;
+            }
+        };
+        write!(rendered, "%u{{{code:04X}}}[{name}]").expect("writing to a String");
+    }
+    rendered
+}
+
+fn clip_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn claude_permission_tool_kind(tool_name: &str) -> &'static str {
+    match tool_name.to_ascii_lowercase().as_str() {
+        "bash" => "command",
+        "edit" | "write" | "multiedit" | "notebookedit" => "file_edit",
+        "read" => "file_read",
+        lower if lower.starts_with("mcp__") || lower == "mcp" => "mcp",
+        _ => "other",
+    }
+}
+
+fn claude_permission_display_input(request: &ClaudePermissionRequestRecord) -> Option<String> {
+    let tool_name = request.tool_name.as_deref()?.trim();
+    let input = request
+        .tool_input
+        .as_ref()
+        .filter(|input| !input.is_null())?;
+    let name = tool_name.to_ascii_lowercase();
+    let exact_text = match name.as_str() {
+        "bash" => input.get("command").and_then(serde_json::Value::as_str),
+        "read" | "edit" | "write" | "multiedit" | "notebookedit" => input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(serde_json::Value::as_str),
+        _ => None,
+    };
+    exact_text
+        .map(ToString::to_string)
+        .filter(|value| !value.is_empty())
+        .or_else(|| serde_json::to_string_pretty(input).ok())
+        .map(|value| clip_chars(&value, 256))
 }
 
 fn approval_command_from_text(text: &str) -> Option<String> {
@@ -3341,6 +3997,7 @@ fn event_id(session_id: &str, sequence: u64, source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::chat_transcript::normalize_chat_line;
 
     #[test]
     fn enqueue_failure_keeps_an_unchanged_chat_page_but_retries_a_cold_miss() {
@@ -3354,6 +4011,8 @@ mod tests {
             revision: "published-revision".into(),
             presentation: None,
             events: Vec::new(),
+            live_projections: Vec::new(),
+            live_removed_ids: Vec::new(),
             next_before: None,
             unchanged: true,
             reset: false,
@@ -3910,9 +4569,11 @@ mod tests {
             last_status_at: None,
             events: &events,
             output: &output,
+            raw_output: &output,
             transcript: &transcript,
             include_transcript: true,
             include_terminal_output: true,
+            claude_permission_request: None,
         });
 
         assert_eq!(chat_events.len(), 3);
@@ -3946,9 +4607,11 @@ mod tests {
             last_status_at: None,
             events: &[],
             output: &output,
+            raw_output: &output,
             transcript: &transcript,
             include_transcript: true,
             include_terminal_output: true,
+            claude_permission_request: None,
         });
 
         assert_eq!(chat_events.len(), 1);
@@ -3968,9 +4631,11 @@ mod tests {
             last_status_at: Some("2026-05-21T00:00:00.000Z"),
             events: &[],
             output: &output,
+            raw_output: &output,
             transcript: &transcript,
             include_transcript: true,
             include_terminal_output: true,
+            claude_permission_request: None,
         });
 
         assert_eq!(chat_events.len(), 1);
@@ -4012,9 +4677,11 @@ Do you want to proceed?
             last_status_at: None,
             events: &[],
             output: &output,
+            raw_output: &output,
             transcript: &transcript,
             include_transcript: false,
             include_terminal_output: false,
+            claude_permission_request: None,
         });
 
         let approval = chat_events
@@ -4027,6 +4694,688 @@ Do you want to proceed?
             .as_deref()
             .unwrap_or_default()
             .contains("Get-ChildItem -Path"));
+    }
+
+    #[test]
+    fn claude_permission_hook_builds_exact_approval_and_keeps_screen_choices() {
+        let output = output(
+            "Identifying Approval Needs\nBash(git status --short)\n\nRequesting permission for: git status --short\n\nDo you want to proceed?\n> 1. Yes\n> 2. Yes, don't ask again for Bash commands\n> 3. No\nPress Esc to cancel",
+        );
+        let transcript = transcript(Vec::new());
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({ "command": "git status --short" })),
+            description: Some("Check the working tree".to_string()),
+        };
+        assert!(claude_permission_request_matches_menu(
+            &request,
+            &output.text
+        ));
+        assert_eq!(
+            current_claude_menu_choices(&output.text).map(|choices| choices.len()),
+            Some(3)
+        );
+        let watch_events = map_watch_snapshot_to_chat_events(WatchSnapshotChatInput {
+            session_id: "agent-1",
+            provider: "claude",
+            current_status: Some("Action Needed"),
+            last_status_at: None,
+            events: &[],
+            output: &output,
+            raw_output: &output,
+            transcript: &transcript,
+            include_transcript: false,
+            include_terminal_output: false,
+            claude_permission_request: Some(&request),
+        });
+        let provider_event = normalize_chat_line(
+            "agent-1",
+            "claude",
+            r#"{"type":"system","subtype":"permission_request","tool_name":"Bash"}"#,
+            9,
+        )
+        .expect("Claude permission event");
+
+        let merged = merge_chat_events(watch_events, vec![provider_event]);
+        let approvals = merged
+            .iter()
+            .filter(|event| event.kind == AgentChatEventKind::Approval)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            approvals.len(),
+            2,
+            "an uncorrelated provider row stays separate"
+        );
+        let hook_approval = approvals
+            .iter()
+            .find(|event| event.source.as_deref() == Some("claude_permission_hook"))
+            .expect("hook approval remains independently visible");
+        assert_eq!(hook_approval.command.as_deref(), Some("git status --short"));
+        assert_eq!(
+            hook_approval.source.as_deref(),
+            Some("claude_permission_hook")
+        );
+        assert_eq!(hook_approval.metadata["claude_tool_kind"], "command");
+        assert!(hook_approval.metadata["claude_tool_input_json"]
+            .as_str()
+            .unwrap()
+            .contains("git status --short"));
+        assert_eq!(hook_approval.metadata["claude_request_inspectable"], true);
+        assert_eq!(
+            hook_approval.metadata["claude_description"],
+            "Check the working tree"
+        );
+        assert_eq!(
+            hook_approval.metadata["claude_approval_choices"][1]["value"],
+            "2"
+        );
+        assert_eq!(
+            hook_approval.metadata["claude_approval_choices"][1]["label"],
+            "Yes, don't ask again for Bash commands"
+        );
+    }
+
+    #[test]
+    fn claude_permission_hook_matches_tool_kinds_and_exact_inputs() {
+        for (tool_name, tool_input, expected_kind, expected_display) in [
+            (
+                "Bash",
+                serde_json::json!({ "command": "git status --short" }),
+                "command",
+                "git status --short",
+            ),
+            (
+                "Edit",
+                serde_json::json!({ "file_path": "src/main.rs", "old_string": "x", "new_string": "y" }),
+                "file_edit",
+                "src/main.rs",
+            ),
+            (
+                "Read",
+                serde_json::json!({ "file_path": "README.md" }),
+                "file_read",
+                "README.md",
+            ),
+            (
+                "mcp__filesystem__read_file",
+                serde_json::json!({ "path": "notes.md" }),
+                "mcp",
+                "{\n  \"path\": \"notes.md\"\n}",
+            ),
+            (
+                "CustomTool",
+                serde_json::json!({ "value": "exact" }),
+                "other",
+                "{\n  \"value\": \"exact\"\n}",
+            ),
+        ] {
+            let request = ClaudePermissionRequestRecord {
+                raw_tool_input: None,
+                session_id: None,
+                tool_name: Some(tool_name.to_string()),
+                tool_input: Some(tool_input),
+                description: None,
+            };
+            assert_eq!(claude_permission_tool_kind(tool_name), expected_kind);
+            assert_eq!(
+                claude_permission_display_input(&request).as_deref(),
+                Some(expected_display),
+                "tool {tool_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_permission_projection_bounds_large_input_and_reads_nested_description() {
+        let line = serde_json::json!({
+            "tool_name": "CustomTool",
+            "tool_input": {
+                "payload": format!("\u{85}\u{1b}\t{}\u{200b}", "x".repeat(20_000)),
+                "description": "Nested request description",
+            }
+        })
+        .to_string();
+        let (_, request) = crate::utils::parse_claude_permission_hook_record(&line).unwrap();
+        let empty_output = output("");
+        let approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            1,
+            Some("Action Required"),
+            &empty_output,
+            &empty_output.text,
+            Some(&request),
+        )
+        .expect("active hook always produces its request card");
+
+        assert!(approval.metadata["claude_tool_input_json"].is_null());
+        assert_eq!(
+            approval.metadata["claude_tool_input_head"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            CLAUDE_APPROVAL_INPUT_HEAD_CHARS
+        );
+        assert!(approval.metadata["claude_tool_input_head"]
+            .as_str()
+            .unwrap()
+            .contains("%u{0085}[NEL]%u{001B}[ESC]%u{0009}[TAB]"));
+        assert!(approval.metadata["claude_tool_input_tail"]
+            .as_str()
+            .unwrap()
+            .contains("%u{200B}[ZERO WIDTH SPACE]"));
+        assert_eq!(
+            approval.metadata["claude_tool_input_tail"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            CLAUDE_APPROVAL_INPUT_TAIL_CHARS
+        );
+        assert!(
+            approval.metadata["claude_tool_input_omitted_characters"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            approval.metadata["claude_description"],
+            "Nested request description"
+        );
+    }
+
+    #[test]
+    fn claude_permission_projection_preserves_large_integer_input_as_serialized_text() {
+        let input =
+            r#"{"resource_id":9007199254740993,"fraction":0.9999999999999999,"scale":1e500}"#;
+        let line = format!(r#"{{"tool_name":"CustomTool","tool_input":{input}}}"#);
+        let (_, request) = crate::utils::parse_claude_permission_hook_record(&line).unwrap();
+        let empty_output = output("");
+        let approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            1,
+            Some("Action Required"),
+            &empty_output,
+            &empty_output.text,
+            Some(&request),
+        )
+        .expect("active hook always produces its request card");
+
+        assert_eq!(
+            approval.metadata["claude_tool_input_json"].as_str(),
+            Some(input)
+        );
+        assert_eq!(approval.metadata["claude_request_inspectable"], true);
+    }
+
+    #[test]
+    fn active_claude_permission_hook_does_not_attach_an_old_menu_by_tool_name() {
+        let output = output(
+            "Bash(gitstatus--short)\nRequesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel",
+        );
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Read".to_string()),
+            tool_input: Some(serde_json::json!({ "file_path": "README.md" })),
+            description: Some("Read the project guide".to_string()),
+        };
+
+        let approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            1,
+            Some("Action Required"),
+            &output,
+            &output.text,
+            Some(&request),
+        )
+        .expect("hook approval is built from the active request");
+
+        assert_eq!(approval.source.as_deref(), Some("claude_permission_hook"));
+        assert_eq!(approval.title.as_deref(), Some("Read"));
+        assert_eq!(approval.command.as_deref(), Some("README.md"));
+        assert!(approval.metadata["claude_tool_input_json"]
+            .as_str()
+            .unwrap()
+            .contains("README.md"));
+        assert!(approval.metadata["claude_approval_choices"].is_null());
+    }
+
+    #[test]
+    fn read_permission_menu_matching_requires_the_exact_single_path_argument() {
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Read".to_string()),
+            tool_input: Some(serde_json::json!({ "file_path": "/workspace/src/note" })),
+            description: None,
+        };
+        let exact = "Read(/workspace/src/note)\nRequesting permission for: /workspace/src/note\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel";
+        assert!(claude_permission_request_matches_menu(&request, exact));
+
+        let prefix_collision = "Read(/workspace/src/notes)\nRequesting permission for: /workspace/src/notes\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel";
+        assert!(!claude_permission_request_matches_menu(
+            &request,
+            prefix_collision
+        ));
+
+        let additional_argument = ClaudePermissionRequestRecord {
+            tool_input: Some(serde_json::json!({
+                "file_path": "/workspace/src/note",
+                "offset": 1
+            })),
+            ..request
+        };
+        assert!(!claude_permission_request_matches_menu(
+            &additional_argument,
+            exact
+        ));
+    }
+
+    #[test]
+    fn current_claude_menu_uses_only_the_menu_after_the_latest_prompt() {
+        let complete = "Earlier menu\n> 1. Yes\n> 2. Preview only\n\nDo you want to proceed?\n> 1. Yes\n> 2. Yes, don't ask again\n> 3. No\nPress Esc to cancel";
+        let choices = current_claude_menu_choices(complete).expect("latest complete numbered menu");
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[1].value, "2");
+        assert_eq!(choices[1].label, "Yes, don't ask again");
+        let partial = "Do you want to proceed?\n> 1. Yes\n> 2. Yes, don't ask again\n> 3. No";
+        assert!(
+            current_claude_menu_choices(partial).is_none(),
+            "a partial render has no explicit completion footer"
+        );
+        let superseded = "Do you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel\n> 3. No";
+        assert!(
+            current_claude_menu_choices(superseded).is_none(),
+            "content after the footer invalidates the menu"
+        );
+
+        let erased = format!("{complete}\u{1b}[2J");
+        assert!(current_claude_menu_choices(&current_terminal_render(&erased)).is_none());
+
+        let cursor_moved = format!("{complete}\u{1b}[3C");
+        assert!(current_claude_menu_choices(&current_terminal_render(&cursor_moved)).is_none());
+
+        let repainted = format!("{complete}\u{1b}[2J\n{complete}");
+        assert!(current_claude_menu_choices(&current_terminal_render(&repainted)).is_some());
+    }
+
+    #[test]
+    fn active_bash_hook_rejects_a_conflicting_latest_request_line() {
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({ "command": "git status --short" })),
+            description: None,
+        };
+        let screen = "Bash(git status --short)\nRequesting permission for: git diff\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel";
+
+        assert!(!claude_permission_request_matches_menu(&request, screen));
+        assert!(claude_screen_request(screen).is_none());
+    }
+
+    #[test]
+    fn active_bash_hook_without_input_cannot_attach_actionable_choices() {
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: None,
+            description: None,
+        };
+        let screen = "Bash(git status --short)\nRequesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel";
+
+        assert!(!claude_permission_request_matches_menu(&request, screen));
+    }
+
+    #[test]
+    fn erased_complete_menu_does_not_publish_hook_choices() {
+        let menu = "Bash(git status --short)\nRequesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel";
+        let visible_output = output(menu);
+        let raw_output = format!("{menu}\u{1b}[2J");
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({ "command": "git status --short" })),
+            description: None,
+        };
+
+        let approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            1,
+            Some("Action Required"),
+            &visible_output,
+            &raw_output,
+            Some(&request),
+        )
+        .expect("the exact hook request remains visible");
+
+        assert!(approval.metadata["claude_approval_choices"].is_null());
+    }
+
+    #[test]
+    fn erased_request_header_cannot_authorize_a_later_menu() {
+        let request = ClaudePermissionRequestRecord {
+            raw_tool_input: None,
+            session_id: Some("claude-session-1".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({ "command": "git status --short" })),
+            description: None,
+        };
+        let stale_then_menu = concat!(
+            "Bash(git status --short)\n",
+            "Requesting permission for: git status --short\n",
+            "\u{001b}[2J\n",
+            "Do you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel"
+        );
+        let stale_output = output(stale_then_menu);
+        let approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            1,
+            Some("Action Required"),
+            &stale_output,
+            stale_then_menu,
+            Some(&request),
+        )
+        .expect("the active hook request remains visible");
+        assert!(approval.metadata["claude_approval_choices"].is_null());
+        assert!(approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            2,
+            Some("Action Required"),
+            &stale_output,
+            stale_then_menu,
+            None,
+        )
+        .is_none());
+
+        let repainted = concat!(
+            "\u{001b}[2J\n",
+            "Bash(git status --short)\n",
+            "Requesting permission for: git status --short\n",
+            "Do you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel"
+        );
+        let repainted_output = output(repainted);
+        let repainted_approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            3,
+            Some("Action Required"),
+            &repainted_output,
+            repainted,
+            Some(&request),
+        )
+        .expect("a fresh request header and completed menu share the current render");
+        assert_eq!(
+            repainted_approval.metadata["claude_approval_choices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn claude_screen_fallback_keeps_numbered_choices_only_for_a_complete_current_menu() {
+        let screen = output(
+            "Bash(git status --short)\nRequesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. Yes, don't ask again\n> 3. No\nPress Esc to cancel",
+        );
+        let approval = approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            7,
+            Some("Action Required"),
+            &screen,
+            &screen.text,
+            None,
+        )
+        .expect("a complete current screen menu is the no-hook fallback");
+
+        assert_eq!(approval.source.as_deref(), Some("watch_output"));
+        assert_eq!(
+            approval.metadata["approval_source"],
+            "claude_screen_fallback"
+        );
+        assert_eq!(
+            approval.metadata["claude_approval_choices"][1]["value"],
+            "2"
+        );
+        assert_eq!(
+            approval.metadata["claude_approval_choices"][1]["label"],
+            "Yes, don't ask again"
+        );
+        assert_eq!(approval.command.as_deref(), Some("git status --short"));
+
+        let partial = output(
+            "Bash(git status --short)\nRequesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. Y",
+        );
+        assert!(approval_event_from_watch_output(
+            "agent-1",
+            "claude",
+            8,
+            Some("Action Required"),
+            &partial,
+            &partial.text,
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn live_permission_overlay_preserves_archive_unchanged_and_tombstones_resolution() {
+        let watch_state = Arc::new(Mutex::new(AgentWatchState::new(
+            "agent-1".to_string(),
+            16,
+            1024,
+        )));
+        watch_state
+            .lock()
+            .expect("watch state")
+            .accept_claude_permission_request(ClaudePermissionRequestRecord {
+                raw_tool_input: None,
+                session_id: Some("claude-session".to_string()),
+                tool_name: Some("Bash".to_string()),
+                tool_input: Some(serde_json::json!({ "command": "git status" })),
+                description: None,
+            });
+        let snapshot = AgentArchiveCaptureSnapshot {
+            session_id: "agent-1".to_string(),
+            provider: "claude".to_string(),
+            resume_session: None,
+            fresh_provider_session_id: Some("claude-session".to_string()),
+            cleared_provider_sessions: Vec::new(),
+            current_status: "Action Required".to_string(),
+            last_status_at: None,
+            log_path: None,
+            agent_name: "Claude".to_string(),
+            agent_class: "Coder".to_string(),
+            workspace: String::new(),
+            agent_conversation_logging: AgentConversationLoggingSetting::Default,
+            watch_state: watch_state.clone(),
+        };
+        let mut page = AgentChatPage {
+            session_id: "agent-1".to_string(),
+            conversation_id: Some("conversation".to_string()),
+            generation: Some("generation".to_string()),
+            source_epoch: None,
+            recent_admission: None,
+            archive_read_ready: true,
+            revision: "archive-revision".to_string(),
+            presentation: None,
+            events: Vec::new(),
+            live_projections: Vec::new(),
+            live_removed_ids: Vec::new(),
+            next_before: None,
+            unchanged: true,
+            reset: false,
+            older_page: false,
+            progress: "capture_source_replaced".to_string(),
+            aliases: Vec::new(),
+            removed_ids: Vec::new(),
+            detail: None,
+            revalidated_ids: None,
+            bytes_read: 0,
+            records_decoded: 0,
+        };
+
+        overlay_current_claude_permission_approval(&mut page, &snapshot);
+        assert!(page.unchanged);
+        let approval_id = page.live_projections[0].id.clone();
+        assert_eq!(
+            page.live_projections[0].metadata["chat_live_projection"],
+            true
+        );
+
+        watch_state
+            .lock()
+            .expect("watch state")
+            .clear_claude_permission_request();
+        page.live_projections.clear();
+        overlay_current_claude_permission_approval(&mut page, &snapshot);
+
+        assert!(page.unchanged);
+        assert!(page.removed_ids.is_empty());
+        assert_eq!(page.live_removed_ids, [approval_id]);
+        assert!(page.live_projections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn production_chat_page_overlays_the_watcher_request_after_archive_read() {
+        let env_lock = crate::utils::wardian_test_env_lock_async().await;
+        let temp = tempfile::tempdir().expect("isolated Wardian home");
+        let _home = WardianHomeGuard::set(&env_lock, temp.path());
+        crate::utils::save_shell_settings(&crate::utils::ShellSettings {
+            conversation_logging: ConversationLoggingSetting::Enabled,
+            ..Default::default()
+        })
+        .expect("enable archive reads");
+
+        let state = AppState::new();
+        let watch_state = Arc::new(Mutex::new(AgentWatchState::new(
+            "agent-1".to_string(),
+            32,
+            4096,
+        )));
+        {
+            let mut watch = watch_state.lock().expect("watch state");
+            watch.push_output(
+                b"Bash(git status --short)\nRequesting permission for: git status --short\nDo you want to proceed?\n> 1. Yes\n> 2. No\nPress Esc to cancel",
+            );
+            watch.accept_claude_permission_request(ClaudePermissionRequestRecord {
+                raw_tool_input: None,
+                session_id: Some("claude-session-one".to_string()),
+                tool_name: Some("Bash".to_string()),
+                tool_input: Some(serde_json::json!({
+                    "command": "git status --short",
+                    "description": "Check the working tree"
+                })),
+                description: None,
+            });
+        }
+        state.agents.lock().await.insert(
+            "agent-1".to_string(),
+            crate::state::ActiveAgent {
+                config: Arc::new(Mutex::new(wardian_core::models::AgentConfig {
+                    session_id: "agent-1".to_string(),
+                    session_name: "Claude One".to_string(),
+                    agent_class: "Coder".to_string(),
+                    provider: "claude".to_string(),
+                    folder: temp.path().to_string_lossy().to_string(),
+                    fresh_provider_session_id: Some("claude-session-one".to_string()),
+                    conversation_logging: AgentConversationLoggingSetting::Default,
+                    ..Default::default()
+                })),
+                child_process: None,
+                background_processes: Vec::new(),
+                memory_capability: None,
+                runtime_generation: None,
+                process_id: None,
+                query_count: Arc::new(Mutex::new(0)),
+                init_timestamp: Arc::new(Mutex::new(None)),
+                last_query_timestamp: Arc::new(Mutex::new(None)),
+                current_status: Arc::new(Mutex::new("Action Required".to_string())),
+                last_status_at: Arc::new(Mutex::new(None)),
+                watch_state,
+                terminal_title: Arc::new(Mutex::new(String::new())),
+                last_output_at: Arc::new(Mutex::new(None)),
+                log_path: Arc::new(Mutex::new(None)),
+                log_last_modified: Arc::new(Mutex::new(None)),
+                #[cfg(windows)]
+                job_object: None,
+            },
+        );
+
+        let page = load_agent_chat_page_with_preview_for_state(
+            &state,
+            "agent-1".to_string(),
+            None,
+            None,
+            None,
+            None,
+            RecentChatRead::default(),
+        )
+        .await
+        .expect("authorized archive page with live hook projection");
+
+        let approval = page
+            .live_projections
+            .iter()
+            .find(|event| event.source.as_deref() == Some("claude_permission_hook"))
+            .expect("live hook projection is present on the production Chat page");
+        let approval_id = approval.id.clone();
+        assert_eq!(approval.title.as_deref(), Some("Bash"));
+        assert_eq!(approval.command.as_deref(), Some("git status --short"));
+        assert!(approval.metadata["claude_tool_input_json"]
+            .as_str()
+            .unwrap()
+            .contains("git status --short"));
+        assert_eq!(
+            approval.metadata["claude_description"],
+            "Check the working tree"
+        );
+        assert!(approval.metadata["claude_approval_choices"].is_null());
+
+        let watch_state = state
+            .agents
+            .lock()
+            .await
+            .get("agent-1")
+            .expect("Claude agent")
+            .watch_state
+            .clone();
+        watch_state
+            .lock()
+            .expect("watch state")
+            .clear_claude_permission_request();
+        let resolved_page = load_agent_chat_page_with_preview_for_state(
+            &state,
+            "agent-1".to_string(),
+            None,
+            None,
+            None,
+            None,
+            RecentChatRead::default(),
+        )
+        .await
+        .expect("subsequent authorized archive page");
+        assert!(resolved_page
+            .live_projections
+            .iter()
+            .all(|event| event.source.as_deref() != Some("claude_permission_hook")));
+        assert!(resolved_page.removed_ids.is_empty());
+        assert!(resolved_page.live_removed_ids.contains(&approval_id));
+        assert!(!resolved_page.unchanged);
     }
 
     #[test]
@@ -6218,9 +7567,11 @@ Do you want to proceed?
             last_status_at: None,
             events: &[],
             output: &output,
+            raw_output: &output,
             transcript: &transcript,
             include_transcript: include_watch_fallback,
             include_terminal_output: include_watch_fallback,
+            claude_permission_request: None,
         });
         let chat_events = merge_chat_events(watch_events, provider_events);
 
@@ -6281,9 +7632,11 @@ Do you want to proceed?
             last_status_at: None,
             events: &[],
             output: &output,
+            raw_output: &output,
             transcript: &transcript,
             include_transcript: false,
             include_terminal_output: false,
+            claude_permission_request: None,
         });
 
         let chat_events = merge_chat_events(watch_events, provider_events);
