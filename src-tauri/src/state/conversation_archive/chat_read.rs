@@ -28,12 +28,17 @@ use super::storage::digest;
 #[cfg(test)]
 use super::storage::valid_ref;
 use super::ConversationArchiveContext;
+#[cfg(test)]
+use crate::delivery::claude_mod::{ChatPromptReceipts, PROMPT_DELIVERY, PROMPT_STATUS};
 
 #[path = "chat_archive_bootstrap.rs"]
 mod cold_bootstrap;
 #[cfg(test)]
 #[path = "chat_read_packed_recent.rs"]
 pub(super) mod packed_recent;
+#[cfg(test)]
+#[path = "chat_pending_bridge_tests.rs"]
+mod pending_bridge_tests;
 #[cfg(test)]
 #[path = "chat_preview_bridge.rs"]
 mod preview_bridge;
@@ -442,6 +447,10 @@ pub(crate) fn header(event: &AgentChatEvent) -> AgentChatEvent {
         "chat_turn_membership_contradiction",
         "chat_turn_membership_contradicted_root",
         "chat_turn_membership_expected_provider_turn",
+        #[cfg(test)]
+        PROMPT_DELIVERY,
+        #[cfg(test)]
+        PROMPT_STATUS,
     ] {
         if let Some(value) = event.metadata.get(key) {
             if let Some(value) = value.as_str() {
