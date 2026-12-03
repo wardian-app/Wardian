@@ -497,13 +497,14 @@ mod tests {
     #[test]
     fn watch_state_sanitizes_default_output_and_keeps_raw_snapshot_opt_in() {
         let mut state = AgentWatchState::new("agent-1".to_string(), 16, 1024);
-        state.push_output("\u{1b}[31mred\u{1b}[0m".as_bytes());
+        let terminal_text = "\x1b[31mred\x1b[0m\x1b[2Ctext";
+        state.push_output(terminal_text.as_bytes());
 
         let snapshot = state.snapshot_since(None, Some(1024)).unwrap();
         let raw = state.raw_snapshot_since(None, Some(1024)).unwrap();
 
-        assert_eq!(snapshot.output.text, "red");
-        assert_eq!(raw.text, "\u{1b}[31mred\u{1b}[0m");
+        assert_eq!(snapshot.output.text, "red  text");
+        assert_eq!(raw.text, terminal_text);
     }
 
     #[test]
