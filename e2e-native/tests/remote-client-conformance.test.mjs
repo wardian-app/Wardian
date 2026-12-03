@@ -684,7 +684,8 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   });
   assert.ok(chatAgent.session_id);
   const clientChatPath = `/remote/client/v1/agents/${chatAgent.session_id}/chat`;
-  const longDetail = "Paged client chat detail body. ".repeat(1_400);
+  // The provider adapter normalizes edge whitespace before archiving the body.
+  const longDetail = "Paged client chat detail body. ".repeat(1_400).trimEnd();
   const clientChatPage = await waitForRemoteClientCondition({
     timeoutMs: REMOTE_CHAT_READY_TIMEOUT_MS,
     intervalMs: 250,
@@ -695,9 +696,11 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
       timeoutMs,
     }),
     inspect: (response) => {
-      assert.equal(response.status, 200, response.body);
       assertClientBoundary(response, clientOrigin);
       const candidate = JSON.parse(response.body);
+      // A newly spawned agent can have a transiently busy archive read.
+      if (response.status === 503 && candidate.error === "service_unavailable") return { ready: false };
+      assert.equal(response.status, 200, response.body);
       return {
         ready: candidate.events?.length === 80
           && candidate.progress === "ready"
