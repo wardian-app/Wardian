@@ -46,33 +46,32 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 emit({ type: "init", session_id: providerSessionId, timestamp: new Date().toISOString() });
 
-// The mock consumes the canonical task directly; no prompt parsing or PTY wake.
-(async () => {
-  let cursor;
-  while (true) {
-    const args = ["message", "receive", "--timeout-ms", "1000"];
-    if (cursor) args.push("--cursor", cursor);
-    const received = spawnSync(cli, args, { encoding: "utf8", env: process.env });
-    if (received.status !== 0) throw new Error("canonical receive failed");
-    const page = JSON.parse(received.stdout);
-    cursor = page.next_cursor;
-    const task = page.messages.find((row) => row.kind === "task");
-    if (!task) { await sleep(100); continue; }
-    emit({ type: "model", content: "partial model response, not a turn completion" });
-    await sleep(1200);
-    emit({ type: "result", status: "success" });
-    const reply = spawnSync(cli, ["message", "reply", task.interaction_id, "--status", "done", "--stdin"], {
-      input: "automation output complete", encoding: "utf8", env: process.env,
-    });
-    if (markerPath) fs.writeFileSync(markerPath, JSON.stringify({
-      completed: true, requestId: task.interaction_id, replyStatus: reply.status,
-      replyStdout: reply.stdout, replyStderr: reply.stderr, at: new Date().toISOString(),
-    }));
-    if (reply.status !== 0) throw new Error("canonical reply failed; no replay");
-    setInterval(() => {}, 1000);
-    return;
-  }
-})().catch((error) => { console.error(error.message); process.exitCode = 1; });
+// Capture the request ID from the task submitted on this mock's live terminal.
+process.stdin.setRawMode?.(true);
+process.stdin.setEncoding("utf8");
+let input = "";
+async function onInput(chunk) {
+  input += chunk;
+  if (!input.endsWith("Printing a final answer alone does not record the structured reply.\\r")) return;
+  const requestId = input.match(/Wardian request id: (ask_[a-f0-9]+)/u)?.[1];
+  if (!requestId || !input.includes("Complete this automation node.")) return;
+
+  process.stdin.off("data", onInput);
+  emit({ type: "user" });
+  emit({ type: "model", content: "partial model response, not a turn completion" });
+  await sleep(1200);
+  emit({ type: "result", status: "success" });
+  const reply = spawnSync(cli, ["message", "reply", requestId, "--status", "done", "--stdin"], {
+    input: "automation output complete", encoding: "utf8", env: process.env, timeout: 5000,
+  });
+  if (markerPath) fs.writeFileSync(markerPath, JSON.stringify({
+    completed: true, requestId, replyStatus: reply.status,
+    replyStdout: reply.stdout, replyStderr: reply.stderr, at: new Date().toISOString(),
+  }));
+  if (reply.status !== 0) throw new Error("canonical reply failed; no replay");
+  setInterval(() => {}, 1000);
+}
+process.stdin.on("data", onInput);
 `,
     "utf8",
   );

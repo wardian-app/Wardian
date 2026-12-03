@@ -421,7 +421,7 @@ async fn commit_spawn_registration(
     let expected_class = agent.agent_class.clone();
     let expected_folder = agent.folder.clone();
     let expected_resume = agent.resume_session.clone();
-    let expected_fresh = agent.fresh_provider_session_id.clone();
+    let expected_pending_pi = agent.pending_pi_session_id().map(str::to_owned);
     let saved_model = recovery_model.clone();
     let saved = tokio::task::spawn_blocking(move || {
         std::fs::read_to_string(state_path)
@@ -437,13 +437,12 @@ async fn commit_spawn_registration(
                         && config.agent_class == expected_class
                         && config.folder == expected_folder
                         && config.resume_session == expected_resume
-                        // The Codex fresh marker belongs to live capture provenance.
-                        // Both launch paths prove the saved identity through resume_session.
-                        && match &saved_model {
-                            Some(model) => config.model.as_ref() == Some(model),
-                            None if expected_provider == "codex" => true,
-                            None => config.fresh_provider_session_id == expected_fresh,
-                        }
+                        // The roster persists a pending Pi reservation. For other
+                        // launches the fresh marker belongs to live capture provenance.
+                        && config.pending_pi_session_id() == expected_pending_pi.as_deref()
+                        && saved_model
+                            .as_ref()
+                            .is_none_or(|model| config.model.as_ref() == Some(model))
                 })
             })
     })
@@ -555,6 +554,15 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_codex_spawn_registers_after_the_observer_expires() {
+        assert_spawn_registers_after_observer_expires("codex").await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_mock_spawn_registers_with_the_saved_resume_identity() {
+        assert_spawn_registers_after_observer_expires("mock").await;
+    }
+
+    async fn assert_spawn_registers_after_observer_expires(provider: &str) {
         use crate::control::test_support::TestWardianHome;
         use wardian_core::{
             agent_spawn::{self, AgentSpawnRequest},
@@ -569,9 +577,9 @@ mod tests {
         let operation_id = agent_spawn::new_operation_id();
         let config = AgentConfig {
             session_id: agent_id.clone(),
-            session_name: "late-codex-fixture".into(),
+            session_name: format!("late-{provider}-fixture"),
             agent_class: "Coder".into(),
-            provider: "codex".into(),
+            provider: provider.into(),
             folder: home.path().to_string_lossy().into_owned(),
             ..Default::default()
         };
@@ -612,12 +620,11 @@ mod tests {
         assert_eq!(launching.state, AgentSpawnState::Launching);
         assert_eq!(launching.attempt_id.as_deref(), Some(attempt.as_str()));
 
-        let mut config = config;
-        crate::manager::apply_provider_identity("codex", &mut config, &native_id).unwrap();
-        assert_eq!(
-            config.fresh_provider_session_id.as_deref(),
-            Some(native_id.as_str())
-        );
+        let config = AgentConfig {
+            resume_session: Some(native_id.clone()),
+            fresh_provider_session_id: Some(native_id.clone()),
+            ..config
+        };
         let mut active = crate::restored_agent_without_process(
             config.clone(),
             "Idle",
