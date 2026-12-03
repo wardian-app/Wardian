@@ -259,21 +259,22 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
     await closeResource(driver, additional.subscription_id);
   }
 
-  for (const authorization of [{}, { agentId }]) {
+  // Trusted Workbench opens and agent-scoped opens have different authority.
+  const trustedSystem = await invokeTauri(driver, "open_file_resource", request(systemFile));
+  await closeResource(driver, trustedSystem.subscription_id);
+  await expectFileError(
+    driver,
+    "open_file_resource",
+    request(systemFile, { agentId }),
+    "unauthorized_path",
+  );
+  if (escapeFile) {
     await expectFileError(
       driver,
       "open_file_resource",
-      request(systemFile, authorization),
+      request(escapeFile, { agentId }),
       "unauthorized_path",
     );
-    if (escapeFile) {
-      await expectFileError(
-        driver,
-        "open_file_resource",
-        request(escapeFile, authorization),
-        "unauthorized_path",
-      );
-    }
   }
 
   const grant = await invokeTauri(driver, "debug_grant_file_resource_for_e2e", {
@@ -296,12 +297,12 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
     request(fixtures.pickerSibling, { capabilityId: grant.capability_id }),
     "unauthorized_path",
   );
-  await expectFileError(
+  const trustedSibling = await invokeTauri(
     driver,
     "open_file_resource",
     request(fixtures.pickerSibling),
-    "unauthorized_path",
   );
+  await closeResource(driver, trustedSibling.subscription_id);
   await closeResource(driver, picked.subscription_id);
   await closeResource(driver, restoredPicked.subscription_id);
 
