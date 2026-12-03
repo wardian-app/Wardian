@@ -60,11 +60,33 @@ jobs:
             -Value "--remote-debugging-port=0" `
             -PropertyType String `
             -Force | Out-Null
-      - name: Run nightly-tier native suite
-        run: npm run test:e2e:native:nightly
+      - name: Run the eight issue 1928 files independently
+        shell: pwsh
+        run: |
+          $cases = @(
+            'automation-completion-native'
+            'automation-message-send-native'
+            'run-view-native'
+            'cli-shared-state-native'
+            'spawn-generated-name-native'
+            'provider-advanced-config-native'
+            'provider-readiness-native'
+            'temporary-workers-native'
+          )
+          $failed = @()
+          foreach ($case in $cases) {
+            Write-Output "::group::$case"
+            $env:WARDIAN_E2E_NATIVE_HOME = Join-Path $env:GITHUB_WORKSPACE ".tmp/e2e-native/wardian-e2e-1928-$case"
+            $env:WARDIAN_HOME = $env:WARDIAN_E2E_NATIVE_HOME
+            npm run test:e2e:native -- "e2e-native/tests/$case.test.mjs"
+            $result = $LASTEXITCODE
+            Write-Output "ISO_RESULT $case exit=$result"
+            Write-Output "::endgroup::"
+            if ($result -ne 0) { $failed += $case }
+          }
+          if ($failed.Count) { throw ("Standalone failures: " + ($failed -join ', ')) }
         env:
-          WARDIAN_HOME: ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
-          WARDIAN_E2E_NATIVE_HOME: ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
+          WARDIAN_NATIVE_SKIP_BUILD: "1"
           WARDIAN_NATIVE_SESSION_START_ATTEMPTS: "3"
       - name: Upload failure artifacts
         if: failure()
@@ -73,5 +95,5 @@ jobs:
           name: native-nightly-results
           if-no-files-found: warn
           path: |
-            ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
+            ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-1928-*
             e2e/screenshots/
