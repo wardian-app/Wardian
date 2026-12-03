@@ -105,5 +105,5 @@ jobs:
           name: native-nightly-results
           if-no-files-found: warn
           path: |
-            ${{ runner.temp }}/native-1928-*/
+            ${{ runner.temp }}/native-1928-*/wardian-e2e-native-*/artifacts/
             e2e/screenshots/
