@@ -10,6 +10,15 @@ on:
     # 04:00 UTC, after the working day in the maintainer's timezone.
     - cron: "0 4 * * *"
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Exact revision to test
+        required: true
+        type: string
+      targets:
+        description: Comma-separated native test basenames
+        required: true
+        type: string
 
 jobs:
   native-nightly:
@@ -18,6 +27,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
@@ -60,11 +71,32 @@ jobs:
             -Value "--remote-debugging-port=0" `
             -PropertyType String `
             -Force | Out-Null
-      - name: Run nightly-tier native suite
-        run: npm run test:e2e:native:nightly
+      - name: Run each native file in its own home
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          git rev-parse HEAD
+          $failures = @()
+          foreach ($name in ($env:NATIVE_TARGETS -split ',')) {
+            if ($name -cnotmatch '^[a-z0-9-]+$') { throw "Invalid native test basename" }
+            $target = "e2e-native/tests/$name.test.mjs"
+            if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw "Missing test $target" }
+            $run = Join-Path $env:RUNNER_TEMP ("native-1928-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+            New-Item -ItemType Directory -Path $run | Out-Null
+            $env:TEMP = $run
+            $env:TMP = $run
+            $env:WARDIAN_HOME = Join-Path $run "wardian-e2e-native-$name"
+            $env:WARDIAN_E2E_NATIVE_HOME = $env:WARDIAN_HOME
+            Write-Host "START $target"
+            npm run test:e2e:native -- $target
+            $code = $LASTEXITCODE
+            Write-Host "RESULT $target exit=$code"
+            if ($code -ne 0) { $failures += $target }
+          }
+          if ($failures.Count -gt 0) { throw "Failed files: $($failures -join ', ')" }
         env:
-          WARDIAN_HOME: ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
-          WARDIAN_E2E_NATIVE_HOME: ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
+          NATIVE_TARGETS: ${{ inputs.targets }}
+          WARDIAN_NATIVE_SKIP_BUILD: "1"
           WARDIAN_NATIVE_SESSION_START_ATTEMPTS: "3"
       - name: Upload failure artifacts
         if: failure()
@@ -73,5 +105,5 @@ jobs:
           name: native-nightly-results
           if-no-files-found: warn
           path: |
-            ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
+            ${{ runner.temp }}/native-1928-*/
             e2e/screenshots/
