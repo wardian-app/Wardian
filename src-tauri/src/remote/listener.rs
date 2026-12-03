@@ -153,7 +153,7 @@ mod tests {
     #[cfg(windows)]
     mod socket_inheritance {
         use super::*;
-        use std::ffi::OsString;
+        use std::ffi::OsStr;
         use std::io;
         use std::os::windows::{
             ffi::OsStrExt,
@@ -170,9 +170,9 @@ mod tests {
             winbase::{CREATE_NO_WINDOW, CREATE_SUSPENDED, WAIT_OBJECT_0},
         };
 
-        const FIXTURE: &str =
-            "remote::listener::tests::socket_inheritance::isolated_rebind_fixture";
-        const FIXTURE_ARGS: [&str; 3] = ["--exact", FIXTURE, "--ignored"];
+        const FIXTURE_ARGV0: &str = "wardian-gateway-rebind-fixture";
+        const TEST_NAME: &str =
+            "remote::listener::tests::socket_inheritance::child_cannot_keep_the_gateway_port_bound_after_shutdown";
         const FIXTURE_SUCCESS: u32 = 73;
         const CHILD_TIMEOUT_MS: u32 = 5_000;
 
@@ -182,14 +182,10 @@ mod tests {
         }
 
         impl TestChild {
-            fn spawn(arguments: &[&str], inherit_handles: bool) -> io::Result<Self> {
+            fn spawn(command_line: &str, inherit_handles: bool) -> io::Result<Self> {
                 let executable = std::env::current_exe()?;
                 let program: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
-                let mut command = OsString::from("\"");
-                command.push(executable.as_os_str());
-                command.push("\" ");
-                command.push(arguments.join(" "));
-                let mut command: Vec<_> = command.encode_wide().chain([0]).collect();
+                let mut command: Vec<_> = command_line.encode_utf16().chain([0]).collect();
 
                 // SAFETY: These Win32 records permit zero initialization.
                 let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -270,13 +266,23 @@ mod tests {
             }
         }
 
-        #[test]
-        fn child_cannot_keep_the_gateway_port_bound_after_shutdown() {
+        #[tokio::test]
+        async fn child_cannot_keep_the_gateway_port_bound_after_shutdown() {
+            // CreateProcessW takes the executable path separately from argv[0].
+            // Only the isolated invocation receives this name and exact filter.
+            if std::env::args_os().next().as_deref() == Some(OsStr::new(FIXTURE_ARGV0)) {
+                assert!(std::env::args().skip(1).eq(["--exact", TEST_NAME]));
+                isolated_rebind_fixture().await;
+                // A filter matching no tests exits with zero instead.
+                std::process::exit(FIXTURE_SUCCESS as i32);
+            }
+
             // The isolated test inherits no handles from the normal test
             // runner. Its job owns both generations if the test times out.
             let job =
                 crate::utils::process::create_kill_on_close_job("gateway socket test").unwrap();
-            let fixture = TestChild::spawn(&FIXTURE_ARGS, false).unwrap();
+            let fixture =
+                TestChild::spawn(&format!("{FIXTURE_ARGV0} --exact {TEST_NAME}"), false).unwrap();
             job.assign_process(fixture.process.as_raw_handle() as isize)
                 .unwrap();
             fixture.resume().unwrap();
@@ -287,11 +293,7 @@ mod tests {
             );
         }
 
-        #[tokio::test]
-        #[ignore = "invoked in isolation by child_cannot_keep_the_gateway_port_bound_after_shutdown"]
         async fn isolated_rebind_fixture() {
-            assert!(std::env::args().skip(1).eq(FIXTURE_ARGS));
-
             let gateway = RemoteListener::default();
             let addr = unused_addr().await;
             gateway
@@ -300,7 +302,7 @@ mod tests {
                 .unwrap();
             // Windows copies inheritable handles at creation. The primary
             // thread stays suspended, so it holds them without executing code.
-            let child = TestChild::spawn(&[], true).unwrap();
+            let child = TestChild::spawn("wardian-suspended-child", true).unwrap();
             assert!(child.is_alive());
 
             gateway.shutdown().await.unwrap();
@@ -310,11 +312,6 @@ mod tests {
                 rebound.is_ok(),
                 "child retained the gateway listener: {rebound:?}"
             );
-            drop(rebound);
-            drop(child);
-            // Libtest returns zero when a filter matches nothing. Only the
-            // isolated fixture can report that it completed these assertions.
-            std::process::exit(FIXTURE_SUCCESS as i32);
         }
     }
 
