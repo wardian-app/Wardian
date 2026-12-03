@@ -69,7 +69,13 @@ test("new source suites register nightly predicates and manual real execution wi
     assert.ok(nightly.some((file) => file.endsWith(name)));
   }
   assert.ok(normalize(nativeE2eTestTargets({ tier: "manual" })).some((file) => file.endsWith("provider-interactive-actions-real-native.test.mjs")));
-  assert.equal(nativeE2eTestTargets({ tier: "ci" }).length, 4);
+  // The CI tier grows with other suites; what must hold is that none of these
+  // provider suites joins it.
+  const ci = normalize(nativeE2eTestTargets({ tier: "ci" }));
+  for (const name of ["provider-cost-evidence.test.mjs", "provider-interactive-evidence.test.mjs",
+    "provider-interactive-actions-real-native.test.mjs"]) {
+    assert.ok(!ci.some((file) => file.endsWith(name)), `${name} must not run in the CI tier`);
+  }
 });
 
 test("manual suite without opt-in skips before accessing an app, profile, driver or provider", () => {
