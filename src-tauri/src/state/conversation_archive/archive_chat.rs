@@ -10,8 +10,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use wardian_core::conversations::{
     ConversationIndexEntry, ConversationLoggingSetting, ConversationManifest,
-    ConversationNarrativeRecord, ConversationRecordKind, ConversationTurnRecord,
-    CONVERSATION_SCHEMA, CONVERSATION_TURNS_SCHEMA,
+    ConversationNarrativeRecord, ConversationRecordKind, ConversationTextArtifactProof,
+    ConversationTurnRecord, CONVERSATION_SCHEMA, CONVERSATION_TURNS_SCHEMA,
 };
 use wardian_core::models::chat::{
     AgentChatAlias, AgentChatDetail, AgentChatEvent, AgentChatEventKind, AgentChatPage,
@@ -22,9 +22,9 @@ use wardian_core::models::chat::{
 mod presentation;
 
 use super::chat_read::{clip, header, inline_body_text, BODY_BYTES, IPC_BYTES, PREVIEW_BYTES};
-use super::storage::digest;
 use super::storage::{
-    capture_state_path, conversation_dir, index_path, is_reparse_point, open_read_nofollow,
+    capture_state_path, conversation_dir, digest, index_path, is_reparse_point, open_read_nofollow,
+    valid_ref,
 };
 use super::ConversationArchiveContext;
 use crate::commands::provider_log_acquisition::{
@@ -305,6 +305,7 @@ struct NarrativePosition {
     seq: u64,
     refs: Vec<String>,
     artifacts: Vec<String>,
+    text_artifact_proof: Option<ConversationTextArtifactProof>,
     missing_event: bool,
 }
 
@@ -321,7 +322,8 @@ struct EventPosition {
 /// retaining their bodies or changing the archive.
 #[derive(Debug)]
 struct CommentaryPosition {
-    key: String,
+    scope: String,
+    inline_body: Option<(String, u64)>,
     epoch: String,
     start: u64,
     end: u64,
@@ -358,21 +360,22 @@ impl CommentaryPosition {
         let epoch = field("chat_source_epoch")?;
         let start = event.metadata["chat_source_start"].as_u64()?;
         let end = event.metadata["chat_source_end"].as_u64()?;
-        let text = event
+        let inline_body = event
             .text
             .as_deref()
-            .filter(|text| !text.trim().is_empty())?;
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| (digest(text.as_bytes()), text.len() as u64));
         Some(Self {
-            key: hash_json(&(
+            scope: hash_json(&(
                 &event.session_id,
                 field("provider_session_id")?,
                 field("provider_turn_id")?,
                 field("log_path")?,
                 field("request_root_id"),
                 epoch,
-                digest(text.as_bytes()),
             ))
             .ok()?,
+            inline_body,
             epoch: epoch.to_owned(),
             start,
             end,
@@ -528,6 +531,12 @@ impl ConversationPositions {
                 }
                 Ok(NarrativePosition {
                     seq: record.seq,
+                    text_artifact_proof: record.text_artifact_proof.filter(|proof| {
+                        record.event_refs.len() == 1
+                            && record.artifact_refs.contains(&proof.reference)
+                            && proof.bytes > 0
+                            && valid_ref(&proof.sha256)
+                    }),
                     artifacts: record.artifact_refs.clone(),
                     missing_event: record.event_refs.is_empty()
                         && !matches!(record.kind, ConversationRecordKind::Lifecycle)
@@ -631,18 +640,36 @@ impl ConversationPositions {
                 .collect();
             self.rows.sort_by_key(|row| (row.seq, row.event));
             self.commentary.clear();
-            let mut pairs = HashMap::<&str, Vec<(usize, &CommentaryPosition)>>::new();
+            let mut pairs = HashMap::<_, Vec<_>>::new();
             for (index, row) in self.rows.iter().enumerate() {
-                if let Some(position) = &self.events.frames[row.event].1.commentary {
+                let event = &self.events.frames[row.event].1;
+                let Some(position) = &event.commentary else {
+                    continue;
+                };
+                // Use the writer's proof only for the artifact this event owns.
+                // Excerpts do not identify an entire commentary message.
+                let body = match (&position.inline_body, &event.body) {
+                    (Some((sha256, bytes)), Ok(None)) => Some((sha256.as_str(), *bytes)),
+                    (None, Ok(Some(reference))) => self.narrative.frames[row.narrative]
+                        .1
+                        .text_artifact_proof
+                        .as_ref()
+                        .filter(|proof| &proof.reference == reference)
+                        .map(|proof| (proof.sha256.as_str(), proof.bytes)),
+                    _ => None,
+                };
+                if let Some(body) = body {
                     pairs
-                        .entry(&position.key)
+                        .entry((position.scope.as_str(), body))
                         .or_default()
                         .push((index, position));
                 }
             }
             for pair in pairs.values() {
-                if let [(a, stream), (b, completion)] = pair.as_slice() {
-                    if !stream.completion && completion.completion && stream.end <= completion.start
+                if let [(a, first), (b, second)] = pair.as_slice() {
+                    // Codex can record the two observations in either order.
+                    if first.completion != second.completion
+                        && (first.end <= second.start || second.end <= first.start)
                     {
                         self.commentary.insert(*a, *b);
                         self.commentary.insert(*b, *a);
