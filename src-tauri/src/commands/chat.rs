@@ -753,12 +753,20 @@ fn collect_agent_chat_events_with_provider_events(
     provider_events: Vec<AgentChatEvent>,
     continue_immediately: bool,
 ) -> Result<ArchiveCaptureResult, String> {
-    let watch_snapshot = snapshot
-        .watch_state
-        .lock()
-        .map_err(|_| "watch state lock poisoned".to_string())?
-        .snapshot_since(None, None)
-        .map_err(|error| format!("watch state error: {} {}", error.code(), error.details()))?;
+    let watch_snapshot = {
+        let watch = snapshot
+            .watch_state
+            .lock()
+            .map_err(|_| "watch state lock poisoned".to_string())?;
+        if snapshot.provider == "claude" {
+            // The file acquirer applies the logging policy to Claude log bytes.
+            // File-derived Watch messages would bypass that cutoff.
+            watch.snapshot_without_file_transcript()
+        } else {
+            watch.snapshot_since(None, None)
+        }
+    }
+    .map_err(|error| format!("watch state error: {} {}", error.code(), error.details()))?;
     let provider_has_transcript = has_transcript_events(&provider_events);
     let watch_events = map_watch_snapshot_to_chat_events(WatchSnapshotChatInput {
         session_id: &snapshot.session_id,

@@ -118,6 +118,20 @@ impl AgentWatchState {
         since: Option<&str>,
         tail_bytes: Option<usize>,
     ) -> Result<WatchSnapshot, WatchStateError> {
+        self.snapshot_since_with_file_transcript(since, tail_bytes, true)
+    }
+
+    /// Snapshot for a capture path that obtains provider file rows separately.
+    pub(crate) fn snapshot_without_file_transcript(&self) -> Result<WatchSnapshot, WatchStateError> {
+        self.snapshot_since_with_file_transcript(None, None, false)
+    }
+
+    fn snapshot_since_with_file_transcript(
+        &self,
+        since: Option<&str>,
+        tail_bytes: Option<usize>,
+        include_file_transcript: bool,
+    ) -> Result<WatchSnapshot, WatchStateError> {
         let since_sequence = self.parse_since_sequence(since)?;
         let oldest = self.oldest_available_sequence();
         if since_sequence.saturating_add(1) < oldest {
@@ -151,7 +165,9 @@ impl AgentWatchState {
                 }),
                 WatchRecordKind::Output { bytes } => output.extend(bytes),
                 WatchRecordKind::Transcript { message } => {
-                    transcript_messages.push(message.clone());
+                    if include_file_transcript || !record.file_derived {
+                        transcript_messages.push(message.clone());
+                    }
                 }
             }
         }
@@ -458,6 +474,9 @@ mod tests {
             .messages
             .iter()
             .all(|message| message.text == "same body"));
+        let archived = state.snapshot_without_file_transcript().unwrap().transcript;
+        assert_eq!(archived.messages.len(), 1);
+        assert_eq!(archived.messages[0].text, "same body");
     }
 
     #[test]
