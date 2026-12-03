@@ -22,6 +22,10 @@ import {
   openWorkbenchSurface,
 } from "../lib/workbench.mjs";
 
+function metrics(snapshot) {
+  return { fit: snapshot?.fitCount, resize: snapshot?.resizeCount, size: snapshot?.lastReportedSize, instance: snapshot?.renderer?.instanceId, rows: snapshot?.renderer?.rows, cols: snapshot?.renderer?.cols, ready: snapshot?.renderer?.ready };
+}
+
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
 const AGENTS = Array.from({ length: 4 }, (_, index) => ({
@@ -190,10 +194,13 @@ test(
     await openWorkbenchSurface(driver, "automations");
     for (let cycle = 0; cycle < 5; cycle += 1) {
       await focusSurfaceTab(driver, "automations");
+      const beforeReturn = await Promise.all(presentations.map(async ([sessionId, presentationId]) => [sessionId, await readTerminalDebugSnapshot(driver, presentationId)]));
       await focusSurfaceTab(driver, "agents-overview");
       const returned = await waitForStableRenderers(driver, presentations, initialRenderer);
       for (const [sessionId, snapshot] of Object.entries(returned.snapshots)) {
         const fitDelta = snapshot.fitCount - previousFitCounts[sessionId];
+        const hidden = Object.fromEntries(beforeReturn)[sessionId];
+        t.diagnostic(JSON.stringify({ phase: "return-fit", cycle, sessionId, previous: previousFitCounts[sessionId], hidden: metrics(hidden), returned: metrics(snapshot) }));
         assert.ok(
           fitDelta >= 0 && fitDelta <= 1,
           `${sessionId} performed too many return fits: ${fitDelta}`,

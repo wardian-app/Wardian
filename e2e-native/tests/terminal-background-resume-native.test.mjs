@@ -19,6 +19,10 @@ import {
 } from "../lib/terminal-debug.mjs";
 import { openWorkbenchSurface } from "../lib/workbench.mjs";
 
+function metrics(snapshot) {
+  return { fit: snapshot?.fitCount, resize: snapshot?.resizeCount, size: snapshot?.lastReportedSize, instance: snapshot?.renderer?.instanceId, rows: snapshot?.renderer?.rows, cols: snapshot?.renderer?.cols, ready: snapshot?.renderer?.ready };
+}
+
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
 const PROVIDER_SESSION_ID = `e2e-background-resume-${RUN_ID}`;
@@ -272,6 +276,7 @@ test(
       t.diagnostic(`Visible blurred terminal screenshot: ${visibleBlurScreenshot}`);
     }
 
+    const beforeHidden = await readTerminalDebugSnapshot(driver, presentationId);
     await setDocumentVisibility(driver, "hidden");
 
     const backgroundInput = Array.from(
@@ -294,6 +299,7 @@ test(
       return { ok: terminalText(snapshot).includes(BACKGROUND_MARKER), snapshot };
     });
     const resumed = after.snapshot;
+    t.diagnostic(JSON.stringify({ phase: "background-resume", before: metrics(before), beforeHidden: metrics(beforeHidden), whileHidden: metrics(whileHidden), resumed: metrics(resumed) }));
 
     assert.equal(resumed.renderer.instanceId, before.renderer.instanceId, "Foregrounding must preserve renderer identity");
     assert.equal(resumed.fitCount, before.fitCount, "Foregrounding must not fit the renderer");

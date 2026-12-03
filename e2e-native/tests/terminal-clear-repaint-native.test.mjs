@@ -217,10 +217,18 @@ test(
     // A vertical-only resize gives an Ink-style provider nothing new to draw,
     // so it stays silent. The owner keeps normal keyboard input throughout the
     // settle without submitting a draft or changing the prompt.
+    await driver.executeScript(() => {
+      window.__nativeKeyboardDiagnostics = [];
+      const inspect = (element) => ({ name: element?.tagName, css: element?.className, presentation: element?.closest?.('[data-terminal-presentation-id]')?.getAttribute('data-terminal-presentation-id') });
+      for (const type of ['keydown', 'focusin', 'focusout']) document.addEventListener(type, (event) => {
+        if (window.__nativeKeyboardDiagnostics.length < 60) window.__nativeKeyboardDiagnostics.push({ type, key: event.key, ...inspect(event.target), active: inspect(document.activeElement) });
+      }, true);
+    });
     await driver.manage().window().setRect({ width: 1400, height: 760 });
     const terminalInput = await host.findElement(By.css(".xterm-helper-textarea"));
     await driver.executeScript((element) => element.focus(), terminalInput);
     await driver.actions().sendKeys("resize-draft", Key.ARROW_UP, Key.ESCAPE).perform();
+    t.diagnostic(JSON.stringify({ phase: "resize-keys", events: await driver.executeScript(() => window.__nativeKeyboardDiagnostics), state: await readTerminalState(driver, sessionId) }));
     const rawDraft = Buffer.from("resize-draft\x1b[A\x1b", "utf8").toString("hex");
     await waitFor("raw resize-time keyboard draft", 10000, async () => {
       const captured = fs.existsSync(INPUT_CAPTURE_PATH)
