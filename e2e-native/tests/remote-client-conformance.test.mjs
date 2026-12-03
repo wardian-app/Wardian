@@ -755,11 +755,13 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   assert.equal(olderPage.older_page, true);
   assert.ok(olderPage.events.length > 0);
 
-  const sourceRef = clientChatPage.events.find(
-    (event) => typeof event.metadata?.chat_source_ref === "string",
-  )?.metadata.chat_source_ref;
-  assert.ok(sourceRef, "recent Chat page should identify an admitted source row for renewal");
-  const sourceIds = encodeRemoteChatQueryComponent(JSON.stringify([sourceRef]));
+  assert.equal(largeChatEvent.metadata.chat_archive_positioned, true);
+  assert.ok(
+    clientChatPage.events.every((event) => event.metadata?.chat_source_ref === undefined),
+    "an archive read must not expose unarchived source references",
+  );
+  const legacySourceId = `source:${chatAgent.session_id}:${"0".repeat(64)}:0:${"1".repeat(64)}:0`;
+  const sourceIds = encodeRemoteChatQueryComponent(JSON.stringify([legacySourceId]));
   const renewalQuery = [
     `revision=${encodeRemoteChatQueryComponent(clientChatPage.revision)}`,
     `revalidate_ids=${sourceIds}`,
@@ -767,9 +769,9 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   const renewalResponse = await tlsRequest(tlsFixture, `${clientChatPath}?${renewalQuery}`, {
     headers: clientBearerHeaders(token.access_token, clientOrigin),
   });
-  assert.equal(renewalResponse.status, 200, renewalResponse.body);
-  const renewalPage = JSON.parse(renewalResponse.body);
-  assert.deepEqual(renewalPage.revalidated_ids, [sourceRef]);
+  assert.equal(renewalResponse.status, 400, renewalResponse.body);
+  assertClientBoundary(renewalResponse, clientOrigin);
+  assert.deepEqual(JSON.parse(renewalResponse.body), { error: "invalid_request" });
 
   const requestId = crypto.randomUUID();
   const idempotencyKey = `${token.idempotency_namespace}.${requestId}`;
