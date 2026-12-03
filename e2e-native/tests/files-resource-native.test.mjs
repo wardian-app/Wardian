@@ -25,7 +25,6 @@ import {
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const FILE_REVISION_EVENT = "file-resource://revision";
 const RUN_ID = `${process.pid}-${Date.now()}`;
-const SESSION_ID = `e2e-files-${RUN_ID}`;
 const SESSION_NAME = `E2E-Files-${RUN_ID}`;
 
 function sleep(ms) {
@@ -102,7 +101,7 @@ async function createOffMockAgent(driver, fixtures) {
       sessionName: SESSION_NAME,
       agentClass: "TestClass",
       folder: fixtures.primary,
-      resumeSession: SESSION_ID,
+      resumeSession: null,
       isOff: true,
       configOverride: {
         provider: "mock",
@@ -220,7 +219,8 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   let { driver } = session;
   await waitForAppShell(driver, 20_000);
   const agent = await createOffMockAgent(driver, fixtures);
-  assert.equal(agent.session_id, SESSION_ID);
+  const agentId = agent.session_id;
+  assert.ok(agentId, "spawn must return the Wardian agent ID used by Files");
   assert.deepEqual(agent.include_directories, [fixtures.additional]);
 
   const systemRoot = agent.system_include_directories
@@ -238,7 +238,7 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const primaryExplicit = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.primaryFile, { agentId: SESSION_ID }),
+    request(fixtures.primaryFile, { agentId }),
   );
   assert.equal(primaryTrusted.resource_id, primaryExplicit.resource_id);
   assert.equal(primaryTrusted.revision, 1);
@@ -250,7 +250,7 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   assert.equal(sharedStats.watcher_count, 1);
   assert.equal(sharedStats.subscriber_count, 2);
 
-  for (const authorization of [{}, { agentId: SESSION_ID }]) {
+  for (const authorization of [{}, { agentId }]) {
     const additional = await invokeTauri(
       driver,
       "open_file_resource",
@@ -259,7 +259,7 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
     await closeResource(driver, additional.subscription_id);
   }
 
-  for (const authorization of [{}, { agentId: SESSION_ID }]) {
+  for (const authorization of [{}, { agentId }]) {
     await expectFileError(
       driver,
       "open_file_resource",
@@ -350,7 +350,7 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const pdf = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.pdfFile, { agentId: SESSION_ID }),
+    request(fixtures.pdfFile, { agentId }),
   );
   assert.equal(pdf.descriptor.renderer_kind, "pdf");
   const rendererLeaseId = `native-pdf-${RUN_ID}`;
@@ -450,12 +450,12 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const editable = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.editableFile, { agentId: SESSION_ID }),
+    request(fixtures.editableFile, { agentId }),
   );
   const mismatch = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.mismatchFile, { agentId: SESSION_ID }),
+    request(fixtures.mismatchFile, { agentId }),
   );
   const savedText = "saved through retained authorization\n";
   const saved = await invokeTauri(driver, "save_file_resource_text", {
@@ -540,12 +540,12 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const revocablePrimary = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.primaryFile, { agentId: SESSION_ID }),
+    request(fixtures.primaryFile, { agentId }),
   );
   const revocableAdditional = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.additionalFile, { agentId: SESSION_ID }),
+    request(fixtures.additionalFile, { agentId }),
   );
   const restoredAgentConfig = {
     ...agent,
@@ -603,12 +603,12 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const recoveryClean = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.recoveryCleanFile, { agentId: SESSION_ID }),
+    request(fixtures.recoveryCleanFile, { agentId }),
   );
   const recoveryConflict = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.recoveryConflictFile, { agentId: SESSION_ID }),
+    request(fixtures.recoveryConflictFile, { agentId }),
   );
   await expectFileError(driver, "checkpoint_file_recovery", {
     request: {
@@ -781,12 +781,12 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const reopenedClean = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.recoveryCleanFile, { agentId: SESSION_ID }),
+    request(fixtures.recoveryCleanFile, { agentId }),
   );
   const reopenedConflict = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.recoveryConflictFile, { agentId: SESSION_ID }),
+    request(fixtures.recoveryConflictFile, { agentId }),
   );
   const cleanMerge = await invokeTauri(driver, "merge_file_recovery", {
     request: {
@@ -857,7 +857,7 @@ test("native Files resources enforce roots, revisions, ranges, and cleanup", { t
   const imageIdentity = await invokeTauri(
     driver,
     "open_file_resource",
-    request(fixtures.imageFile, { agentId: SESSION_ID }),
+    request(fixtures.imageFile, { agentId }),
   );
   await closeResource(driver, imageIdentity.subscription_id);
 
