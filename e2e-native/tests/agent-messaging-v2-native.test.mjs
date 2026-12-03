@@ -101,8 +101,13 @@ test("off-agent information preserves session identity and legacy receive is rej
     const sent = await messageCli(cli, harness.isolatedHome, harness.repoRoot, sender.session_id, ["send", receiver.session_id, literal]);
     assert.equal(sent.operation, "send_message");
     assert.equal(typeof sent.interaction_id, "string");
-    const retired = await receiverClient.raw("receive_messages", {});
-    assert.equal(retired.isError, true, "retired polling tool must be rejected locally");
+    // The retired polling tool is absent from the scoped catalog, so the MCP
+    // server rejects it as an unknown tool before anything reaches control.
+    const retired = await receiverClient.raw("receive_messages", {}).then(
+      (result) => assert.fail(`retired polling tool must be rejected locally, got ${JSON.stringify(result)}`),
+      (error) => error.message);
+    assert.match(retired, /^RPC tools\/call: -32602: Unknown tool/,
+      "retired polling tool must be rejected locally as an unknown tool");
     const after = watch(cli, harness.isolatedHome, harness.repoRoot, receiver.session_id);
     assert.equal(after.agent.status.toLowerCase(), "off");
     assert.equal(after.agent.provider, before.agent.provider, "Information must preserve the mock provider");
