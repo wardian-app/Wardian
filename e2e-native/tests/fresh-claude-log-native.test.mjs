@@ -62,12 +62,16 @@ if (argv.includes(targetArgument)) {
 process.stdout.write("Claude Code\\n❯ Ready\\n");
 setInterval(() => {}, 1000);
 `;
-  const script = path.join(binDir, "claude-fresh-log-recorder.cjs");
+  const scriptName = process.platform === "win32" ? "claude-fresh-log-recorder.js" : "claude-fresh-log-recorder.cjs";
+  const script = path.join(binDir, scriptName);
   fs.writeFileSync(script, source, "utf8");
   if (process.platform === "win32") {
+    // Claude's launcher resolves npm .cmd shims to a direct Node invocation
+    // for ConPTY. Give the synthetic recorder the same shim and module shape.
+    fs.writeFileSync(path.join(binDir, "package.json"), JSON.stringify({ type: "commonjs" }), "utf8");
     fs.writeFileSync(
       path.join(binDir, "claude.cmd"),
-      `@ECHO off\r\n"${process.execPath}" "%~dp0claude-fresh-log-recorder.cjs" %*\r\n`,
+      `@ECHO off\r\nSET "dp0=%~dp0"\r\n"${process.execPath}" "%dp0%\\${scriptName}" %*\r\n`,
       "utf8",
     );
   } else {
@@ -184,6 +188,7 @@ test("fresh Claude resume refreshes the active provider log", { timeout: 120_000
 
   freshLogPath = path.join(logDir, `fresh-provider-${agent.session_id}.jsonl`);
   await invokeTauri(session.driver, "resume_agent", { sessionId: agent.session_id });
+  await session.driver.wait(() => fs.existsSync(freshLogPath), 20_000, "fresh Claude shim did not write its provider log");
   const transcript = await waitForTranscript(session.driver, agent.session_id);
   const refreshed = (await invokeTauri(session.driver, "list_agents"))
     .find((entry) => entry.session_id === agent.session_id);
