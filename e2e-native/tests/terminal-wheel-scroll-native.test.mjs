@@ -24,18 +24,19 @@ const RUN_ID = `${process.pid}-${Date.now()}`;
 const PROVIDER_SESSION_ID = `e2e-terminal-wheel-${RUN_ID}`;
 const SESSION_NAME = `E2E-Terminal-Wheel-${RUN_ID}`;
 const RESTORE_SCROLLBACK_MARKER = `WARDIAN_RESTORE_SCROLLBACK_${RUN_ID}`;
+const START_SCROLLBACK_MARKER = "WARDIAN_START_SCROLLBACK";
 // Replicates the stream shape captured live from Claude Code 2.1.173: banner
 // rows, then a synchronized-output diff frame that cursor-addresses some rows
 // and scrolls the rest in with newlines at the bottom row, hiding the cursor
 // throughout and parking it mid-screen afterwards.
 const ESC = String.fromCharCode(27);
-function claudeLikeFrame() {
+function claudeLikeFrame(rows) {
   const parts = [];
   for (let line = 1; line <= 9; line += 1) {
     parts.push(`banner-${line}\r\n`);
   }
   parts.push(`${ESC}[?2026h${ESC}[?25l${ESC}[38;2;0;0;0m${ESC}[10;1H●${ESC}[m${ESC}[1C1${ESC}[K`);
-  for (let row = 11; row <= 24; row += 1) {
+  for (let row = 11; row <= rows; row += 1) {
     parts.push(`${ESC}[${row};3H${row - 9}${ESC}[K`);
   }
   for (let value = 16; value <= 70; value += 1) {
@@ -44,7 +45,6 @@ function claudeLikeFrame() {
   parts.push(`\r\n${ESC}[124C\r\n  status-row${ESC}[K${ESC}[13;3H${ESC}[?25h${ESC}[?2026l`);
   return parts.join("");
 }
-const RAW_FRAME = claudeLikeFrame();
 const TERMINAL_HOST_SELECTOR = '[data-testid="agent-terminal-host"]';
 
 function skipGuidedTour(harness) {
@@ -225,27 +225,34 @@ const init = JSON.stringify({
   timestamp: new Date().toISOString(),
 }) + "\\n";
 process.stdout.write(init);
-process.stdout.write(${JSON.stringify(RAW_FRAME)});
+const ESC = String.fromCharCode(27);
+const claudeLikeFrame = ${claudeLikeFrame.toString()};
 // Claude streams diff frames nearly back-to-back while working, which keeps
 // Wardian's drain loop almost permanently mid-batch. A user wheel-scroll must
 // win against those in-flight output batches instead of being snapped back to
 // the bottom (the live-Claude regression this test guards).
-const esc = String.fromCharCode(27);
 const spinnerGlyphs = ["*", "+", "x", "."];
 let spin = 0;
+let started = false;
 let restored = false;
 setInterval(() => {
+  if (!started) return;
   spin += 1;
   const glyph = spinnerGlyphs[spin % spinnerGlyphs.length];
   const frame =
-    esc + "[?2026h" + esc + "[?25l" + esc + "[38;2;215;119;87m" + esc + "[10;1H" + glyph +
-    esc + "[38;2;102;102;102m" + esc + "[22C(" + spin + "s)" + esc + "[K" +
-    esc + "[13;3H" + esc + "[?25h" + esc + "[m" + esc + "[?2026l";
+    ESC + "[?2026h" + ESC + "[?25l" + ESC + "[38;2;215;119;87m" + ESC + "[10;1H" + glyph +
+    ESC + "[38;2;102;102;102m" + ESC + "[22C(" + spin + "s)" + ESC + "[K" +
+    ESC + "[13;3H" + ESC + "[?25h" + ESC + "[m" + ESC + "[?2026l";
   process.stdout.write(frame.repeat(24));
 }, 10);
 let pendingInput = "";
 process.stdin.on("data", (chunk) => {
   pendingInput += chunk.toString();
+  const start = pendingInput.match(/${START_SCROLLBACK_MARKER} (\\d+)[\\r\\n]/u);
+  if (!started && start) {
+    process.stdout.write(claudeLikeFrame(Number(start[1])));
+    started = true;
+  }
   if (!restored && pendingInput.includes(${JSON.stringify(RESTORE_SCROLLBACK_MARKER)})) {
     restored = true;
     for (let line = 1; line <= 80; line += 1) {
@@ -414,6 +421,21 @@ test("desktop terminal preserves broker and renderer scrollback through owner ge
   }
   const presentationId = await resolveAgentTerminalPresentationId(driver, sessionId);
   await focusAgentTerminal(driver, sessionId, presentationId);
+
+  // Seed the cursor-addressed frame once the owned grid has settled. On a
+  // startup grid a later height change could crop its final marker before the
+  // first wheel event and bypass the geometry transition under test.
+  const initialRows = await driver.wait(async () => {
+    const snapshot = await readTerminalDebugSnapshot(driver, presentationId);
+    if (!snapshot?.renderer?.ready || snapshot.broker?.ownerPresentationId !== presentationId) return false;
+    const { geometry } = await readBrokerSnapshot(driver, sessionId);
+    return snapshot.lastReportedSize?.cols === geometry.cols
+      && snapshot.lastReportedSize?.rows === geometry.rows
+      && snapshot.renderer.cols === geometry.cols
+      && snapshot.renderer.rows === geometry.rows
+      && geometry.rows >= 13 ? geometry.rows : false;
+  }, 20_000, "Timed out settling the initial owned terminal geometry");
+  await sendTerminalPresentationInput(driver, sessionId, presentationId, `${START_SCROLLBACK_MARKER} ${initialRows}\r`);
 
   const initialHistory = await waitForBrokerAndRendererScrollback(
     driver,
