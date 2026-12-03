@@ -23,7 +23,9 @@ import { acquireHomeLock, readHomeLock, releaseHomeLock } from "../lib/sessionHo
 import { waitForReplyRelease } from "./fixtures/automatic-reply-gate.mjs";
 
 async function fixture(t) {
-  const parent = path.resolve(os.tmpdir());
+  // Canonical, so an 8.3 short-name TEMP (as on hosted Windows runners) does
+  // not look like a link to the fixture's canonical-path checks.
+  const parent = await fs.realpath(os.tmpdir());
   const home = await fs.mkdtemp(path.join(parent, "wardian-automatic-reply-"));
   t.after(async () => {
     const relative = path.relative(parent, path.resolve(home));
