@@ -188,19 +188,24 @@ pub(crate) fn parse_automation_bindings(
 ) -> Result<HashMap<String, String>, CliError> {
     let mut bindings = HashMap::new();
     for entry in bind {
-        let Some((name, provider)) = entry.split_once('=') else {
+        let Some((name, target)) = entry.split_once('=') else {
             return Err(CliError::generic(format!(
-                "invalid --bind `{entry}`; expected name=provider"
+                "invalid --bind `{entry}`; expected name=target"
             )));
         };
-        let name = name.trim();
-        let provider = provider.trim();
-        if name.is_empty() || provider.is_empty() {
+        let name = wardian_core::automation::assignment::binding_key(name.trim());
+        let target = target.trim();
+        if name.trim().is_empty() || target.is_empty() {
             return Err(CliError::generic(format!(
-                "invalid --bind `{entry}`; expected non-empty name=provider"
+                "invalid --bind `{entry}`; expected non-empty name and target"
             )));
         }
-        bindings.insert(name.to_string(), provider.to_string());
+        if bindings.get(name).is_some_and(|current| current != target) {
+            return Err(CliError::generic(format!(
+                "conflicting --bind values for `{name}`"
+            )));
+        }
+        bindings.insert(name.to_string(), target.to_string());
     }
     Ok(bindings)
 }
@@ -236,4 +241,72 @@ pub(crate) fn validate_schedule_blueprint(
         )));
     }
     Ok(blueprint)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::render_automation_exec_with_live_launcher;
+    use std::collections::HashMap;
+    use wardian_core::control::AutomationRunResponse;
+
+    #[test]
+    fn automation_exec_real_dispatches_to_live_launcher() {
+        let out = render_automation_exec_with_live_launcher(
+            "wf.md",
+            "real",
+            Some(r#"{"target":"HEAD"}"#),
+            Some("codex"),
+            Some("<absolute-workspace-path>"),
+            &[
+                "role:reviewer=agent-123".to_string(),
+                "reviewer=agent-123".to_string(),
+                "class:planner=codex".to_string(),
+            ],
+            |request| {
+                assert_eq!(request.path, "wf.md");
+                assert_eq!(request.provider.as_deref(), Some("codex"));
+                assert_eq!(
+                    request.workspace.as_deref(),
+                    Some("<absolute-workspace-path>")
+                );
+                assert_eq!(request.input, serde_json::json!({ "target": "HEAD" }));
+                assert_eq!(
+                    request.bindings,
+                    HashMap::from([
+                        ("reviewer".to_string(), "agent-123".to_string()),
+                        ("planner".to_string(), "codex".to_string()),
+                    ])
+                );
+                Ok(AutomationRunResponse::started(
+                    "live",
+                    "run-1",
+                    "autoreview",
+                    "<absolute-workspace-path>/logs/automations/autoreview/run-1",
+                ))
+            },
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["executor"], "live");
+        assert_eq!(json["run_id"], "run-1");
+    }
+
+    #[test]
+    fn automation_exec_rejects_conflicting_binding_aliases_before_dispatch() {
+        let err = render_automation_exec_with_live_launcher(
+            "wf.md",
+            "live",
+            None,
+            None,
+            None,
+            &["reviewer=codex".into(), "role:reviewer=agent-123".into()],
+            |_| panic!("conflicting binding aliases must fail before dispatch"),
+        )
+        .unwrap_err();
+        assert!(err
+            .message
+            .contains("conflicting --bind values for `reviewer`"));
+    }
 }

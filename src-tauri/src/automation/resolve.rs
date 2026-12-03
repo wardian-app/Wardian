@@ -78,10 +78,7 @@ pub fn resolve_agent_with_catalog(
         || agent_ref == "ephemeral"
         || agent_ref.is_empty();
 
-    let name = agent_ref
-        .strip_prefix("role:")
-        .or_else(|| agent_ref.strip_prefix("class:"))
-        .unwrap_or(agent_ref);
+    let name = wardian_core::automation::assignment::binding_key(agent_ref);
 
     if let Some(binding) = bindings.get(name) {
         if is_known_provider(binding) {

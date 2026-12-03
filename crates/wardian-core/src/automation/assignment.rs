@@ -5,6 +5,14 @@ use crate::models::{
     InvocationKind,
 };
 
+/// Map bare, role, and class selectors to the same assignment key.
+pub fn binding_key(selector: &str) -> &str {
+    selector
+        .strip_prefix("role:")
+        .or_else(|| selector.strip_prefix("class:"))
+        .unwrap_or(selector)
+}
+
 pub fn is_known_provider(value: &str) -> bool {
     matches!(
         value,
