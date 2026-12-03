@@ -1,4 +1,9 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { createContext, useLayoutEffect, useRef, type RefObject } from "react";
+
+export const ChatBodyScroll = createContext<{
+  followsTail: () => boolean;
+  restoreTail: () => void;
+} | null>(null);
 
 export interface ChatScrollAnchor {
   height: number;
@@ -14,6 +19,11 @@ function eventKeys(element: HTMLElement): string[] {
 }
 
 const eventAnchors = (scroll: HTMLElement) => Array.from(scroll.querySelectorAll<HTMLElement>("[data-chat-anchor-key], [data-chat-anchor-keys]"));
+
+/** Treat small layout shifts near the end of the transcript as following its tail. */
+export function isNearTranscriptBottom(scroll: HTMLElement): boolean {
+  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+}
 
 /** Keep a visible row fixed when prepend and opposite-end eviction cancel in height. */
 export function captureChatScrollAnchor(scroll: HTMLElement): ChatScrollAnchor {
@@ -58,7 +68,7 @@ export function useChatHandoffAnchor(
       if (rollover || replacedRoot) restoreChatScrollAnchor(scroll, previous.anchor, rollover ? "position" : "prepend");
     }
     const capture = () => { saved.current = { scope, rowKeys, bridgeGeneration, anchor: captureChatScrollAnchor(scroll),
-      following: scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48 }; };
+      following: isNearTranscriptBottom(scroll) }; };
     capture();
     scroll.addEventListener("scroll", capture);
     return () => scroll.removeEventListener("scroll", capture);

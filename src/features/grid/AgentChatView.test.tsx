@@ -1549,6 +1549,49 @@ Visible second line`, exit_code: 0 });
     expect(scroll.scrollTop).toBe(atBottom ? 400 : 280);
   });
 
+  it("follows a loaded message when the same commit removes the working row", async () => {
+    const detail = deferred<AgentChatPage>();
+    const recent = olderReadPage({ progress: "ready", next_before: null, events: [
+      event({ id: "clipped", text: "Clipped message", metadata: { chat_detail_ref: "body:clipped" } }),
+      event({ id: "answer", text: "Recent answer" }),
+    ] });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command !== "load_agent_chat_page") return undefined;
+      return (args as Record<string, unknown> | undefined)?.detailRef ? detail.promise : recent;
+    });
+    let setIdle!: () => void;
+    function TestChat() {
+      const [status, setStatus] = useState("Processing");
+      setIdle = () => setStatus("Idle");
+      return <AgentChatView sessionId="agent-1" status={status} refreshIntervalMs={60_000} />;
+    }
+    render(<TestChat />);
+    const clipped = await screen.findByText("Clipped message");
+    expect(screen.getByRole("article", { name: "agent working" })).toBeInTheDocument();
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("load_agent_chat_page", expect.objectContaining({ detailRef: "body:clipped" })));
+    const row = clipped.closest<HTMLElement>("[data-chat-row-key]")!;
+    const scroll = screen.getByTestId("agent-chat-scroll-region");
+    scroll.getBoundingClientRect = () => new DOMRect(0, 0, 300, 200);
+    Object.defineProperty(scroll, "clientHeight", { value: 200 });
+    Object.defineProperty(scroll, "scrollHeight", { get: () => screen.queryByText("Complete message") ? 1_080 : 500 });
+    let top = 300;
+    Object.defineProperty(scroll, "scrollTop", {
+      get: () => top,
+      set: (value: number) => { top = Math.min(value, scroll.scrollHeight - scroll.clientHeight); },
+    });
+    row.getBoundingClientRect = () => new DOMRect(0, 270 - top, 300, 100);
+
+    await act(async () => {
+      detail.resolve({ ...recent, events: [], detail: { event_id: "clipped", text: "Complete message", complete: true, next: null } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      setIdle();
+    });
+
+    expect(screen.queryByRole("article", { name: "agent working" })).not.toBeInTheDocument();
+    expect(screen.getByText("Complete message")).toBeInTheDocument();
+    expect(scroll.scrollTop).toBe(880);
+  });
+
   it("allows another older scroll after a failed read and preserves the prepended viewport", async () => {
     const firstOlder = deferred<AgentChatPage>();
     const secondOlder = deferred<AgentChatPage>();
