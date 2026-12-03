@@ -1322,8 +1322,8 @@ test("chat transcript renders the per-turn change surface", { timeout: 600_000 }
   evidence.timings.push(await measureChat(driver, sessionId, "live-cold-process-first-chat", name, evidence));
   await closeTerminalSurface(driver, sessionId, true);
   evidence.timings.push(await measureChat(driver, sessionId, "live-same-process-warm-reopen", name, evidence));
-  const surface = await ownedSurface(driver, sessionId);
   evidence.history = await exerciseHistory(driver, sessionId, fixture);
+  const surface = await ownedSurface(driver, sessionId);
 
   // Preserve the original two tool-turn contracts, after all timing and lazy UI
   // claims. This legacy read is explicitly forbidden before the first Chat.
@@ -1334,14 +1334,32 @@ test("chat transcript renders the per-turn change surface", { timeout: 600_000 }
   assert.equal(edits[0].metadata.files_written[0], "src/features/chat/chatPresentation.ts");
   const write = events.find((event) => event?.metadata?.tool_name === "Write");
   assert.ok(write.metadata.tool_input.content.includes("Mock spec"));
+  const editCall = edits[0];
+  assert.ok(editCall.turn_id, "the first Mock Edit must have a call identity");
+  const editResult = events.find((event) => event.kind === "tool_result" && event.turn_id === editCall.turn_id);
+  assert.equal(editResult?.text, "applied");
   const card = await visible(driver, '[data-testid="turn-change-card"]', surface);
   const cardText = await card.getText();
   assert.match(cardText, /changed files?/);
   assert.match(cardText, /chatPresentation\.ts/);
   assert.doesNotMatch(cardText, /Created/);
-  assert.ok((await surface.findElements(By.css('[data-testid="chat-work-group"]'))).length >= 1);
-  const panel = await visible(driver, '[data-testid="tool-structured-edit"]', surface);
-  assert.match(await panel.getText(), /Before\/after|New contents/);
+
+  // Mock turns use the fallback renderer. Open the work belonging to this prompt,
+  // then its grouped Edit output through the user-facing disclosures.
+  const promptRow = await surface.findElement(By.xpath(
+    './/li[@data-chat-row-key][.//*[@data-testid="chat-user-bubble" and normalize-space(.)="Lower the work-log grouping threshold and record a spec."]]'));
+  const work = await promptRow.findElement(By.xpath('./following-sibling::li[1]//*[@data-testid="chat-turn-work-summary"]'));
+  await (await visible(driver, 'button[aria-expanded="false"]', work)).click();
+  const group = await visible(driver, '[data-testid="chat-work-group"]', work);
+  await (await visible(driver, 'button[title="Show all work"]', group)).click();
+  const edit = await group.findElement(By.xpath(
+    './/div[div[normalize-space(.)="Edit"] and div[@title="src/features/chat/chatPresentation.ts"] and button[normalize-space(.)="Show output"]]'));
+  await (await visible(driver, 'button[aria-expanded="false"]', edit)).click();
+  const panel = await visible(driver, '[data-testid="tool-structured-edit"]', edit);
+  const panelText = await panel.getText();
+  assert.match(panelText, /Before\/after/);
+  assert.ok(panelText.includes(edits[0].metadata.tool_input.old_string));
+  assert.ok(panelText.includes(edits[0].metadata.tool_input.new_string));
   evidence.live = await readObservation(driver);
   const presentations = (await readObservation(driver)).presentations;
   const preview = presentations.find((item) => item.admission);
