@@ -117,7 +117,7 @@ type TerminalRendererEntry = {
   webglActivatedOnce: boolean;
   host: HTMLDivElement;
   frame: HTMLDivElement;
-  canonicalFit: { cols: number; rows: number; width: number; height: number; scale: number; pan: boolean } | null;
+  canonicalFit: { cols: number; rows: number; width: number; height: number; cellWidth: number; cellHeight: number; scale: number; pan: boolean } | null;
   terminalLinkOptions: TerminalLinkProviderOptions;
   // Pixel-perfect still of the last WebGL frame, overlaid while the terminal
   // is demoted to the DOM renderer. Strictly cosmetic (pointer-events: none);
@@ -1208,6 +1208,12 @@ async function reportTerminalSize(
   }
 }
 
+function terminalCellSize(term: Terminal) {
+  return (term as unknown as {
+    _core?: { _renderService?: { dimensions?: { css?: { cell?: { width: number; height: number } } } } };
+  })._core?._renderService?.dimensions?.css?.cell;
+}
+
 // xterm's FitAddon reserves a flat 14px gutter for an overview ruler whenever
 // scrollback is enabled (`overviewRuler?.width || 14`) — and `0` is falsy, so
 // the reservation can't be disabled via options. We never render an overview
@@ -1220,13 +1226,7 @@ function proposeTerminalDimensions(
   options?: { useRenderedRowGeometry?: boolean; container?: HTMLDivElement },
 ): { cols: number; rows: number } | null {
   try {
-    const cell = (
-      renderer.term as unknown as {
-        _core?: {
-          _renderService?: { dimensions?: { css?: { cell?: { width?: number; height?: number } } } };
-        };
-      }
-    )._core?._renderService?.dimensions?.css?.cell;
+    const cell = terminalCellSize(renderer.term);
     const cellWidth = cell?.width ?? 0;
     const cellHeight = cell?.height ?? 0;
     const hostWidth = options?.container?.clientWidth ?? renderer.host.clientWidth;
@@ -1437,9 +1437,7 @@ function fitCanonicalRenderer(
   cols: number,
   rows: number,
 ) {
-  const cell = (renderer.term as unknown as {
-    _core?: { _renderService?: { dimensions?: { css?: { cell?: { width?: number; height?: number } } } } };
-  })._core?._renderService?.dimensions?.css?.cell;
+  const cell = terminalCellSize(renderer.term);
   if (renderer.term.cols !== cols || renderer.term.rows !== rows) {
     renderer.canonicalFit = null;
     return false;
@@ -1466,7 +1464,7 @@ function fitCanonicalRenderer(
   renderer.host.style.transformOrigin = "top left";
   container.style.overflowX = fit.pan_x ? "auto" : "hidden";
   container.style.overflowY = fit.pan_y ? "auto" : "hidden";
-  renderer.canonicalFit = { cols, rows, width, height, scale: fit.scale, pan: fit.pan_x || fit.pan_y };
+  renderer.canonicalFit = { cols, rows, width, height, cellWidth, cellHeight, scale: fit.scale, pan: fit.pan_x || fit.pan_y };
   return true;
 }
 
@@ -1554,6 +1552,7 @@ function sampleTerminalReveal(
   if (!proposed) {
     return null;
   }
+  const cell = terminalCellSize(renderer.term);
   return {
     width,
     height,
@@ -1564,7 +1563,9 @@ function sampleTerminalReveal(
     backend: renderer.webglAddon ? "webgl" : "dom",
     canonicalFit: renderer.canonicalFit?.cols === renderer.term.cols &&
       renderer.canonicalFit?.rows === renderer.term.rows &&
-      renderer.canonicalFit?.width === width && renderer.canonicalFit?.height === height,
+      renderer.canonicalFit?.width === width && renderer.canonicalFit?.height === height &&
+      renderer.canonicalFit?.cellWidth === (cell?.width ?? width / proposed.cols) &&
+      renderer.canonicalFit?.cellHeight === (cell?.height ?? height / proposed.rows),
   };
 }
 
@@ -1696,8 +1697,8 @@ async function applyBrokerSnapshot(
   sizeRendererToSource(entry, snapshot.geometry.cols, snapshot.geometry.rows);
   entry.frameGeometry = snapshot.geometry;
   entry.frameGeneration = snapshot.runtime_generation;
-  // The pre-registration card fit was measured before the canonical source
-  // frame arrived. A second fit must report the viewport to the broker.
+  // The pre-registration fit predates the canonical frame. Report the viewport
+  // after the frame arrives, even if the reveal can reuse its fitted layout.
   entry.lastMeasuredHostSize = null;
   if (renderer?.frame.parentElement) {
     fitCanonicalRenderer(renderer, renderer.frame.parentElement as HTMLDivElement,
@@ -2842,9 +2843,17 @@ export const AgentTerminal = memo(function AgentTerminal({
       if (!before) {
         break;
       }
-      const gridNeedsFit = before.cols !== before.proposedCols || before.rows !== before.proposedRows;
-      if (gridNeedsFit && !(await fitTerminalToContainer(entry, container, { force: true }))) {
-        break;
+      // A broker-backed renderer fits the canonical grid into the host.
+      // Its grid can differ from the local resize proposal at a stable layout.
+      const frame = entry.frameGeometry;
+      const gridNeedsFit = frame && !entry.legacyMode
+        ? !before.canonicalFit || before.cols !== frame.cols || before.rows !== frame.rows
+        : before.cols !== before.proposedCols || before.rows !== before.proposedRows;
+      if (gridNeedsFit) {
+        if (!(await fitTerminalToContainer(entry, container, { force: true }))) break;
+      } else if (frame && !entry.legacyMode && !entry.lastMeasuredHostSize) {
+        entry.lastMeasuredHostSize = { width: before.width, height: before.height };
+        void reportTerminalSize(entry, before.proposedCols, before.proposedRows);
       }
       const writeSettled = await runRendererOperation(entry, renderer, (leasedRenderer) =>
         new Promise<void>((resolve) => leasedRenderer.term.write("", resolve)),
@@ -2852,7 +2861,7 @@ export const AgentTerminal = memo(function AgentTerminal({
       if (!writeSettled) return false;
       if (!remainsCurrent()) return false;
       const after = sampleTerminalReveal(renderer, container);
-      if (after && revealLayoutMatches(before, after)) {
+      if (after && revealLayoutMatches(before, after, entry.legacyMode ? null : entry.frameGeometry)) {
         removeSnapshotOverlay(renderer);
         markRendererReady(true);
         return true;
