@@ -107,6 +107,19 @@ describe("liveApprovalEventId", () => {
       "tool-1",
     );
   });
+
+  it("keeps a live Claude projection ahead of higher-sequence archive approvals", () => {
+    const archivedApproval = approval("archive-approval", 50);
+    const liveProjection = event({
+      id: "live-permission", provider: "claude", kind: "approval", status: "action_required", sequence: 1,
+      metadata: { chat_live_projection: true, approval_source: "claude_permission_hook" },
+    });
+    const sorted = sortTranscriptEvents([liveProjection, archivedApproval]);
+
+    expect(sorted.map((item) => item.id)).toEqual([archivedApproval.id, liveProjection.id]);
+    expect(liveApprovalEventId(sorted)).toBe(liveProjection.id);
+    expect(liveApprovalEventId([liveProjection, archivedApproval])).toBe(liveProjection.id);
+  });
 });
 
 describe("shouldShowChatEvent", () => {

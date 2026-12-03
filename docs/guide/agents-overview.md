@@ -92,6 +92,10 @@ Each card can show either:
 Chat messages and activity rows share a centered, readable transcript column that
 expands fluidly on narrow surfaces.
 
+Pending Claude permission requests appear as compact approval cards with the
+tool name, request details, and description. Numbered choices appear when the
+current terminal menu is complete; review long request details in the terminal.
+
 Qualified saved Codex and Claude turns show one collapsed work summary followed
 by the final answer, in both desktop and Remote Chat. Open the summary to see
 ordered steps and muted narration, then **Show output** on a step to inspect

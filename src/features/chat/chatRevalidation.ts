@@ -39,8 +39,41 @@ const sourceId = (value: unknown): value is string =>
 
 const utf8Length = (value: string) => new TextEncoder().encode(value).length;
 
+const MAX_LIVE_PROJECTIONS = 1;
+const MAX_LIVE_PROJECTION_BYTES = 40 * 1024;
+const MAX_LIVE_REMOVED_IDS = 16;
+const MAX_LIVE_REMOVED_ID_BYTES = 512;
+
+/** Validate the ephemeral approval overlay independently from archive row identity and count. */
+export function hasValidLiveProjections(page: AgentChatPage): boolean {
+  const projections = page.live_projections ?? [];
+  if (!Array.isArray(projections) || projections.length > MAX_LIVE_PROJECTIONS) return false;
+  const removedIds = page.live_removed_ids ?? [];
+  if (!Array.isArray(removedIds) || removedIds.length > MAX_LIVE_REMOVED_IDS
+    || removedIds.some((id) => typeof id !== "string" || !nonEmptyScopeValue(id)
+      || utf8Length(id) > MAX_LIVE_REMOVED_ID_BYTES)
+    || new Set(removedIds).size !== removedIds.length) return false;
+  const archiveIds = new Set(page.events.map((event) => event.id));
+  if (removedIds.some((id) => archiveIds.has(id) || projections.some((event) => event.id === id))) return false;
+  const ids = new Set<string>();
+  return projections.every((event) => {
+    if (event.session_id !== page.session_id || !nonEmptyScopeValue(event.id) || ids.has(event.id)
+      || archiveIds.has(event.id) || typeof event.provider !== "string" || event.provider.toLowerCase() !== "claude"
+      || event.kind !== "approval" || event.status !== "action_required" || !event.metadata
+      || event.metadata.chat_live_projection !== true
+      || !["claude_permission_hook", "claude_screen_fallback"].includes(String(event.metadata.approval_source))) {
+      return false;
+    }
+    const serialized = JSON.stringify(event);
+    if (typeof serialized !== "string" || utf8Length(serialized) > MAX_LIVE_PROJECTION_BYTES) return false;
+    ids.add(event.id);
+    return true;
+  });
+}
+
 function validRecentPreview(page: AgentChatPage): boolean {
-  return typeof page.recent_admission === "string" && page.recent_admission.length > 0
+  return hasValidLiveProjections(page)
+    && typeof page.recent_admission === "string" && page.recent_admission.length > 0
     && page.recent_admission.length <= 256
     && (["conversation_id", "generation", "source_epoch"] as const)
       .every((field) => page[field] === null || nonEmptyScopeValue(page[field]))
@@ -121,7 +154,8 @@ const emptyArchiveProgress = new Set([
 ]);
 
 function isEmptyArchivePage(page: AgentChatPage): boolean {
-  return emptyArchiveProgress.has(page.progress) && page.revision === `archive1:${page.progress}`
+  return hasValidLiveProjections(page)
+    && emptyArchiveProgress.has(page.progress) && page.revision === `archive1:${page.progress}`
     && page.conversation_id === null && page.generation === null && page.source_epoch === null
     && page.archive_read_ready !== true && page.recent_admission == null
     && page.events.length === 0 && page.next_before === null && page.detail === null
@@ -131,6 +165,7 @@ function isEmptyArchivePage(page: AgentChatPage): boolean {
 /** The backend's complete cold-cohort classification grants owned archive reads.
  * Source-shaped historical members and display aliases grant no native renewal. */
 export function isArchiveReadPage(page: AgentChatPage): boolean {
+  if (!hasValidLiveProjections(page)) return false;
   const positioned = /^archive1:([a-f0-9]{64}):[a-f0-9]{64}$/.exec(page.revision);
   if (positioned) {
     return nonEmptyScopeValue(page.session_id) && nonEmptyScopeValue(page.conversation_id)

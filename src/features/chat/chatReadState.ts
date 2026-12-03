@@ -25,6 +25,18 @@ export function utf8Window(value: string, limit: number): string {
   return new TextDecoder().decode(bytes.subarray(start));
 }
 
+/** A complete Recent response is authoritative for ephemeral live approval projections. */
+export function absentLiveProjectionIds(
+  current: readonly AgentChatEvent[],
+  page: AgentChatPage,
+  mode: "recent" | "older",
+): string[] {
+  if (mode !== "recent" || page.older_page === true || page.detail != null || page.revalidated_ids != null) return [];
+  const incoming = new Set((page.live_projections ?? []).map((event) => event.id));
+  return current.filter((event) => event.metadata.chat_live_projection === true && !incoming.has(event.id))
+    .map((event) => event.id);
+}
+
 /** Apply only loaded rows and verified aliases, retaining the visible slot. */
 export function applyChatPage(
   current: AgentChatEvent[],
@@ -32,18 +44,53 @@ export function applyChatPage(
   mode: "recent" | "older",
   windowDirection: ChatWindowDirection = mode,
 ): AgentChatEvent[] {
-  if (page.unchanged) return current;
+  const absentLiveProjections = absentLiveProjectionIds(current, page, mode);
+  const liveProjections = page.live_projections ?? [];
+  const liveRemovedIds = page.live_removed_ids ?? [];
+  if (page.unchanged) {
+    const liveEvents = liveProjections;
+    if (page.removed_ids.length === 0 && liveRemovedIds.length === 0
+      && liveEvents.length === 0 && absentLiveProjections.length === 0) return current;
+    const loadedLiveProjections = new Set(current.filter((event) => event.metadata.chat_live_projection === true)
+      .map((event) => event.id));
+    const removed = new Set([
+      ...page.removed_ids.filter((id) => loadedLiveProjections.has(id)),
+      ...liveRemovedIds.filter((id) => loadedLiveProjections.has(id)),
+    ]);
+    absentLiveProjections.forEach((id) => removed.add(id));
+    const incoming = new Map(liveEvents.filter((event) => !removed.has(event.id)).map((event) => [event.id, event]));
+    const result = current.flatMap((old) => {
+      if (removed.has(old.id)) return [];
+      const replacement = incoming.get(old.id);
+      if (!replacement) return [old];
+      incoming.delete(old.id);
+      return [{ ...replacement, metadata: {
+        ...replacement.metadata, chat_display_key: old.metadata.chat_display_key ?? old.id,
+      } }];
+    });
+    if (mode === "recent" && windowDirection === "recent") {
+      result.push(...[...incoming.values()].map((event) => ({
+        ...event, metadata: { ...event.metadata, chat_display_key: event.id },
+      })));
+    }
+    return boundedChatEvents(result, windowDirection);
+  }
   const aliases = new Map(page.aliases.map((alias) => [alias.observation_id, alias.canonical_id]));
   const loaded = new Map(current.map((event) => [event.id, event]));
   const preferredSlots = new Map(page.aliases.filter((alias) => loaded.has(alias.observation_id) && alias.observation_id !== alias.canonical_id)
     .map((alias) => [alias.canonical_id, alias.observation_id]));
-  const removed = new Set(page.removed_ids);
-  const incoming = new Map(page.events.map((event) => [event.id, event]));
+  const removed = new Set([
+    ...page.removed_ids,
+    ...liveRemovedIds.filter((id) => loaded.get(id)?.metadata.chat_live_projection === true),
+  ]);
+  absentLiveProjections.forEach((id) => removed.add(id));
+  const incomingEvents = [...page.events, ...liveProjections];
+  const incoming = new Map(incomingEvents.map((event) => [event.id, event]));
   const bridge = qualifiedChatPreviewBridge(page);
   const payload = bridge ? chatPresentationPayload(page) : null;
   // A qualified empty continuation updates lifetime, without replacing admitted headers.
   const lifetimeOnly = bridge !== null && payload !== null && page.recent_admission == null
-    && !page.reset && !page.older_page && page.events.length === 0 && page.aliases.length === 0
+    && !page.reset && !page.older_page && page.events.length === 0 && liveProjections.length === 0 && page.aliases.length === 0
     && page.removed_ids.length === 0 && page.next_before === null && page.detail === null
     && page.revalidated_ids == null && page.archive_read_ready !== true && payload.detail === null
     && payload.turns.length === 0 && payload.items.length === 0
@@ -68,13 +115,13 @@ export function applyChatPage(
     result.push({ ...next, metadata: { ...next.metadata, chat_display_key: old.metadata.chat_display_key ?? old.id } });
     seen.add(id);
   }
-  const additions = page.events.filter((event) => !seen.has(event.id)
+  const additions = incomingEvents.filter((event) => !seen.has(event.id)
     && (mode === "older" || page.reset || event.metadata.chat_older_header !== true)
     && (mode === "older" || windowDirection === "recent" || page.reset)).map((event) => ({
     ...event, metadata: { ...event.metadata, chat_display_key: event.id },
   }));
   const merged = mode === "older" && !page.reset ? [...additions, ...result]
-    : mode === "recent" && windowDirection === "recent" ? orderRecentChatRows(result, additions, page.events)
+    : mode === "recent" && windowDirection === "recent" ? orderRecentChatRows(result, additions, incomingEvents)
     : [...result, ...additions];
   return boundedChatEvents(merged, page.reset ? "recent" : windowDirection);
 }

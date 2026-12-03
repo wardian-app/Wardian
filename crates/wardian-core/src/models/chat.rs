@@ -78,6 +78,12 @@ pub struct AgentChatPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<super::chat_presentation::ChatPresentation>,
     pub events: Vec<AgentChatEvent>,
+    /// Bounded runtime approval overlay; these rows carry no archive paging proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_projections: Vec<AgentChatEvent>,
+    /// Retired runtime approval IDs, kept outside archive row identity and proofs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_removed_ids: Vec<String>,
     pub next_before: Option<String>,
     pub unchanged: bool,
     pub reset: bool,

@@ -87,6 +87,10 @@ export interface AgentChatPage {
     /** Optional producer presentation from this same committed view. */
     presentation?: ChatPresentation;
     events: AgentChatEvent[];
+    /** Bounded ephemeral rows kept outside the archive paging proof and row limit. */
+    live_projections?: AgentChatEvent[];
+    /** Retired ephemeral approval IDs, kept outside archive row identity and proofs. */
+    live_removed_ids?: string[];
     next_before: string | null;
     unchanged: boolean;
     reset: boolean;

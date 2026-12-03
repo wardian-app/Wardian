@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentChatEvent, AgentChatPage } from "../../types";
-import { applyChatPage, canAdmitOlderChatPage, chatReadProgress, chatRecentRefreshDelay, MAX_LOADED_CHAT_BYTES, MAX_LOADED_CHAT_HEADERS, utf8Window } from "./chatReadState";
+import { absentLiveProjectionIds, applyChatPage, canAdmitOlderChatPage, chatReadProgress, chatRecentRefreshDelay, MAX_LOADED_CHAT_BYTES, MAX_LOADED_CHAT_HEADERS, utf8Window } from "./chatReadState";
 
 const event = (id: string, metadata: Record<string, unknown> = {}): AgentChatEvent => ({
   id, session_id: "agent", provider: "codex", kind: "message", role: "user", text: "identical prompt",
@@ -46,6 +46,34 @@ describe("bounded Chat state", () => {
     const next = applyChatPage(current, nextPage, "recent");
     expect(next.map((row) => row.id)).toEqual(["source:1", "source:2"]);
     expect(applyChatPage(next, nextPage, "recent")).toEqual(next);
+  });
+
+  it("applies live approval tombstones in a pinned Older window without admitting new projections", () => {
+    const history = event("history");
+    const approval = event("approval", { chat_live_projection: true, approval_source: "claude_permission_hook" });
+    const current = [history, approval];
+    const removed = applyChatPage(current, page([], { unchanged: true, removed_ids: [approval.id] }), "recent", "older");
+    expect(removed.map((row) => row.id)).toEqual([history.id]);
+
+    const newApproval = event("new-approval", { chat_live_projection: true });
+    expect(applyChatPage([history], page([], { unchanged: true, live_projections: [newApproval] }), "recent", "older"))
+      .toEqual([history]);
+    expect(applyChatPage([history], page([], { unchanged: true, live_projections: [newApproval] }), "recent", "recent")
+      .map((row) => row.id)).toEqual([history.id, newApproval.id]);
+  });
+
+  it("reconciles absent live approvals only from complete Recent snapshots", () => {
+    const history = event("history");
+    const approval = event("approval", { chat_live_projection: true });
+    const current = [history, approval];
+    const replacementRuntime = page([], { unchanged: true });
+
+    expect(absentLiveProjectionIds(current, replacementRuntime, "recent")).toEqual([approval.id]);
+    expect(applyChatPage(current, replacementRuntime, "recent", "older")).toEqual([history]);
+    expect(applyChatPage(current, page([], { unchanged: true, older_page: true }), "recent", "older"))
+      .toEqual(current);
+    expect(applyChatPage(current, page([], { unchanged: true, revalidated_ids: [] }), "recent", "older"))
+      .toEqual(current);
   });
 
   it("uses only verified aliases to replace an observation in its existing slot", () => {

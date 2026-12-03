@@ -15,6 +15,7 @@ import { shouldShowChatEvent } from "../chat/chatPresentation";
 import { isUnscopedSourceLegacy, previewBackingIdsForWindow } from "../chat/chatPreviewBacking";
 import { holdsBoundChatWindow, qualifiedChatPreviewBridge } from "../chat/chatPreviewIdentity";
 import {
+  absentLiveProjectionIds,
   applyChatPage,
   canAdmitOlderChatPage,
   chatRecentRefreshDelay,
@@ -136,6 +137,8 @@ type RemoteGet = () => RemoteState;
 const remoteChatPresentationFields = (page: AgentChatPage, previous?: AgentChatPage | null) => ({
   presentation: page.unchanged && previous && isArchiveReadPage(page) ? previous.presentation : page.presentation,
   events: page.unchanged && previous && isArchiveReadPage(page) ? previous.events : page.events,
+  live_projections: page.live_projections,
+  live_removed_ids: page.live_removed_ids,
 });
 
 /** Both detail formats use the same request and conversation/privacy fences. */
@@ -368,17 +371,26 @@ function patchLoadedRemoteChatMembers(current: AgentChatEvent[], next: AgentChat
     if (positioned && old.id === event.id && old.metadata.chat_archive_positioned === true
       && (binding !== oldBinding || event.metadata.chat_body_unavailable === true)) return [event];
     if (oldBinding !== undefined && binding !== undefined && oldBinding !== binding) return [];
-    const metadata = { ...old.metadata, ...event.metadata };
+    const metadata = event.metadata.chat_live_projection === true
+      ? event.metadata
+      : { ...old.metadata, ...event.metadata };
     if (old.metadata.chat_body_pending === false) metadata.chat_body_pending = false;
     if (old.metadata.chat_detail_ref && !event.metadata.chat_detail_ref) metadata.chat_detail_ref = old.metadata.chat_detail_ref;
     const text = canonicalOnly ? event.text
       : old.text && (!event.text || !event.text.startsWith(old.text)) ? old.text : event.text;
     return [{ ...event, text, metadata }];
   });
-  const result = applyChatPage(current, { ...next, reset: false, events, aliases, removed_ids: [] }, "recent", "older");
+  const removedIds = [...new Set([
+    ...(next.live_removed_ids ?? []),
+    ...absentLiveProjectionIds(current, next, "recent"),
+  ])];
+  const result = applyChatPage(current, { ...next, reset: false, events, aliases, removed_ids: [],
+    live_removed_ids: removedIds }, "recent", "older");
   const retained = new Set(result.map((event) => event.id));
+  const removed = new Set(removedIds);
   const canonical = new Map(aliases.map((alias) => [alias.observation_id, alias.canonical_id]));
-  if (current.some((event) => !retained.has(event.id) && !retained.has(canonical.get(event.id) ?? ""))) {
+  if (current.some((event) => !removed.has(event.id) && !retained.has(event.id)
+    && !retained.has(canonical.get(event.id) ?? ""))) {
     throw new Error("Loaded metadata patch exceeds the visible window. Retry without advancing history.");
   }
   return result;
@@ -1355,7 +1367,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
           chatHasOlder: nextBefore !== null,
           chatNextBefore: nextBefore,
           chatPage: nextPage,
-          chatPresentationPage: page,
+          chatPresentationPage: page.unchanged && isArchiveReadPage(page) ? state.chatPresentationPage ?? page : page,
           chatBrowsingOlder,
           chatError: "",
         };
@@ -1555,7 +1567,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
               chatOlderCursor = { serial: requestSerial, generation: page.generation, before: page.next_before };
               set((state) => ({ chatEvents: renewed, chatLoadingOlder: false, chatBrowsingOlder: true,
                 chatHasOlder: page.next_before !== null, chatNextBefore: page.next_before,
-                chatPresentationPage: page,
+                chatPresentationPage: page.unchanged && isArchiveReadPage(page) ? state.chatPresentationPage ?? page : page,
                 chatPage: state.chatPage ? { ...state.chatPage, ...remoteChatPresentationFields(page), revision: page.revision, progress: page.progress,
                   archive_read_ready: page.archive_read_ready === true && isArchiveReadPage(page) ? true : undefined,
                   next_before: page.next_before } : page, chatError: "" }));
@@ -1574,7 +1586,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
               chatBrowsingOlder: !page.reset,
               chatHasOlder: page.next_before !== null,
               chatNextBefore: page.next_before,
-              chatPresentationPage: page,
+              chatPresentationPage: page.unchanged && isArchiveReadPage(page) ? state.chatPresentationPage ?? page : page,
               chatPage: page.reset ? page : state.chatPage ? { ...state.chatPage,
                 ...remoteChatPresentationFields(page),
                 archive_read_ready: page.archive_read_ready === true && isArchiveReadPage(page) ? true : undefined } : state.chatPage,

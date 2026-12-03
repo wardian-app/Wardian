@@ -14,6 +14,54 @@ pub struct ClaudePermissionHookPaths {
     pub event_log_path: std::path::PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ClaudePermissionRequestRecord {
+    #[serde(default)]
+    pub(crate) session_id: Option<String>,
+    #[serde(default)]
+    pub(crate) tool_name: Option<String>,
+    #[serde(default)]
+    pub(crate) tool_input: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub(crate) raw_tool_input: Option<String>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+}
+
+pub(crate) fn parse_claude_permission_hook_record(
+    line: &str,
+) -> Option<(serde_json::Value, ClaudePermissionRequestRecord)> {
+    let line = line.trim();
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        session_id: Option<String>,
+        transcript_path: Option<String>,
+        tool_name: Option<String>,
+        description: Option<String>,
+        #[serde(borrow)]
+        tool_input: Option<&'a serde_json::value::RawValue>,
+    }
+    let envelope: Envelope = serde_json::from_str(line).ok()?;
+    let raw_tool_input = envelope.tool_input.map(|input| input.get().to_owned());
+    // Matching needs structured strings. Display preserves the original JSON numbers.
+    let tool_input = raw_tool_input
+        .as_deref()
+        .and_then(|input| serde_json::from_str(input).ok());
+    let value = serde_json::json!({
+        "session_id": envelope.session_id,
+        "transcript_path": envelope.transcript_path,
+    });
+    let record = ClaudePermissionRequestRecord {
+        session_id: envelope.session_id,
+        tool_name: envelope.tool_name,
+        tool_input,
+        raw_tool_input,
+        description: envelope.description,
+    };
+    Some((value, record))
+}
+
 /// Per-launch Stop round capture for an interactive Claude session.
 pub struct ClaudeStopRoundCapture {
     /// Append-only log that receives one line per Stop hook invocation.
@@ -2118,7 +2166,7 @@ fn write_claude_permission_hook_script(
     {
         let script_path = hook_root.join("permission-request-hook.ps1");
         let script = format!(
-            "$payload = [Console]::In.ReadToEnd()\nif ([string]::IsNullOrWhiteSpace($payload)) {{ exit 0 }}\nAdd-Content -LiteralPath '{}' -Value $payload -Encoding utf8\n",
+            "$ErrorActionPreference = 'Stop'\n$inputStream = [Console]::OpenStandardInput()\n$inputBuffer = [System.IO.MemoryStream]::new()\n$inputStream.CopyTo($inputBuffer)\n$payload = [System.Text.UTF8Encoding]::new($false, $true).GetString($inputBuffer.ToArray())\nif ([string]::IsNullOrWhiteSpace($payload)) {{ exit 0 }}\n[System.IO.File]::AppendAllText('{}', $payload + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))\n",
             escape_powershell_single_quoted(&event_log_path.to_string_lossy())
         );
         std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
@@ -2356,15 +2404,15 @@ pub fn ensure_claude_skills_link(base_dir: &std::path::Path) {
 
     // If link already exists (symlink, junction, or real dir), check if it's correct
     if link.exists() || link.symlink_metadata().is_ok() {
-        // Already a symlink/junction — verify target
+        // Already a symlink/junction â€” verify target
         if let Ok(target) = std::fs::read_link(&link) {
             if target == canonical {
                 return; // Already correct
             }
-            // Wrong target — remove and recreate
+            // Wrong target â€” remove and recreate
             let _ = std::fs::remove_dir(&link);
         } else {
-            // Real directory, not a symlink — leave it alone to avoid data loss
+            // Real directory, not a symlink â€” leave it alone to avoid data loss
             return;
         }
     }
@@ -2449,11 +2497,12 @@ mod tests {
         build_opencode_runtime_config, codex_trusted_project_key, create_directory_link,
         ensure_claude_permission_hook, ensure_codex_sessions_projection,
         ensure_codex_sessions_projection_with_linker, habitat_root_for_session,
-        prepare_provider_habitat, project_antigravity_include_directories,
-        projected_link_matches_target, provider_uses_projected_workspace,
-        resolve_opencode_runtime_roots, resolve_system_include_directories, sync_codex_agent_home,
-        sync_codex_home_indexes_from, sync_opencode_config_dir, wardian_memory_instructions,
-        write_habitat_instruction_files, ClaudeStopRoundCapture,
+        parse_claude_permission_hook_record, prepare_provider_habitat,
+        project_antigravity_include_directories, projected_link_matches_target,
+        provider_uses_projected_workspace, resolve_opencode_runtime_roots,
+        resolve_system_include_directories, sync_codex_agent_home, sync_codex_home_indexes_from,
+        sync_opencode_config_dir, wardian_memory_instructions, write_habitat_instruction_files,
+        ClaudeStopRoundCapture,
     };
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2464,6 +2513,23 @@ mod tests {
             .expect("system clock before epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("wardian-{label}-{stamp}"))
+    }
+
+    #[test]
+    fn claude_permission_hook_parser_tolerates_utf8_bom() {
+        let (value, record) = parse_claude_permission_hook_record(
+            "\u{feff}{\"session_id\":\"session-123\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status --short\"},\"description\":\"Check working tree\"}\r\n",
+        )
+        .expect("BOM-prefixed permission request");
+
+        assert_eq!(record.session_id.as_deref(), Some("session-123"));
+        assert_eq!(record.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(
+            record.tool_input.as_ref().unwrap()["command"],
+            "git status --short"
+        );
+        assert_eq!(record.description.as_deref(), Some("Check working tree"));
+        assert_eq!(value["session_id"], "session-123");
     }
 
     #[test]
@@ -3814,9 +3880,73 @@ mod tests {
                 } else {
                     "claude-stop-round-hook.sh"
                 });
+        #[cfg(windows)]
+        {
+            let permission_script_path = paths
+                .event_log_path
+                .parent()
+                .expect("hook root")
+                .join("permission-request-hook.ps1");
+            let permission_script =
+                std::fs::read_to_string(&permission_script_path).expect("permission hook script");
+            assert!(
+                permission_script.contains("UTF8Encoding]::new($false)"),
+                "PowerShell permission hook must append UTF-8 without a BOM"
+            );
+
+            let permission_payload = r#"{"session_id":"session-123","tool_name":"Bash","tool_input":{"command":"echo cafÃ© ä¸–ç•Œ"},"description":"RÃ©sumÃ© cafÃ© ä¸–ç•Œ"}"#;
+            let mut process = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&permission_script_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("run generated PermissionRequest hook script");
+            use std::io::Write;
+            process
+                .stdin
+                .take()
+                .expect("permission hook stdin")
+                .write_all(permission_payload.as_bytes())
+                .expect("write UTF-8 permission hook payload");
+            let output = process
+                .wait_with_output()
+                .expect("wait for PermissionRequest hook script");
+            assert!(
+                output.status.success(),
+                "generated PermissionRequest hook failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let request_bytes =
+                std::fs::read(&paths.event_log_path).expect("read request hook log");
+            assert!(!request_bytes.starts_with(&[0xef, 0xbb, 0xbf]));
+            let request_line = std::str::from_utf8(&request_bytes)
+                .expect("permission hook log is UTF-8")
+                .lines()
+                .next()
+                .expect("permission hook request line");
+            let (_, request) = parse_claude_permission_hook_record(request_line)
+                .expect("parse permission hook request");
+            assert_eq!(
+                request.tool_input.as_ref().unwrap()["command"],
+                "echo cafÃ© ä¸–ç•Œ"
+            );
+            assert_eq!(
+                request.description.as_deref(),
+                Some("RÃ©sumÃ© cafÃ© ä¸–ç•Œ")
+            );
+        }
         let payloads: [&[u8]; 2] = [
             b"{\"hook_event_name\":\"Stop\",\n \"last_assistant_message\":\"first \\u00e9\"}\n",
-            "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"second é\"}".as_bytes(),
+            "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"second Ã©\"}".as_bytes(),
         ];
         for payload in payloads {
             let mut process = if cfg!(windows) {
@@ -3856,8 +3986,8 @@ mod tests {
         assert_eq!(lines.len(), 2, "one line per Stop invocation: {contents:?}");
         let first: serde_json::Value = serde_json::from_str(lines[0]).expect("first line json");
         let second: serde_json::Value = serde_json::from_str(lines[1]).expect("second line json");
-        assert_eq!(first["last_assistant_message"], "first é");
-        assert_eq!(second["last_assistant_message"], "second é");
+        assert_eq!(first["last_assistant_message"], "first Ã©");
+        assert_eq!(second["last_assistant_message"], "second Ã©");
         let _ = std::fs::remove_dir_all(&root);
     }
 
