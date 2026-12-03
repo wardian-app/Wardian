@@ -684,7 +684,8 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
   });
   assert.ok(chatAgent.session_id);
   const clientChatPath = `/remote/client/v1/agents/${chatAgent.session_id}/chat`;
-  const longDetail = "Paged client chat detail body. ".repeat(1_400);
+  // The provider adapter normalizes edge whitespace before archiving the body.
+  const longDetail = "Paged client chat detail body. ".repeat(1_400).trimEnd();
   const clientChatPage = await waitForRemoteClientCondition({
     timeoutMs: REMOTE_CHAT_READY_TIMEOUT_MS,
     intervalMs: 250,
