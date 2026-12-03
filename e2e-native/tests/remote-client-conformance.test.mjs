@@ -1038,6 +1038,33 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
         value: candidate,
       };
     },
+  }).catch(async (cause) => {
+    let counts = null;
+    try {
+      counts = countMockTranscriptNonceEvents(testSupport.readMockTranscript(sinkAgent.session_id), sinkText);
+    } catch (error) {
+      counts = { error: typeof error.code === "string" ? error.code : error.name };
+    }
+    const bearer = clientBearerHeaders(token.access_token, clientOrigin);
+    const [status, chat, agents] = await Promise.all([
+      tlsRequest(tlsFixture, statusPath, { headers: { ...bearer, "idempotency-key": sinkIdempotencyKey } }),
+      tlsRequest(tlsFixture, sinkChatPath, { headers: bearer }),
+      tlsRequest(tlsFixture, "/remote/client/v1/agents", { headers: bearer }),
+    ]);
+    const statusBody = JSON.parse(status.body);
+    const chatBody = JSON.parse(chat.body);
+    const rosterBody = JSON.parse(agents.body);
+    t.diagnostic(JSON.stringify({
+      phase: "remote-sink-visibility",
+      rawCounts: counts,
+      operation: {
+        status: status.status, delivery: statusBody.delivery_state,
+        state: statusBody.state, code: statusBody.error, reason: statusBody.reason,
+      },
+      archive: { status: chat.status, progress: chatBody.progress, rows: chatBody.events?.length },
+      sinkStatus: rosterBody.agents?.find((entry) => entry.session_id === sinkAgent.session_id)?.status,
+    }));
+    throw cause;
   });
   assert.equal(
     sinkChatPage.events.filter((event) => event.text === sinkText).length,
