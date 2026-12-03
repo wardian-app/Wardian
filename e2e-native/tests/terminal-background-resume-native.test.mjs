@@ -253,9 +253,6 @@ test(
       return { ok: terminalText(snapshot).includes("background-resume-ready") };
     });
 
-    const before = await readTerminalDebugSnapshot(driver, presentationId);
-    assert.ok(before?.renderer, "Expected a resident terminal renderer before backgrounding");
-
     await driver.executeScript(() => {
       if (document.visibilityState !== "visible") {
         throw new Error(`Expected a visible document before blur, got ${document.visibilityState}`);
@@ -272,6 +269,16 @@ test(
       t.diagnostic(`Visible blurred terminal screenshot: ${visibleBlurScreenshot}`);
     }
 
+    const { snapshot: before } = await waitFor("settled visible terminal geometry", 15_000, async () => {
+      const snapshot = await readTerminalDebugSnapshot(driver, presentationId);
+      const renderer = snapshot?.renderer;
+      const size = snapshot?.lastReportedSize;
+      return {
+        ok: renderer?.ready && snapshot.broker?.ownerPresentationId === presentationId
+          && renderer.cols === size?.cols && renderer.rows === size?.rows,
+        snapshot,
+      };
+    });
     await setDocumentVisibility(driver, "hidden");
 
     const backgroundInput = Array.from(
