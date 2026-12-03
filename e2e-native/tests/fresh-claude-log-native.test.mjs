@@ -83,12 +83,13 @@ setInterval(() => {}, 1000);
   return binDir;
 }
 
-async function waitForTranscript(driver, agentSessionId) {
+async function waitForTranscript(driver, agentSessionId, progress) {
   return await driver.wait(async () => {
     const page = await invokeTauri(driver, "load_agent_chat_page", {
       sessionId: agentSessionId,
     });
     assert.equal(page.session_id, agentSessionId);
+    progress.set(page.progress, page.events.length);
     // Recent reports pending archive admission as page progress while the
     // new provider log is being discovered and captured.
     return page.progress === "ready" && page.events.some((event) => event?.text === freshMarker)
@@ -189,7 +190,30 @@ test("fresh Claude resume refreshes the active provider log", { timeout: 120_000
   freshLogPath = path.join(logDir, `fresh-provider-${agent.session_id}.jsonl`);
   await invokeTauri(session.driver, "resume_agent", { sessionId: agent.session_id });
   await session.driver.wait(() => fs.existsSync(freshLogPath), 20_000, "fresh Claude shim did not write its provider log");
-  const transcript = await waitForTranscript(session.driver, agent.session_id);
+  const progress = new Map();
+  let transcript;
+  try {
+    transcript = await waitForTranscript(session.driver, agent.session_id, progress);
+  } catch (error) {
+    const entry = (await invokeTauri(session.driver, "list_agents"))
+      .find((config) => config.session_id === agent.session_id);
+    const shell = await invokeTauri(session.driver, "load_shell_settings");
+    const observedFolder = entry?.folder ?? "";
+    t.diagnostic(JSON.stringify({
+      phase: "fresh-claude-archive",
+      hasFreshLog: fs.existsSync(freshLogPath),
+      freshRows: fs.readFileSync(freshLogPath, "utf8").trim().split("\n").length,
+      hasAdoptedFreshId: entry?.resume_session === "fresh-provider-" + agent.session_id,
+      hasStaleId: entry?.resume_session === staleProviderSession,
+      hasAnyResumeId: Boolean(entry?.resume_session),
+      isOff: entry?.is_off,
+      workspaceMatchesFixture: path.resolve(observedFolder).toLowerCase() === path.resolve(harness.repoRoot).toLowerCase(),
+      agentLogging: entry?.conversation_logging,
+      globalLogging: shell.settings.conversation_logging,
+      progress: Object.fromEntries(progress),
+    }));
+    throw error;
+  }
   const refreshed = (await invokeTauri(session.driver, "list_agents"))
     .find((entry) => entry.session_id === agent.session_id);
 
