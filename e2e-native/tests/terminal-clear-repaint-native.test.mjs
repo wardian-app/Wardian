@@ -58,6 +58,9 @@ const providerSessionId = process.env.WARDIAN_MOCK_SESSION_ID;
 const inputCapturePath = process.env.WARDIAN_MOCK_INPUT_CAPTURE_PATH;
 if (!providerSessionId) throw new Error("WARDIAN_MOCK_SESSION_ID is required");
 if (!inputCapturePath) throw new Error("WARDIAN_MOCK_INPUT_CAPTURE_PATH is required");
+if (!process.stdin.isTTY) throw new Error("The quiet provider requires a PTY");
+// Receive the unsubmitted draft and escape sequences as soon as they arrive.
+process.stdin.setRawMode(true);
 process.stdout.write(JSON.stringify({
   type: "init",
   session_id: providerSessionId,
