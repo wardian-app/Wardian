@@ -15,7 +15,6 @@ import {
   waitForAppShell,
   invokeTauri,
 } from "../lib/harness.mjs";
-import { messageCli } from "../lib/canonical-messaging.mjs";
 
 const body = '\uFEFFSynthetic transport fixture: café 日本語 🦀\r\n'
   + '\'apostrophes\' "quotes" `backticks` $(literal) $HOME & | ; < > %PATH%\r\n'
@@ -105,6 +104,30 @@ function completedOutput(run, node) {
   assert.equal(matches.length, 1, `${node} must complete exactly once`);
   assert.deepEqual(matches[0].output, run.state.registry.nodes[node].output);
   return matches[0].output;
+}
+
+/** Inspect canonical admissions without claiming delivery or advancing a cursor. */
+async function canonicalAdmissions(harness, recipient) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(harness.isolatedHome, "state.db"), { readOnly: true });
+  try {
+    const admissions = db.prepare(`SELECT d.interaction_id, i.kind, i.sender_session_id,
+      i.body_ref, h.run_id, h.node,
+      (SELECT json_group_array(a.recipient) FROM agent_message_availability a
+        WHERE a.interaction_id = d.interaction_id) AS available_to
+      FROM agent_message_delivery d
+      LEFT JOIN interactions i ON i.id = d.interaction_id
+      LEFT JOIN agent_message_host_tasks h USING(interaction_id)
+      WHERE d.recipient = ? ORDER BY d.interaction_id`).all(recipient);
+    return admissions.map(({ body_ref, available_to, ...admission }) => {
+      assert.ok(body_ref, "Canonical admission has no interaction record");
+      const body = JSON.parse(body_ref);
+      assert.equal(body.storage, "inline");
+      return { ...admission, message: body.body, available_to: JSON.parse(available_to) };
+    });
+  } finally {
+    db.close();
+  }
 }
 
 /** Inspect only this fixture home's canonical delivery row, without modifying the database. */
@@ -230,11 +253,8 @@ test("message_send uses host provenance, exact artifact admission and honest fai
       } }));
     }
     const [receiver, other] = agents;
-    // Only canonical reads use these host-registered fixture identities. Sending has no agent identity.
-    const receive = (agentId, cursor) => messageCli(cli, harness.isolatedHome, harness.repoRoot, agentId,
-      ["receive", "--timeout-ms", "0", "--limit", "100", ...(cursor ? ["--cursor", cursor] : [])]);
-    const initial = await receive(receiver.session_id);
-    assert.deepEqual(initial.messages, []);
+    const admissionsFor = (agentId) => canonicalAdmissions(harness, agentId);
+    assert.deepEqual(await admissionsFor(receiver.session_id), []);
     const admittedIds = [];
 
     for (const scenario of [
@@ -247,7 +267,7 @@ test("message_send uses host provenance, exact artifact admission and honest fai
       assert.deepEqual(parsed.diagnostics, []);
       const validation = await invokeTauri(session.driver, "automation_validate", { blueprint: parsed.blueprint });
       assert.equal(validation.ok, true, `Candidate runtime must recognize message_send: ${JSON.stringify(validation)}`);
-      const before = await receive(receiver.session_id, initial.next_cursor);
+      const before = await admissionsFor(receiver.session_id);
       const launch = await invokeTauri(session.driver, "automation_run", {
         path: fixture.blueprintPath, provider: "mock", workspace: fixture.workspace,
         input: { requesting_agent: scenario.recipient },
@@ -259,8 +279,8 @@ test("message_send uses host provenance, exact artifact admission and honest fai
       assert.equal(writer.exit_code, 0);
       assert.deepEqual(JSON.parse(writer.stdout), { run_id: launch.run_id, missing: Boolean(scenario.missing) });
       const artifactPath = `.wardian-review/${launch.run_id}/review.md`;
-      const after = await receive(receiver.session_id, initial.next_cursor);
-      const evidence = { case: scenario.id, run_id: launch.run_id, status: run.state.status, events: run.events, inbox: after };
+      const after = await admissionsFor(receiver.session_id);
+      const evidence = { case: scenario.id, run_id: launch.run_id, status: run.state.status, events: run.events, admissions: after };
       report.cases.push(evidence);
       save();
 
@@ -272,7 +292,7 @@ test("message_send uses host provenance, exact artifact admission and honest fai
         assert.match(failed[0].error, /artifact/iu);
         assert.equal(run.events.some((event) => event.kind === "notification" || event.node === "notify-1" && ["node_started", "node_completed"].includes(event.kind)), false);
         assert.equal(run.events.some((event) => event.kind === "node_completed" && event.node === "deliver-1"), false);
-        assert.deepEqual(after.messages, before.messages, "Failed artifact delivery admitted a message");
+        assert.deepEqual(after, before, "Failed artifact delivery admitted a message");
       } else {
         assert.equal(run.state.status, "completed");
         const receipt = completedOutput(run, "deliver-1");
@@ -288,12 +308,14 @@ test("message_send uses host provenance, exact artifact admission and honest fai
         assert.equal(receipt.delivery_state, "stored");
         assert.equal(receipt.duplicate, false);
         assert.deepEqual(fs.readFileSync(path.join(fixture.workspace, artifactPath)), bytes);
-        const added = after.messages.filter((message) => !before.messages.some((prior) => prior.interaction_id === message.interaction_id));
+        const added = after.filter((message) => !before.some((prior) => prior.interaction_id === message.interaction_id));
         assert.equal(added.length, 1, "One delivery must admit exactly one canonical message");
         assert.equal(added[0].interaction_id, receipt.interaction_id);
         assert.equal(added[0].kind, "message");
-        assert.equal(added[0].sender, "", "Host delivery must not impersonate a managed agent");
-        assert.deepEqual(added[0].host_automation, { run_id: launch.run_id, node: "deliver-1" });
+        assert.equal(added[0].sender_session_id, null, "Host delivery must not impersonate a managed agent");
+        assert.deepEqual(added[0].available_to, [receiver.session_id]);
+        assert.equal(added[0].run_id, launch.run_id);
+        assert.equal(added[0].node, "deliver-1");
         assert.deepEqual(Buffer.from(added[0].message, "utf8"), bytes);
         assert.equal(sha256(Buffer.from(added[0].message, "utf8")), receipt.artifact_sha256);
         admittedIds.push(receipt.interaction_id);
@@ -330,7 +352,7 @@ test("message_send uses host provenance, exact artifact admission and honest fai
           save();
           assert.equal(recovered.state.status, "completed", JSON.stringify(recovered.state.failure));
           const recoveredReceipt = completedOutput(recovered, "deliver-1");
-          // Inbox reads may advance delivery state. Compare it to the current canonical row.
+          // Compare the recovered receipt to the current canonical delivery state.
           const canonical = await canonicalDelivery(harness, receipt.interaction_id);
           evidence.resume.canonical_delivery = canonical;
           assert.equal(canonical.sender, `host:automation:${launch.run_id}`);
@@ -349,20 +371,19 @@ test("message_send uses host provenance, exact artifact admission and honest fai
           assert.equal(recoveredNotices.length, 1);
           assert.equal(recoveredNotices[0].message, `Synthetic artifact admitted to ${receiver.session_id}.`);
           assert.ok(recoveredNotices[0].seq > recovered.events.find((event) => event.kind === "node_completed" && event.node === "deliver-1").seq);
-          assert.deepEqual((await receive(receiver.session_id, initial.next_cursor)).messages, after.messages,
+          assert.deepEqual(await admissionsFor(receiver.session_id), after,
             "Desktop recovery must not create a second canonical admission");
           assert.deepEqual(fs.readFileSync(path.join(fixture.workspace, artifactPath)), bytes);
         }
       }
       assert.equal(fs.readFileSync(path.join(fixture.workspace, ".wardian-review", "review.md"), "utf8"), "STALE: must not be delivered\n");
-      assert.deepEqual((await receive(other.session_id)).messages, [], "Delivery reached an unintended agent");
+      assert.deepEqual(await admissionsFor(other.session_id), [], "Delivery reached an unintended agent");
       save();
     }
-    const replay = await receive(receiver.session_id, initial.next_cursor);
-    assert.equal(replay.messages.length, 2);
-    assert.deepEqual(replay.messages.map((message) => message.interaction_id).sort(), admittedIds.sort());
+    const admissions = await admissionsFor(receiver.session_id);
+    assert.equal(admissions.length, 2);
+    assert.deepEqual(admissions.map((message) => message.interaction_id), admittedIds.sort());
     assert.equal(new Set(admittedIds).size, 2, "Different runs need different canonical admissions");
-    assert.deepEqual((await receive(receiver.session_id, replay.next_cursor)).messages, []);
     report.status = "passed";
   } catch (error) {
     report.status = "failed";
