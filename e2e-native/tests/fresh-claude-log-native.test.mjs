@@ -19,6 +19,7 @@ const runId = `${process.pid}-${Date.now()}`;
 const sessionName = `Fresh-Claude-Log-${runId}`;
 const freshMarker = "FRESH_CLAUDE_LOG_MARKER";
 const staleMarker = "STALE_CLAUDE_LOG_MARKER";
+const prefixMarker = "PRE_ADMISSION_CLAUDE_LOG_MARKER";
 const testArgument = "wardian-fresh-log-test";
 
 function withEnv(t, key, value) {
@@ -50,14 +51,16 @@ if (argv.includes(targetArgument)) {
   fs.mkdirSync(logDir, { recursive: true });
   const lines = [
     { type: "custom-title", customTitle: sessionName, sessionId: providerSessionId },
-    { type: "user", message: { role: "user", content: ${JSON.stringify(freshMarker)} } },
-    { type: "assistant", message: { id: "fresh-answer", role: "assistant", content: [{ type: "text", text: ${JSON.stringify(freshMarker)} }], stop_reason: "end_turn" } },
+    { type: "assistant", message: { id: "pre-admission-answer", role: "assistant", content: [{ type: "text", text: ${JSON.stringify(prefixMarker)} }], stop_reason: "end_turn" } },
   ];
-  fs.writeFileSync(
-    path.join(logDir, providerSessionId + ".jsonl"),
-    lines.map((line) => JSON.stringify(line)).join("\\n") + "\\n",
-    "utf8",
-  );
+  const targetLog = path.join(logDir, providerSessionId + ".jsonl");
+  const stagingLog = targetLog + ".tmp";
+  try {
+    fs.writeFileSync(stagingLog, lines.map((line) => JSON.stringify(line)).join("\\n") + "\\n", "utf8");
+    fs.renameSync(stagingLog, targetLog);
+  } finally {
+    fs.rmSync(stagingLog, { force: true });
+  }
 }
 process.stdout.write("Claude Code\\n❯ Ready\\n");
 setInterval(() => {}, 1000);
@@ -89,9 +92,9 @@ async function waitForTranscript(driver, agentSessionId) {
       sessionId: agentSessionId,
     });
     assert.equal(page.session_id, agentSessionId);
-    // Recent reports pending archive admission as page progress while the
-    // new provider log is being discovered and captured.
-    return page.progress === "ready" && page.events.some((event) => event?.text === freshMarker)
+    // The captured suffix is visible even when the earlier prefix remains
+    // unverified under the logging policy.
+    return page.progress === "archive_history_unverified" && page.events.some((event) => event?.text === freshMarker)
       ? page.events
       : false;
   }, 20_000, "fresh Claude log never reached the chat transcript");
@@ -186,14 +189,44 @@ test("fresh Claude resume refreshes the active provider log", { timeout: 120_000
     },
   });
 
-  freshLogPath = path.join(logDir, `fresh-provider-${agent.session_id}.jsonl`);
+  const freshProviderSession = `fresh-provider-${agent.session_id}`;
+  freshLogPath = path.join(logDir, `${freshProviderSession}.jsonl`);
   await invokeTauri(session.driver, "resume_agent", { sessionId: agent.session_id });
   await session.driver.wait(() => fs.existsSync(freshLogPath), 20_000, "fresh Claude shim did not write its provider log");
+  // Title-based discovery identifies the active log, but its earlier bytes
+  // have unknown logging policy. Wait until capture owns the new source tail.
+  const prefixBytes = fs.statSync(freshLogPath).size;
+  const capturePath = path.join(harness.isolatedHome, "agents", agent.session_id, "conversation-capture.json");
+  await session.driver.wait(() => {
+    let checkpoint;
+    try {
+      checkpoint = JSON.parse(fs.readFileSync(capturePath, "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+    return checkpoint.provider_log_sources?.some((source) =>
+      source.provider_source_key === `claude:session:${freshProviderSession}`
+      && source.committed_offset === prefixBytes) === true;
+  }, 20_000, "fresh Claude log did not acquire an archive capture baseline");
+  const answer = {
+    type: "assistant",
+    sessionId: freshProviderSession,
+    timestamp: new Date().toISOString(),
+    message: {
+      id: "fresh-answer",
+      role: "assistant",
+      content: [{ type: "text", text: freshMarker }],
+      stop_reason: "end_turn",
+    },
+  };
+  fs.appendFileSync(freshLogPath, JSON.stringify(answer) + "\n", "utf8");
   const transcript = await waitForTranscript(session.driver, agent.session_id);
   const refreshed = (await invokeTauri(session.driver, "list_agents"))
     .find((entry) => entry.session_id === agent.session_id);
 
-  assert.equal(refreshed.resume_session, `fresh-provider-${agent.session_id}`);
+  assert.equal(refreshed.resume_session, freshProviderSession);
+  assert.equal(transcript.some((event) => event?.text === prefixMarker), false);
   assert.equal(transcript.some((event) => event?.text === staleMarker), false);
   assert.equal(transcript.some((event) => event?.text === freshMarker), true);
 });
