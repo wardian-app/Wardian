@@ -180,7 +180,7 @@ describe('owned transcript details', () => {
     expect(screen.getByText('First saved chunk')).not.toBeVisible();
     toggle();
     expect(screen.getByText('First saved chunk')).toBeVisible();
-    expect(load).toHaveBeenCalledExactlyOnceWith('first:0');
+    expect(load).toHaveBeenCalledExactlyOnceWith('first:0', expect.any(AbortSignal));
     fireEvent.click(screen.getByRole('button', { name: 'Read more' }));
     toggle();
     await act(async () => {
@@ -189,7 +189,7 @@ describe('owned transcript details', () => {
     });
     toggle();
     expect(await screen.findByText('First saved chunk and its continuation')).toBeVisible();
-    expect(load).toHaveBeenLastCalledWith('first:more');
+    expect(load).toHaveBeenLastCalledWith('first:more', expect.any(AbortSignal));
     expect(load).toHaveBeenCalledTimes(2);
   });
 
@@ -261,7 +261,7 @@ describe('owned transcript details', () => {
     expect(controls).toHaveLength(2);
     fireEvent.click(controls[1]);
     await waitFor(() => expect(within(group).getByText('owned result:0')).toBeInTheDocument());
-    expect(load).toHaveBeenCalledExactlyOnceWith('result:0');
+    expect(load).toHaveBeenCalledExactlyOnceWith('result:0', expect.any(AbortSignal));
     expect(within(group).getByText('Details are updating.')).toBeInTheDocument();
     expect(within(group).getByText('Saved details are unavailable.')).toBeInTheDocument();
     fireEvent.click(screen.getByTitle('Collapse work log'));

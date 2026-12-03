@@ -1,5 +1,5 @@
 import { Check, ChevronDown, ChevronRight, LoaderCircle } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import type { AgentChatEvent, AgentChatRole, ChatStepDetail } from "../../types";
 import { CommittedTurn } from "./CommittedTurn";
@@ -9,6 +9,8 @@ import { hasChatBodyDetails, messageCopyActions, useFullMessageText, type ChatDe
 import { ChatMessageBodyControl } from "./ChatMessageBodyControl";
 import { ChatMessageScrollAnchor } from "./ChatMessageScrollAnchor";
 import { TurnWork } from "./TurnWork";
+import { WorkOutputViewport, WorkStepLine } from "./TurnWorkLog";
+import { describeWorkItem, failedWorkEvent, workItemEvents, type LegacyWorkItem } from "./turnWorkRows";
 import { utf8Window } from "./chatReadState";
 import {
   classifyActivityLanguage,
@@ -42,8 +44,10 @@ import {
   parseTodoItems,
   previewContent,
   resolvedActivityTone,
+  stringMetadata,
   toneDotClass,
   toolIconClass,
+  toolPatchText,
   toolPresentation,
   withPatchContent,
   workGroupDurationLabel,
@@ -159,7 +163,7 @@ function BodyMoreButton({ busy, label, onClick }: { busy: boolean; label: string
   </button>;
 }
 
-function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDetailLoader }) {
+function ChatBodyDetails({ event, load, readOnMount = false }: { event: AgentChatEvent; load?: ChatDetailLoader; readOnMount?: boolean }) {
   const unavailable = event.metadata.chat_body_unavailable === true;
   const initial = typeof event.metadata.chat_detail_ref === "string" ? event.metadata.chat_detail_ref : null;
   const [next, setNext] = useState(initial);
@@ -173,6 +177,7 @@ function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDe
   const consumed = useRef(0);
   const skip = useRef(0);
   const latestInitial = useRef(initial);
+  const activeRead = useRef<AbortController | null>(null);
   latestInitial.current = initial;
   useEffect(() => {
     const aliased = identity.current !== event.id;
@@ -185,17 +190,20 @@ function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDe
     }
     identity.current = event.id; binding.current = event.metadata.chat_body_binding;
   }, [event.id, event.metadata.chat_body_binding, initial]);
-  useLayoutEffect(() => () => { scope.current += 1; }, []);
+  useLayoutEffect(() => () => { scope.current += 1; activeRead.current?.abort(); }, []);
   // A header whose body was initially pending becomes openable after a later
   // checkpoint without discarding chunks already requested by the reader.
   useEffect(() => { if (consumed.current === 0 && initial) setNext(initial); }, [initial]);
   const readMore = async () => {
     if (!next || busy || !load) return;
     const epoch = scope.current;
+    const controller = new AbortController();
+    activeRead.current = controller;
     setBusy(true); setOpened(true); setError("");
     try {
-      const chunk = await load(next);
-      if (scope.current !== epoch || chunk.event_id !== event.id) return;
+      const chunk = await load(next, controller.signal);
+      if (scope.current !== epoch) return;
+      if (chunk.event_id !== event.id) throw new Error("Details belong to another event");
       // Keep a bounded body window. Each click reads the next chunk rather
       // than retaining an arbitrarily large tool payload in the browser.
       const bytes = new TextEncoder().encode(chunk.text);
@@ -214,12 +222,21 @@ function ChatBodyDetails({ event, load }: { event: AgentChatEvent; load?: ChatDe
     }
     finally { if (scope.current === epoch) setBusy(false); }
   };
+  // Expanding the owning step requests the first chunk. Later chunks and retries
+  // remain explicit, including on Remote. Skip the read if the step closes first.
+  useEffect(() => {
+    if (!readOnMount || opened || !next || !load) return;
+    let active = true;
+    void Promise.resolve().then(() => { if (active) void readMore(); });
+    return () => { active = false; };
+  });
   return <div className="px-3 py-1 text-xs text-muted-neutral">
-    {opened && (text || !unavailable) ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-primary">{text || "Details are updating."}</pre> : null}
-    {next && load ? <BodyMoreButton busy={busy} label={busy ? "Loading details..." : text ? "Read more" : "Show full details"} onClick={() => void readMore()} />
+    {opened && (text || (!readOnMount && !unavailable)) ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-primary">{text || "Details are updating."}</pre> : null}
+    {readOnMount && error ? <button type="button" className="underline" onClick={() => void readMore()}>Retry output</button>
+      : next && load ? <BodyMoreButton busy={busy} label={busy ? "Loading details..." : text ? "Read more" : "Show full details"} onClick={() => void readMore()} />
       : !unavailable && event.metadata.chat_body_pending === true ? <span>Details are updating.</span> : null}
     {unavailable ? <span role="status" className="ml-2">Saved details are unavailable.</span>
-      : error ? <span role="status" className="ml-2">Details are updating. Retry when history is ready.</span> : null}
+      : error && !readOnMount ? <span role="status" className="ml-2">Details are updating. Retry when history is ready.</span> : null}
   </div>;
 }
 
@@ -909,6 +926,55 @@ function workEntryBlock(entry: PresentedWorkEntry): ActivityBlockModel {
     lineCount: countLines(entry.content),
     defaultCollapsed: shouldCollapseActivity(entry.content),
   };
+}
+
+/** One flat fallback step, retaining the primary event, paired results and their scoped readers. */
+export function LegacyWorkStep({ item, running, detailsDisabled, onLoadDetail }: {
+  item: LegacyWorkItem; running: boolean; detailsDisabled?: boolean; onLoadDetail?: ChatDetailLoader;
+}) {
+  const { event, entry, group } = item;
+  const events = workItemEvents(item);
+  const anchorKeys = events.map(chatEventDisplayKey);
+  const { kind, label } = describeWorkItem(item, running);
+  const block = withPatchContent(event, entry?.block ?? toActivityBlock(event));
+  const edit = structuredEditFromEvent(event);
+  const patch = toolPatchText(event);
+  const output = event.text?.trim() || patch ? outputWithoutCommandPrefix(block.content, event.command) : "";
+  const hasPrimary = Boolean(edit || (output.trim() && !isSuppressibleToolResult(event)));
+  const results = entry?.merged_result_events.filter((result) => !isSuppressibleToolResult(result) && result.text?.trim()) ?? [];
+  const saved = onLoadDetail ? events.filter((part) => stringMetadata(part.metadata, "chat_detail_ref")
+    && part.metadata.chat_body_unavailable !== true && part.metadata.chat_body_pending !== true) : [];
+  const canExpand = !detailsDisabled && !events.some((part) => part.metadata.chat_provisional === true)
+    && (hasPrimary || results.length > 0 || saved.length > 0);
+  const [opened, setOpened] = useState(false);
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const compact = shouldRenderCompactToolCall(event, entry, block) && !results.length;
+  const paths = group?.changedPaths ?? entry?.changed_paths ?? changedPathsFromEvents(events);
+  const copyStep = () => {
+    if (compact) return entry ? formatPresentedEntryForCopy(entry) : `$ ${event.command}`;
+    if (edit) return [structuredEditDiffText(edit), entry?.merged_result_events.length ? formatPresentedEntryForCopy(entry) : ""].filter(Boolean).join("\n\n");
+    return entry?.merged_result_events.length ? formatPresentedEntryForCopy(entry) : block.content;
+  };
+  const actions = [{ label: compact ? "Copy tool call" : event.kind === "terminal_output" ? "Copy terminal output" : "Copy activity output", value: copyStep }];
+  if (group) actions.push({ label: "Copy work log", value: () => formatPresentedWorkGroupForCopy(group) });
+  if (paths.length) actions.push({ label: "Copy changed file paths", value: () => paths.join("\n") });
+  const menu = group ? "Work log actions" : compact ? "Tool call actions" : event.kind === "terminal_output" ? "Terminal actions" : "Activity actions";
+  return <div data-chat-inner-row-key={group?.id ?? anchorKeys[0]} data-chat-anchor-keys={JSON.stringify(anchorKeys)} data-step-key={anchorKeys[0]}>
+    <ChatRowActions label={menu} actions={actions}>{(anchor) =>
+      <WorkStepLine anchor={anchor} kind={kind} label={label} failed={events.some(failedWorkEvent)}
+        open={canExpand && open} controls={id} onToggle={canExpand ? () => { setOpened(true); setOpen(!open); } : undefined} />}
+    </ChatRowActions>
+    {canExpand && opened ? <div id={id} hidden={!open} className="ml-5 [&_pre]:max-h-none [&_pre]:overflow-visible">
+      <WorkOutputViewport open={open}>
+        {hasPrimary ? <ToolBody block={block} content={output} output={output} presentation={toolPresentation(event, block)}
+          structuredEdit={edit} inputTruncated={event.metadata.chat_tool_input_truncated === true} /> : null}
+        {results.map((part) => <CodePanel key={chatEventDisplayKey(part)} content={part.text ?? ""} language={classifyActivityLanguage(part)} />)}
+        {saved.map((part) => <ChatBodyDetails key={JSON.stringify([chatEventDisplayKey(part), chatBodyCacheIdentity(part)])}
+          event={part} load={onLoadDetail} readOnMount={open} />)}
+      </WorkOutputViewport>
+    </div> : null}
+  </div>;
 }
 
 /** Keep previews and lazy bodies, including paired results, within their owning work item. */

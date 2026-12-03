@@ -1,4 +1,4 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useRef } from "react";
 import type { AgentChatPage } from "../../types";
@@ -233,7 +233,7 @@ describe("exact producer preview identity", () => {
     const view = render(<Transcript />);
     try {
       await act(async () => {});
-      fireEvent.click(screen.getByRole("button", { name: /Worked.*4 steps/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
       const turn = screen.getByTestId("chat-committed-turn");
       const anchor = turn.closest("[data-chat-row-key]");
       const scope = live.scope;
@@ -253,7 +253,7 @@ describe("exact producer preview identity", () => {
       expect(live.scope).toBe(scope);
       expect(screen.getByTestId("chat-committed-turn")).toBe(turn);
       expect(turn.closest("[data-chat-row-key]")).toBe(anchor);
-      expect(screen.getByRole("button", { name: /Worked.*4 steps/ })).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: /^Worked/ })).toHaveAttribute("aria-expanded", "true");
       expect(scroll.scrollTop).toBe(160);
     } finally { view.unmount(); geometry.mockRestore(); }
   });
@@ -349,7 +349,7 @@ describe("exact producer preview identity", () => {
       pinnedRevision = live.reader!.page!.revision;
       if (reply === "unchanged") empty.revision = pinnedRevision;
       expect(live.reader!.cursor).toBe(older.next_before);
-      fireEvent.click(screen.getByRole("button", { name: /Worked.*4 steps/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
       const turn = screen.getByTestId("chat-committed-turn");
       const anchor = turn.closest("[data-chat-row-key]");
       const scope = live.scope;
@@ -386,7 +386,7 @@ describe("exact producer preview identity", () => {
       expect(screen.getByTestId("chat-committed-turn")).toBe(turn);
       expect(turn.closest("[data-chat-row-key]")).toBe(anchor);
       expect(Array.from(turn.querySelectorAll("button")).map((button) => [button.textContent, button.disabled])).toEqual(controls);
-      expect(screen.getByRole("button", { name: /Worked.*4 steps/ })).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: /^Worked/ })).toHaveAttribute("aria-expanded", "true");
       expect(scroll.scrollTop).toBe(160);
     } finally {
       view.unmount(); geometry.mockRestore();
@@ -490,8 +490,7 @@ describe("exact producer preview identity", () => {
     await expandTurnWork();
     try {
       const firstTurn = screen.queryByTestId("chat-committed-turn");
-      if (firstTurn) fireEvent.click(screen.getByRole("button", { name: /Working.*In progress/ }));
-      fireEvent.click(screen.getByTitle("Show all work"));
+      if (firstTurn) fireEvent.click(within(firstTurn).getByRole("button", { name: /^Working/ }));
       const scroll = screen.getByTestId("partition-scroll");
       Object.defineProperty(scroll, "scrollHeight", { configurable: true, value: 1200 });
       Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 200 });
@@ -504,7 +503,7 @@ describe("exact producer preview identity", () => {
       expect(turns.map((turn) => turn.dataset.turnKey)).toEqual(source === "next-turn" ? ["turn:synthetic", "turn:next"] : ["turn:synthetic"]);
       if (firstTurn) expect(turns[0]).toBe(firstTurn);
       expect(screen.queryByTestId("chat-work-group")).toBeNull();
-      expect(screen.getAllByRole("button", { name: /Working.*In progress/ }).every((button) => button.getAttribute("aria-expanded") === "true")).toBe(true);
+      expect(screen.getAllByRole("button", { name: /^Working/ }).every((button) => button.getAttribute("aria-expanded") === "true")).toBe(true);
       expect(scroll.scrollTop).toBe(220);
       expect(load).not.toHaveBeenCalled();
       expect(screen.queryByRole("button", { name: "Show full details" })).toBeNull();
@@ -525,8 +524,8 @@ describe("exact producer preview identity", () => {
     const load = vi.fn();
     render(<ChatTranscriptRow row={row} agentIsWorking={true} isSubmitting={false} onApprovalSubmit={vi.fn()}
       detailsDisabled={true} onLoadDetail={load} onLoadStepDetail={load} />);
-    fireEvent.click(screen.getByRole("button", { name: /Worked.*4 steps/ }));
-    expect(screen.queryByRole("button", { name: "Show output" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
+    expect(screen.queryByRole("button", { name: /^Output for / })).toBeNull();
     expect(screen.queryByRole("button", { name: "Show full details" })).toBeNull();
     expect(load).not.toHaveBeenCalled();
   });
@@ -595,7 +594,7 @@ describe("exact producer preview identity", () => {
     const presentation = { ...payload, items: payload.items.slice(0, 1), turns: [{ ...payload.turns[0], step_count: 0 }] };
     const row = deriveCommittedChatRows(provisional.events.slice(0, 1), presentation)[0];
     render(<ChatTranscriptRow row={row} agentIsWorking={true} isSubmitting={false} onApprovalSubmit={vi.fn()} />);
-    expect(screen.getByRole("button", { name: /Working.*In progress/ })).toBeVisible();
+    expect(screen.getByText(/^Working/)).toBeVisible();
     expect(screen.queryByText(/0 steps/)).toBeNull();
     expect(screen.queryByText(/No final answer recorded/)).toBeNull();
   });
@@ -641,15 +640,14 @@ describe("exact producer preview identity", () => {
     let events = applyChatPage([], legacy, "recent");
     const view = render(<Transcript page={legacy} events={events} />);
     await expandTurnWork();
-    fireEvent.click(screen.getAllByTitle("Show all work")[0]);
     events = applyChatPage(events, provisional, "recent");
     view.rerender(<Transcript page={provisional} events={events} />);
     const section = screen.getByTestId("chat-committed-turn");
     expect(screen.queryByTestId("chat-work-group")).toBeNull();
-    expect(screen.getByRole("button", { name: /Working.*In progress/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /^Working/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText(/The configuration looks consistent/)).toBeVisible();
     expect(screen.queryByText(/All 42 tests passed/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Show output" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Output for / })).toBeNull();
     expect(screen.queryByText(/4 steps/)).toBeNull();
     events = applyChatPage(events, canonical, "recent");
     view.rerender(<Transcript page={canonical} events={events} />);
@@ -658,7 +656,7 @@ describe("exact producer preview identity", () => {
     events = applyChatPage(events, closed, "recent");
     view.rerender(<Transcript page={closed} events={events} />);
     expect(screen.getByTestId("chat-committed-turn")).toBe(section);
-    expect(screen.getByRole("button", { name: /Worked.*4 steps/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /^Worked/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("All 42 tests passed.")).toBeVisible();
     expect(load).not.toHaveBeenCalled();
   });

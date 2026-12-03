@@ -1345,16 +1345,14 @@ test("chat transcript renders the per-turn change surface", { timeout: 600_000 }
   assert.doesNotMatch(cardText, /Created/);
 
   // Mock turns use the fallback renderer. Open the work belonging to this prompt,
-  // then its grouped Edit output through the user-facing disclosures.
+  // then inspect the matching Edit step through its disclosure.
   const promptRow = await surface.findElement(By.xpath(
     './/li[@data-chat-row-key][.//*[@data-testid="chat-user-bubble" and normalize-space(.)="Lower the work-log grouping threshold and record a spec."]]'));
   const work = await promptRow.findElement(By.xpath('./following-sibling::li[1]//*[@data-testid="chat-turn-work-summary"]'));
   await (await visible(driver, 'button[aria-expanded="false"]', work)).click();
-  const group = await visible(driver, '[data-testid="chat-work-group"]', work);
-  await (await visible(driver, 'button[title="Show all work"]', group)).click();
-  const edit = await group.findElement(By.xpath(
-    './/div[div[normalize-space(.)="Edit"] and div[@title="src/features/chat/chatPresentation.ts"] and button[normalize-space(.)="Show output"]]'));
-  await (await visible(driver, 'button[aria-expanded="false"]', edit)).click();
+  const disclosure = await visible(driver, 'button[aria-label="Output for Edited src/features/chat/chatPresentation.ts"]', work);
+  const edit = await disclosure.findElement(By.xpath('./ancestor::*[@data-step-key][1]'));
+  await disclosure.click();
   const panel = await visible(driver, '[data-testid="tool-structured-edit"]', edit);
   const panelText = await panel.getText();
   assert.match(panelText, /Before\/after/);

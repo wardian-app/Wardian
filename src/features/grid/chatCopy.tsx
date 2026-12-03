@@ -125,7 +125,7 @@ const HOLD_MS = 500;
 const MOVE_PX = 8;
 const INTERACTIVE = "a, button, input, select, textarea, summary, [contenteditable=true], [role=button]";
 
-type AnchorProps = HTMLAttributes<HTMLElement> & { ref?: RefCallback<HTMLElement>; "data-chat-action-anchor"?: string };
+export type ChatActionAnchorProps = HTMLAttributes<HTMLElement> & { ref?: RefCallback<HTMLElement>; "data-chat-action-anchor"?: string };
 type Press = { id: number; x: number; y: number; timer: ReturnType<typeof setTimeout> };
 
 function isActionTarget(anchor: HTMLElement, target: EventTarget) {
@@ -147,7 +147,7 @@ function isMenuShortcut(event: KeyboardEvent<HTMLElement>) {
 export function ChatRowActions({ actions, label = "Message actions", children }: {
   actions: ChatCopyAction[];
   label?: string;
-  children: (anchor: AnchorProps) => ReactNode;
+  children: (anchor: ChatActionAnchorProps) => ReactNode;
 }) {
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   const menuId = useId();
@@ -223,7 +223,7 @@ export function ChatRowActions({ actions, label = "Message actions", children }:
     items[next]?.focus();
   };
 
-  const anchor: AnchorProps = {
+  const anchor: ChatActionAnchorProps = {
     ref: setAnchor,
     tabIndex: -1,
     "data-chat-action-anchor": "",

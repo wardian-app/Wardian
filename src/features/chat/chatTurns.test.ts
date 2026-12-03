@@ -50,6 +50,9 @@ describe("withTurnChangeSummaries", () => {
       file: { path: "example.txt", added: 1, removed: 1, kind: "edited", counts_unknown: false } },
     { label: "written file", result: { text: "File saved", metadata: { files_written: ["example.txt"] } },
       file: { path: "example.txt", added: 0, removed: 0, kind: "edited", counts_unknown: true } },
+    { label: "reported changed file", result: { text: null, path: "read-only.ts",
+      metadata: { changed_files: ["example.txt", "example.txt"], files: ["also-read.ts"] } },
+      file: { path: "example.txt", added: 0, removed: 0, kind: "edited", counts_unknown: true } },
   ])("keeps $label evidence from a merged result below and above the grouping threshold", ({ result, file }) => {
     const events = [userMessage("user", 1),
       event({ id: "call", title: "apply_patch", turn_id: "call-1", sequence: 2 }),
@@ -167,6 +170,16 @@ describe("withTurnChangeSummaries", () => {
     ]);
 
     expect(rows[0].files[0]).toMatchObject({ path: "src/legacy.ts", counts_unknown: true, added: 0, removed: 0 });
+  });
+
+  it("keeps additional paths declared by the result without counting the call's edit twice", () => {
+    const [card] = summaries([userMessage("p", 1), { ...editCall("call", 2, "src/a.ts", "a", "b"), turn_id: "edit" },
+      event({ id: "result", kind: "tool_result", turn_id: "edit", sequence: 3, path: "read-only.ts",
+        metadata: { changed_files: ["src/a.ts", "src/b.ts"], files_read: ["src/c.ts"] } })]);
+    expect(card.files).toEqual([
+      { path: "src/a.ts", kind: "edited", added: 1, removed: 1, counts_unknown: false },
+      { path: "src/b.ts", kind: "edited", added: 0, removed: 0, counts_unknown: true },
+    ]);
   });
 
   it("does not count files a tool merely read as changes", () => {

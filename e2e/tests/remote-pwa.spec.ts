@@ -788,14 +788,17 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
     }),
   );
   await page.getByRole("button", { name: "Chat", exact: true }).click();
-  await page.getByTestId("chat-turn-work-summary").getByRole("button", { name: /Worked|Working/ }).click();
+  const workGroup = page.getByTestId("chat-turn-work-summary");
+  const workSummary = workGroup.getByRole("button", { name: /^Worked(?: for \d+(?:m \d+)?s)?$/ });
+  await expect(workSummary).toHaveAttribute("aria-expanded", "false");
+  await workSummary.click();
   await expect(page.getByText("exec starting", { exact: true })).toHaveCount(0);
   await expect(page.getByText("exec running", { exact: true })).toHaveCount(0);
   await expect(page.getByText("exec", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Script completed", { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("user message")).toHaveClass(/\bitems-end\b/);
   await expect(page.getByLabel("assistant message")).toHaveClass(/\bw-full\b/);
-  await expect(page.getByTestId("chat-work-group")).toHaveAttribute("data-expanded", "false");
+  await expect(workGroup.getByTestId("chat-work-group")).toHaveCount(0);
   await page.setViewportSize({ width: 1020, height: 844 });
   const transcript = page.locator(".chat-transcript-list");
   const transcriptBox = await transcript.boundingBox();
@@ -836,11 +839,10 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
     scrollWidth: element.scrollWidth,
   }));
   expect(narrowTranscript.scrollWidth).toBeLessThanOrEqual(narrowTranscript.clientWidth);
-  const workGroup = page.getByTestId("chat-work-group");
-  const workSummary = workGroup.locator("button[data-chat-action-anchor]");
-  await workSummary.click({ delay: 550 });
+  const inspect = workGroup.getByRole("button", { name: "Output for Ran rg AgentChatView src/features/grid" });
+  await inspect.click({ delay: 550 });
   await expect(page.getByRole("menu", { name: "Work log actions" })).toBeVisible();
-  await expect(workGroup).toHaveAttribute("data-expanded", "false");
+  await expect(inspect).toHaveAttribute("aria-expanded", "false");
   await page.keyboard.press("Escape");
   await captureFeatureScreenshot("chat-collapsed-work.png", page.locator('[data-testid="remote-agent-detail"]'));
   const messageRows = [
@@ -890,11 +892,10 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
       await captureChatCopyLayoutScreenshot("mobile-copy-escape-focus.png", page.locator('[data-testid="remote-agent-detail"]'));
     }
   }
-  await page.getByRole("button", { name: "Show all" }).click();
-  await expect(page.getByTestId("chat-work-group")).toHaveAttribute("data-expanded", "true");
-  await expect(page.getByText("rg AgentChatView src/features/grid", { exact: true })).toBeVisible();
-  await expect(page.getByText("printf actual tool call", { exact: true })).toBeVisible();
-  const selectableToolCall = page.getByText("printf actual tool call", { exact: true });
+  await expect(workSummary).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByText("Ran rg AgentChatView src/features/grid", { exact: true })).toBeVisible();
+  await expect(page.getByText("Ran printf actual tool call", { exact: true })).toBeVisible();
+  const selectableToolCall = page.getByText("Ran printf actual tool call", { exact: true });
   await selectableToolCall.evaluate((element) => {
     const selection = window.getSelection();
     if (!selection) throw new Error("Text selection is unavailable");
@@ -903,11 +904,11 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
     selection.removeAllRanges();
     selection.addRange(range);
   });
-  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("printf actual tool call");
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("Ran printf actual tool call");
   await captureFeatureScreenshot("chat-text-selection.png", page.locator('[data-testid="remote-agent-detail"]'));
   await page.evaluate(() => window.getSelection()?.removeAllRanges());
   await captureFeatureScreenshot("chat-expanded-work.png", page.locator('[data-testid="remote-agent-detail"]'));
-  await page.getByRole("button", { name: "Collapse" }).click();
+  await workSummary.click();
   await captureFeatureScreenshot("chat-full-width.png", page.locator('[data-testid="remote-agent-detail"]'));
   await page.getByLabel("Prompt Remote Coder").fill("status please");
   await page.getByRole("button", { name: "Send prompt" }).click();

@@ -207,8 +207,12 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     expect(screen.getByTestId("chat-committed-turn")).toBeVisible();
     expect(screen.getByText(/All 42 tests passed/)).toBeVisible();
     expect(load).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /Worked.*2 steps/ }));
-    fireEvent.click(screen.getAllByRole("button", { name: "Show output" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Worked for 12s" }));
+    const output = screen.getByRole("button", { name: "Output for Read sample.json", expanded: false });
+    expect(load).not.toHaveBeenCalled();
+    expect(screen.queryByText(detail.result_summary!)).toBeNull();
+    fireEvent.click(output);
+    expect(output).toHaveAttribute("aria-expanded", "true");
     expect(await screen.findByText(detail.result_summary!)).toBeVisible();
     expect(load).toHaveBeenCalledTimes(1);
     expect(load.mock.calls[0].slice(0, 4)).toEqual([agent.session_id, undefined, undefined, "step:read"]);
@@ -220,7 +224,7 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     useRemoteStore.setState({ activeAgentViewMode: "chat", chatEvents: events, chatPage: legacy, chatPresentationPage: legacy });
     render(<RemoteAgentDetailView agent={agent} />);
     await expandTurnWork();
-    fireEvent.click(screen.getByTitle("Show all work"));
+    expect(screen.queryByTestId("chat-work-group")).toBeNull();
     let section: HTMLElement | null = null;
     for (const page of [provisional, canonical, closed]) {
       events = applyChatPage(events, page, "recent");
@@ -228,10 +232,10 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
       const current = screen.getByTestId("chat-committed-turn");
       if (section) expect(current).toBe(section);
       section = current;
-      expect(screen.queryByTestId("chat-work-group")).toBeNull();
+      expect(screen.queryByTestId("chat-turn-work-summary")).toBeNull();
       if (page !== closed) expect(screen.queryByText(/All 42 tests passed/)).toBeNull();
     }
-    expect(screen.getByRole("button", { name: /Worked.*4 steps/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Worked for 12s" })).toHaveAttribute("aria-expanded", "true");
     expect(section!.querySelector("[data-chat-anchor-key]")).toHaveAttribute("data-chat-anchor-key", legacy.events[0].id);
     expect(screen.getByText("All 42 tests passed.")).toBeVisible();
   });
@@ -304,7 +308,7 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     act(() => useRemoteStore.setState({ chatEvents: remoteEvents, chatPresentationPage: { ...remotePage,
       events: remoteEvents.slice(2), presentation: { version: 1, payload: { ...presentation, items: presentation.items.slice(2) } } } }));
     expect(screen.getByTestId("chat-committed-turn")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: /Worked.*2 steps/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Worked for 12s" }));
     expect(screen.getByText("Read sample.json")).toBeVisible();
     act(() => useRemoteStore.setState({ chatPresentationPage: { ...remotePage, revision: "new-revision",
       events: remoteEvents.slice(2), presentation: { version: 1, payload: { ...presentation, items: presentation.items.slice(2) } } } }));

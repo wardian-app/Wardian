@@ -75,7 +75,10 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 900 }, { name: "
     // Once captured, the narration belongs to the turn's collapsed work.
     await page.getByTestId("chat-turn-work-summary").getByRole("button").click();
     await expect(paragraph).toHaveCount(1);
-    await page.getByRole("button", { name: "Show output", exact: true }).click();
+    const read = page.getByRole("button", { name: "Output for Read audit.txt", exact: true });
+    await expect(read).toHaveAttribute("aria-expanded", "false");
+    await read.click();
+    await expect(read).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByText("Audit complete.", { exact: true })).toBeVisible();
     await expect(paragraph).toHaveCount(1);
     const screenshotDir = process.env.WARDIAN_CLAUDE_NARRATION_SCREENSHOT_DIR;

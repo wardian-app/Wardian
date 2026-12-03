@@ -361,9 +361,9 @@ test("shows the actual command for a lifecycle-labelled tool call", async ({ pag
   // The step sits inside the turn's collapsed work summary until opened. At this
   // phone width the workbench sidebars overlay the card, so click it directly.
   await card.getByTestId("chat-turn-work-summary").getByRole("button").evaluate((button: HTMLButtonElement) => button.click());
-  const summary = card.getByTestId("chat-tool-call-summary");
+  const summary = card.locator('[data-chat-inner-row-key="exec-call-1"]');
   await expect(summary).toBeVisible();
-  await expect(summary).toContainText("$ npm test -- chat");
+  await expect(summary).toContainText("Ran npm test -- chat");
   await expect(summary).not.toContainText("exec command begin");
 
   const screenshotPath = path.resolve(

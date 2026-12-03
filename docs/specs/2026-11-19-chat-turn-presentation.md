@@ -48,11 +48,10 @@ remain available in step details and Copy command.
    visibly marked `Pending` while queued. Do not wait for delivery or capture.
    Canonical publication replaces it through a verified alias exactly once,
    retaining its visible key and position; no receiptless client echo.
-2. **Work:** one summary for a turn containing steps or narration. Initially
-   collapsed, including while live. Example: `Working · 4 steps · Reading config`
-   or `Worked for 2m · 6 steps · Edited 2 files (reported)`.
-   Omit unavailable duration/counts rather than inventing them. A turn with no
-   work has no empty work expander.
+2. **Work.** A turn with work starts collapsed. A flat, muted header shows a
+   kind icon and `Worked for 2m 14s`. While running it shows `Working for 34s`
+   and the current short action. Omit the duration when timing is unknown.
+   Only a header with loaded work is expandable.
 3. **Steps and narration:** expanding the summary reveals one chronological
    list, with output initially closed for every step.
 4. **Answer:** render provider-designated final text outside work using the
@@ -60,69 +59,38 @@ remain available in step details and Copy command.
    Stream it in the same stable answer slot when its phase is known. Keep
    existing copy, links, attachments, and change-summary actions.
 
-The work header uses muted text and a quiet border. Do not wrap the answer in
-another activity card. Keep one turn-level change summary/action after the
-answer; its reported-change provenance must remain explicit. The summary's
-file count refers to that same evidence, not a second aggregation.
+The answer remains the prominent text. The existing change card below it owns
+the reported file count and the action to inspect changes.
 
 ## Steps, narration, and state
 
-Each step header contains a category icon, tool name, one human description,
-status text/icon, and an expander only if detail exists or is pending. Examples:
+Show each step on a roughly 24px row with a read, edit, command, search, web,
+agent, or generic tool icon and one short description. Examples include
+`Read src/app.ts`, `Ran npm test`, and `Edited chatCopy.tsx`. The entire
+description remains accessible when it is truncated to one line. Use bounded
+invocation labels and known fields. Raw output and serialized arguments belong
+in detail. Narration stays in chronological order between steps, in muted
+prose, with its inline body and message actions intact.
 
-| Tool | Human description | Optional result summary |
-| --- | --- | --- |
-| Shell | Run frontend tests | 42 passed; exit 0 |
-| Read | Read package.json | 86 lines |
-| Browser | Inspect open tabs | 3 tabs |
-| Edit | Update chat styles | 2 files reported |
-| Tool | Run custom_tool | Result available |
+Use theme tokens for text and icons. A small error-colored cross marks a
+failed row. The completed header adds a cross and the failure count only
+when at least one step failed. The running header shows only its icon,
+elapsed time when known, and current action. Animate only when the reader
+allows motion.
 
-Descriptions come from bounded, deterministic tool adapters using invocation
-intent, safe basename/command context, and known fields. Never use raw output,
-serialized arguments, provider lifecycle labels, or arbitrary JSON as a title.
-Unknown tools fall back to `Run <tool name>`; output summaries fall back to
-`Result available`. Input/output remain inspectable inside details. No extra
-model call is required to label work.
-
-Narration uses muted assistant prose in the expanded chronological list,
-between the relevant steps, aligned consistently with the answer. Preserve
-paragraphs; it is neither a tool step nor counted as one. While collapsed,
-the header may show the latest short step description, never a raw narration
-or output excerpt. Do not duplicate narration next to the summary. Do not
-expose hidden provider reasoning.
-
-Use existing theme tokens throughout: `--color-wardian-text-muted` and current
-card/border tokens; status tokens below, with text and icons as well as color.
-
-| State | Display | Token |
-| --- | --- | --- |
-| Running | Working / Running | `--color-wardian-processing` (cyan) |
-| Completed | Worked / Done | `--color-wardian-success` (emerald) |
-| Needs permission | Action required | `--color-wardian-warning` (amber) |
-| Failed | Failed | `--color-wardian-error` (red) |
-| Cancelled, incomplete, unknown | Stopped / Incomplete / Unknown | `--color-wardian-off` (gray) |
-
-Completion comes from turn/step evidence, never agent idle status alone.
-A failed step stays failed even if a later retry succeeds; a real retry is a
-new step. A transport replay updates the existing step. Cancellation ends the
-spinner and preserves partial output. Interruption without terminal evidence
-shows `Incomplete`, not success. A completed turn can say `Worked · 1 failed step`.
-
-On permission requests, expose the existing actionable approval control directly
-below the summary even while collapsed, keyed to its owning step and shown
-only once. Failure gets a visible summary count and a shortcut to its step.
-Do not auto-expand or collapse work on completion or refresh, or steal focus.
-Preserve explicit expansion choices through compatible revisions; clear them
-when conversation scope changes. A turn ending without final text shows
-`Stopped before an answer`, `Turn failed`, or `No final answer recorded` as
-appropriate, without fabricating an answer.
+Keep the approval control visible below collapsed work. Retain the user's
+expansion choices through compatible refreshes. Clear them when the
+conversation scope changes. A turn known to have ended without an answer
+shows a single muted line: `Stopped before an answer`, `Turn failed`, or
+`No final answer recorded`. Partial pages and provisional capture do not
+establish a missing answer.
 
 ## Output and long turns
 
-- One `Show output`/`Hide output` control per step opens input, concise result
-  summary, and output in that step. Mount/fetch detail only when opened. No
-  orphan links and no nested `Show full details` or `Read more` ladder.
+- A trailing chevron identifies a step with readable detail. Activating the
+  row mounts an indented, bounded monospace view of the retained input and
+  output. A load failure offers an inline retry. A step without readable
+  detail remains plain text.
 - Output viewport: at most 20rem (`max-h-80`) and the available viewport height;
   vertical scrolling, wrapped text, and contained horizontal scrolling for
   code/JSON. Opening begins at the retained output's bottom. Live output follows
@@ -143,23 +111,16 @@ appropriate, without fabricating an answer.
   files use the same bounded detail viewport; larger diffs offer `Open changes`
   in the existing Changes surface. No automatic large diff panel.
 - The collapsed summary remains constant height regardless of step count.
-  Expanded work shows a scrollable list capped at 24rem or half the viewport,
-  whichever is smaller. Virtualize beyond 50 entries; fetch older steps only
-  through the projection's bounded cursors. Keep narration in order and retain
-  an explicit `Earlier steps` control for unloaded history, distinct from output
-  truncation. Counts cover the turn; label incomplete counts `at least N steps`.
-  Expanding work never loads all history or opens output automatically.
-- Keep the user's scroll anchor when history or new steps arrive. Retain the
-  existing transcript follow-bottom behavior only when already near the bottom.
+  The list scrolls within `min(18rem, 50dvh)`. Virtualize large committed
+  turns and use the transcript's existing paging control for older history.
+  Opening the list leaves every step's output closed.
+- Preserve the transcript anchor across updates. Follow appended steps inside
+  an open list only while the reader is at the bottom.
 
-At widths below 640px, desktop grid Chat and Remote Chat share the same model
-and renderer. Keep prompt/work/answer order, compact spacing, and one-line
-ellipsized descriptions with accessible full labels. Move duration and reported
-file count to a second header line when necessary; never hide status, approval,
-or the step count. Use 44px touch targets and keyboard-operable buttons with
-`aria-expanded`/`aria-controls`. Output is capped at 40vh and list at 50vh;
-neither causes page-wide horizontal overflow. Announce state changes politely,
-not every output chunk, and honor reduced motion.
+Desktop, grid Chat and narrow Remote Chat share the header and step layout.
+Keep keyboard-operable controls with accessible labels and expansion state.
+Descriptions truncate before the output control. Long output wraps or scrolls
+inside its own viewport.
 
 ## Projection contract
 
@@ -168,8 +129,8 @@ deduplication, ordering, labels, aggregates, and phases. Both clients render
 one committed projection; refresh/delta application is revision reconciliation
 within that source. The producer admits recent previews and pending submissions
 as provisional items inside that same projection, with the same `turn_key` and
-`item_key` as their canonical replacements and a visible `Provisional` or
-`Pending` marker. Each item has exactly one current representation; clients
+`item_key` as their canonical replacements. Queued prompt delivery can show `Pending`.
+Provisional work stays visually quiet. Each item has exactly one current representation; clients
 never union provider logs, delivery records, local echoes, preview cohorts,
 and persisted rows.
 
@@ -263,7 +224,7 @@ Implementation acceptance (not claims made by this spec-only PR):
 | --- | --- |
 | Producer/unit | Preview-to-canonical replacement and queued/delivered/failed/cancelled prompts keep one item and stable keys, including absent canonical receipts, repeated admission observations and restart. Privacy/admission retirement retracts provisional items and fences late publication. Replayed prompts, parallel calls, result-before-call, real retries, missing IDs, legacy partial history, multiple answers and phase ambiguity preserve ownership and order. Refresh/Older keep totals, aliases and removals. |
 | Reader/unit | Bounded tail and JSON behavior; truncation marker; privacy, stale detail renewal, pending/unavailable detail; large turn never exceeds existing budgets or forces an archive scan. |
-| Shared React/unit | Pending prompt is visible while delivery is queued, replaces once in place, and never duplicates on capture or reconnect. Provisional markers clear on canonical replacement without moving rows. One summary per turn despite narration; no raw JSON titles or orphan expanders; lazy detail mounting; final answer emphasis; approval reachable collapsed; cancelled/incomplete states stop spinning; expansion survives refresh. |
+| Shared React/unit | Pending prompt is visible while delivery is queued, replaces once in place, and never duplicates on capture or reconnect. Canonical replacement keeps the same visible position and enables only authorized detail. One summary per turn despite narration; no raw JSON titles or orphan expanders; lazy detail mounting; final answer emphasis; approval reachable collapsed; cancelled/incomplete states stop spinning; expansion survives refresh. |
 | Browser | Normal desktop and narrow Remote Chat flows; 100+ steps, huge output, failed/retried tool, live final answer, scrolling up during output, Older across a turn, reconnect, keyboard/touch, light/dark/reduced motion. Capture changed states for implementation PRs. |
 | Native/remote integration | Same committed projection through Tauri and authenticated remote reader; Chat usable within one second on cold and warm open, including large agents with capture/indexing still pending. Usable means admitted prompt/recent narrative and composer painted and interactive, not merely a spinner; an empty conversation shows its interactive empty state. Measure open-to-usable with native/PWA UI timing, report fixture size and cold/warm conditions, and separately prove bounded reads. Queued prompts remain visible before delivery drains. Capture/restart and permission actions preserve real lifecycle behavior; mock UI alone cannot prove this. |
 
@@ -376,35 +337,18 @@ Preview identity decision, 2026-11-20:
 ## Mockups
 
 ```text
-Completed, collapsed
-You       Fix the settings layout.
-Agent     > [done] Worked for 2m · 6 steps · Edited 2 files (reported)
+Completed, collapsed (desktop and Remote)
+You     Fix the settings layout.
+Agent   [command] Worked for 2m 14s  ×1
+        Fixed the layout. The controls now wrap at narrow widths.
+        [View changes]
 
-          Fixed the layout. The controls now wrap at narrow widths.
-          Tests: 42 passed.
-          [Copy answer] [View changes]
-
-Live, expanded (icons represented by text)
-You       Fix the settings layout.
-Agent     v [working] Working · 4 steps · Reading config
-          [file] Read · Read package.json                  Done  >
+Running, expanded
+You     Fix the settings layout.
+Agent   [command] Working for 34s  Running npm test
+          [read] Read package.json                  ›
           I will check the responsive rules next.
-          [edit] Edit · Update chat styles                 Done  >
-          [shell] Shell · Run frontend tests               Running v
-            42 passed
-            [Earlier output not shown]   <-- above retained tail
-            +---------------------------------------------+
-            | retained output; independent bounded scroll |
-            +---------------------------------------------+
-          [shield] Shell · Install dependency     Action required >
-          [Approve] [Deny]  (visible even when work is collapsed)
-
-Mobile, completed
-You    Fix the settings layout.
-Agent  > [done] Worked · 6 steps
-         2m · Edited 2 files (reported)
-
-       Fixed the layout. The controls
-       now wrap at narrow widths.
-       [Copy answer] [View changes]
+          [edit] Edited settings.css                ›
+          [command] Run npm test                    ⌄
+                    42 passed
 ```

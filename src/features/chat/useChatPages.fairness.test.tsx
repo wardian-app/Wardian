@@ -482,7 +482,7 @@ describe("same-cursor older/recent fairness: synthetic envelopes", () => {
       .find((row) => row.kind === "turn_work")!;
     const view = render(<ChatTranscriptRow row={turn} agentIsWorking={false} isSubmitting={false}
       onApprovalSubmit={() => undefined} onLoadDetail={h.hook.result.current.loadDetail} />);
-    const toggle = screen.getByRole("button", { name: /Worked · 1 step/ });
+    const toggle = screen.getByRole("button", { name: /^Worked/ });
     fireEvent.click(toggle);
     expect(screen.getByRole("status")).toHaveTextContent("Loading message");
     fireEvent.click(toggle);

@@ -154,18 +154,18 @@ test("desktop Chat transcript and composer share the technical lane in a split w
       path: null, language: null, created_at: "2026-01-01T00:00:00Z", sequence: 1, metadata: {} }],
   };
   if (screenshotDir) {
-    response.events[0] = { ...response.events[0], text: [
+    response.events[0] = { ...response.events[0], sequence: 4, text: [
       "Review the pane measurements and keep the composer aligned with the technical transcript.",
       "```typescript\nconst laneWidth = Math.min(paneWidth, 1152);\nrenderTranscript({ laneWidth });\n```",
       "| Check | Evidence | State |\n| --- | --- | --- |\n| Code | Local overflow | Ready |\n| Composer | Shared lane | Ready |",
     ].join("\n\n") };
-    response.events.push(...[
+    response.events.unshift(...[
       { title: "Inspect source", text: "Inspected the synthetic Chat layout fixture.", command: "rg --files src/features/chat" },
       { title: "Check layout", text: "Checked the synthetic transcript and composer alignment.", command: "npm run test -- AgentChatView.test.tsx" },
       { title: "Summarize work", text: "Summarized the synthetic capture preparation.", command: "git diff --stat" },
     ].map((tool, index): AgentChatEvent => ({ ...response.events[0], id: `layout-work-${index + 1}`,
       kind: "tool_call", role: null, text: tool.text, title: tool.title, status: "succeeded",
-      source: "provider_log", command: tool.command, exit_code: 0, language: "shell", sequence: index + 2 })));
+      source: "provider_log", command: tool.command, exit_code: 0, language: "shell", sequence: index + 1 })));
   }
   await page.addInitScript(() => localStorage.setItem("wardian-settings", JSON.stringify({
     state: { gridCardDisplayMode: "chat" }, version: 2,
@@ -177,12 +177,12 @@ test("desktop Chat transcript and composer share the technical lane in a split w
   await page.goto("/", { waitUntil: "domcontentloaded" });
   const chat = page.locator(".agent-chat-view");
   await expect(chat.locator(".chat-markdown")).toBeVisible();
-  const workGroup = chat.getByTestId("chat-work-group");
+  const workGroup = chat.getByTestId("chat-turn-work-summary");
   if (screenshotDir) {
     await expect(workGroup).toHaveCount(1);
-    await workGroup.getByTitle("Show all work", { exact: true }).click();
+    await workGroup.locator("button[data-chat-anchor-keys]").click();
     await expect(workGroup).toHaveAttribute("data-expanded", "true");
-    await expect(workGroup).toContainText("3 events");
+    await expect(workGroup.getByText(/git diff --stat/)).toBeVisible();
   }
   const capture = async (name: string) => {
     if (!screenshotDir) throw new Error("Capture requires the explicit screenshot opt-in");
@@ -243,7 +243,7 @@ test("desktop Chat transcript and composer share the technical lane in a split w
     await page.getByRole("menu", { name: "Pane actions", exact: true })
       .getByRole("menuitem", { name: "Zoom pane", exact: true }).click();
     if (await workGroup.getAttribute("data-expanded") !== "true") {
-      await workGroup.getByTitle("Show all work", { exact: true }).click();
+      await workGroup.locator("button[data-chat-anchor-keys]").click();
     }
     const [pane, lane, composer] = await waitForStableBoundingBoxes(page,
       [chat, chat.locator(".chat-transcript-list"), chat.locator(".chat-composer")]);

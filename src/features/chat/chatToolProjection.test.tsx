@@ -33,7 +33,7 @@ describe("metadata-backed tool projection contract", () => {
       isSubmitting={false} onApprovalSubmit={vi.fn()} onLoadDetail={load} />);
     expect(screen.getByText("exec", { exact: true })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show full details" }));
-    await waitFor(() => expect(load).toHaveBeenCalledWith("exec-input:0"));
+    await waitFor(() => expect(load).toHaveBeenCalledExactlyOnceWith("exec-input:0", expect.any(AbortSignal)));
     await waitFor(() => expect([...view.container.querySelectorAll("pre")].some((node) => node.textContent === input)).toBe(true));
     view.unmount();
   });
@@ -55,7 +55,7 @@ describe("metadata-backed tool projection contract", () => {
         isSubmitting={false} onApprovalSubmit={vi.fn()} onLoadDetail={load} />);
       expect(screen.getByTestId(fixture.title === "apply_patch" ? "tool-diff-panel" : "tool-structured-edit")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Show full details" }));
-      await waitFor(() => expect(load).toHaveBeenCalledWith("projected:0"));
+      await waitFor(() => expect(load).toHaveBeenCalledExactlyOnceWith("projected:0", expect.any(AbortSignal)));
       await waitFor(() => expect([...view.container.querySelectorAll("pre")].some((node) => node.textContent === fixture.detail_text)).toBe(true));
       view.unmount();
     });
