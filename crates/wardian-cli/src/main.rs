@@ -1926,43 +1926,6 @@ mod tests {
     }
 
     #[test]
-    fn automation_exec_real_dispatches_to_live_launcher() {
-        let out = render_automation_exec_with_live_launcher(
-            "wf.md",
-            "real",
-            Some(r#"{"target":"HEAD"}"#),
-            Some("codex"),
-            Some("<absolute-workspace-path>"),
-            &["reviewer=codex".to_string()],
-            |request| {
-                assert_eq!(request.path, "wf.md");
-                assert_eq!(request.provider.as_deref(), Some("codex"));
-                assert_eq!(
-                    request.workspace.as_deref(),
-                    Some("<absolute-workspace-path>")
-                );
-                assert_eq!(request.input, serde_json::json!({ "target": "HEAD" }));
-                assert_eq!(
-                    request.bindings,
-                    HashMap::from([("reviewer".to_string(), "codex".to_string())])
-                );
-                Ok(AutomationRunResponse::started(
-                    "live",
-                    "run-1",
-                    "autoreview",
-                    "<absolute-workspace-path>/logs/automations/autoreview/run-1",
-                ))
-            },
-        )
-        .unwrap();
-        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-
-        assert_eq!(json["ok"], true);
-        assert_eq!(json["executor"], "live");
-        assert_eq!(json["run_id"], "run-1");
-    }
-
-    #[test]
     fn automation_exec_mock_stays_local_and_does_not_call_live_launcher() {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();

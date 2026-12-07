@@ -947,6 +947,13 @@ wardian automation run-show autoreview <run-id>
 
 By default, `automation exec` is a live-control command: it requires the desktop app to be running for the same `WARDIAN_HOME`, routes execution through app-owned runtime state, and accepts automation files under `<wardian-home>/library/automations`. The `mock` executor is reserved for automation-engine fixture tests and should not be used as a normal CLI launch path.
 
+For a live run, `--bind reviewer=<agent-id>`, `--bind role:reviewer=<agent-id>`, and
+`--bind class:reviewer=<agent-id>` use the same binding key. The target can be an
+existing agent ID or a supported provider name. Conflicting values, unknown
+keys, and unknown targets fail before launch. A binding key must be declared by
+an agent selector, resolved from launch input, or derived from declared
+decision choices.
+
 Use `automation list` to discover Library blueprints before running them. Its JSON
 rows include the parsed `blueprint_id`, display `name`, `entry_ref`, and absolute
 `automation_path`; the id comes from blueprint frontmatter rather than the
