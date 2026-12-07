@@ -1432,6 +1432,7 @@ pub fn run() {
             commands::remote::list_pending_remote_pairing_requests,
             commands::remote::list_remote_devices,
             commands::remote::load_remote_access_status,
+            commands::remote::load_remote_gateway_bind_failure,
             commands::remote::load_remote_gateway_config,
             commands::remote::load_remote_setup_check,
             commands::remote::reject_remote_pairing_request,

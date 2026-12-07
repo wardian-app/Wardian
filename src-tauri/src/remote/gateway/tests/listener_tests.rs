@@ -307,7 +307,7 @@ async fn saved_client_origins_reach_pairing_through_the_running_listener() {
             app: app.handle().clone(),
             config: config.clone(),
         });
-        listener.configure(config, addr, router)
+        listener.configure(config, addr, router, |_| async {})
     };
 
     save(saved.clone()).await.unwrap();

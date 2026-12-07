@@ -27,6 +27,7 @@ use p256::pkcs8::DecodePublicKey;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tower::ServiceExt;
+use wardian_core::control::{InboxNotificationKind, InboxNotificationPayload};
 
 mod attachments;
 
@@ -111,7 +112,54 @@ pub async fn configure_remote_gateway(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
     };
     let router = remote_router(app.clone(), config.clone());
-    state.remote_listener.configure(config, addr, router).await
+    let notice_app = app.clone();
+    state
+        .remote_listener
+        .configure(config, addr, router, move |failure| async move {
+            report_gateway_bind_failure(&notice_app, &failure).await;
+        })
+        .await
+}
+
+async fn report_gateway_bind_failure(app: &AppHandle, failure: &str) {
+    crate::utils::logging::log_debug(&format!("[Wardian] remote gateway bind failed: {failure}"));
+    let state = app.state::<crate::state::AppState>();
+    let mut result = persist_bind_failure_notice(&state.interactions, failure).await;
+    if result.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        result = persist_bind_failure_notice(&state.interactions, failure).await;
+    }
+    match result {
+        Ok(()) => {
+            let _ = app.emit("inbox-updated", ());
+        }
+        Err(error) => crate::utils::logging::log_debug(&format!(
+            "[Wardian] could not persist the remote gateway bind notice: {error}"
+        )),
+    }
+}
+
+async fn persist_bind_failure_notice(
+    interactions: &crate::state::interactions::InteractionState,
+    failure: &str,
+) -> Result<(), &'static str> {
+    interactions
+        .create_notification_durable(
+            "Wardian".into(),
+            InboxNotificationPayload {
+                kind: InboxNotificationKind::Update,
+                title: "Remote gateway could not start".into(),
+                body: format!(
+                    "{failure} Wardian will retry automatically while Remote Access is enabled."
+                ),
+                proposed_action: None,
+                risk: None,
+                choices: Vec::new(),
+                expires_at: None,
+            },
+        )
+        .await
+        .map(|_| ())
 }
 
 fn loopback_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
@@ -3289,6 +3337,28 @@ mod tests {
     use crate::state::AppState;
     use axum::http::{header, HeaderMap, HeaderValue};
     use tauri::Manager;
+
+    #[tokio::test]
+    async fn gateway_bind_failure_persists_an_inbox_update() {
+        let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let state = AppState::new();
+        let failure = "Loopback port 41241 is already in use.";
+        persist_bind_failure_notice(&state.interactions, failure)
+            .await
+            .unwrap();
+        let records = wardian_core::db::list_interaction_records().unwrap();
+        let [record] = records.as_slice() else {
+            panic!("expected one durable notification");
+        };
+        let wardian_core::control::InteractionBodyRef::Inline { body } = &record.body_ref else {
+            panic!("expected inline Inbox notification");
+        };
+        let notice: InboxNotificationPayload = serde_json::from_str(body).unwrap();
+        assert_eq!(notice.kind, InboxNotificationKind::Update);
+        assert_eq!(notice.title, "Remote gateway could not start");
+        assert!(notice.body.starts_with(failure));
+        assert!(notice.body.contains("retry automatically"));
+    }
 
     struct WardianHomeEnvGuard {
         _lock: tokio::sync::MutexGuard<'static, ()>,
