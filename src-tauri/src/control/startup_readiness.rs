@@ -697,6 +697,13 @@ pub(crate) fn claude_workspace_trust_prompt_selection(output: &str) -> Option<(b
     Some((selected(no_exit), selected(yes_trust)))
 }
 
+/// Recognizes Claude Code's additional-directory trust prompt, shown at startup
+/// for an `--add-dir` path Claude does not already trust. `cleaned` is the
+/// ANSI-stripped, lowercased screen. Wardian never answers this prompt.
+fn claude_directory_trust_prompt_is_current(cleaned: &str) -> bool {
+    cleaned.contains("adding a new directory:") && cleaned.contains("yes, add it")
+}
+
 /// Provider startup can require an explicit account or workspace decision
 /// before a compose prompt exists. Keep that state visible and prevent queued
 /// delivery from being mistaken for a prompt the provider can receive.
@@ -706,6 +713,7 @@ pub(crate) fn provider_output_requires_startup_action(provider: &str, output: &s
         "claude" => {
             cleaned.contains("allow external claude.md file imports?")
                 || claude_workspace_trust_prompt_is_current(output)
+                || claude_directory_trust_prompt_is_current(&cleaned)
         }
         "codex" => crate::delivery::codex_menu::current_screen_requires_choice(
             &strip_ansi_controls(output),
@@ -1762,6 +1770,20 @@ mod tests {
         assert!(provider_output_has_startup_ready_prompt(
             "claude",
             "Claude Code v2.1.263\n❯ Try fix typecheck errors\n────────\nHaiku 4.5 | workspace | /rc\n⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ));
+    }
+
+    #[test]
+    fn claude_additional_directory_prompt_requires_startup_action() {
+        let prompt = "Adding a new directory:\n/extra/folder\nThis session hasn't worked here before.\n❯ No, exit\nYes, add it";
+        assert!(provider_output_requires_startup_action("claude", prompt));
+        assert!(provider_output_requires_startup_action(
+            "claude",
+            &format!("\x1b[1m{prompt}\x1b[0m")
+        ));
+        assert!(!provider_output_requires_startup_action(
+            "claude",
+            "Claude Code\n> \n? for shortcuts"
         ));
     }
 
