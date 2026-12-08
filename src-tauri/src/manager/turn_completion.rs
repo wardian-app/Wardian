@@ -5,8 +5,8 @@
 //! so the card is durable before any UI sees it and does not depend on a
 //! mounted desktop window re-reading the transcript.
 //!
-//! A card is keyed by provider evidence for its turn: the Claude prompt ID,
-//! the Codex turn ID, or, for providers without a stable turn identity, a hash
+//! A card is keyed by provider evidence for its turn: a launch-bound Claude
+//! turn ID, the Codex turn ID, or, for providers without a stable turn identity, a hash
 //! of the request and its final answer. Two observers of the same turn
 //! therefore converge on one card, and a dismissed card stays dismissed.
 
@@ -106,6 +106,7 @@ pub(crate) enum PersistedCompletion {
     Committed {
         agent_name: String,
         item_id: String,
+        inserted: bool,
     },
 }
 
@@ -122,28 +123,15 @@ pub(crate) async fn persist_turn_completion(
     runtime_generation: Option<u64>,
     completion: &TurnCompletion,
 ) -> PersistedCompletion {
-    persist_turn_notice(
+    persist_turn_notice_with_status(
         state,
         session_id,
         provider,
         runtime_generation,
+        None,
         completion_inbox_item(session_id, "", completion),
     )
     .await
-}
-
-/// Persists a backend-owned turn notice without assigning success semantics.
-/// The caller supplies immutable evidence; this function fences the runtime and
-/// preserves any existing record, including its read/dismissed tombstone.
-pub(crate) async fn persist_turn_notice(
-    state: &AppState,
-    session_id: &str,
-    provider: &str,
-    runtime_generation: Option<u64>,
-    item: serde_json::Value,
-) -> PersistedCompletion {
-    persist_turn_notice_with_status(state, session_id, provider, runtime_generation, None, item)
-        .await
 }
 
 async fn persist_turn_notice_with_status(
@@ -188,7 +176,8 @@ async fn persist_turn_notice_with_status(
         };
         item["agent_name"] = serde_json::Value::String(agent_name.clone());
         let mut items = crate::utils::queue::load_items();
-        if !items.iter().any(|item| item["id"] == item_id) {
+        let inserted = !items.iter().any(|item| item["id"] == item_id);
+        if inserted {
             items.insert(0, item.clone());
             if let Err(error) = crate::utils::queue::save_items(&items) {
                 persistence_failures += 1;
@@ -206,6 +195,7 @@ async fn persist_turn_notice_with_status(
         return PersistedCompletion::Committed {
             agent_name,
             item_id,
+            inserted,
         };
     }
 }
@@ -260,6 +250,7 @@ pub(crate) fn publish_turn_completion(
         if let PersistedCompletion::Committed {
             agent_name,
             item_id,
+            ..
         } = persist_turn_completion(
             &state,
             &session_id,
@@ -426,8 +417,8 @@ async fn reporting_runtime(
 /// polling continues. Every read and the write are fenced to the runtime
 /// incarnation that reported the boundary (its status cell): a replacement
 /// runtime's transcript never answers it.
-pub(crate) async fn publish_transcript_turn_completion(
-    app: AppHandle,
+pub(crate) async fn publish_transcript_turn_completion<R: tauri::Runtime>(
+    app: AppHandle<R>,
     session_id: String,
     reporting_status: std::sync::Arc<std::sync::Mutex<String>>,
     claim: crate::state::transcript_completion::CompletionClaim,
@@ -458,8 +449,8 @@ pub(crate) async fn publish_transcript_turn_completion(
 
 // Each bounded round observes only the latest completed answer. Intermediate
 // boundaries in a burst are notifications, not a durable completion event log.
-async fn poll_transcript_turn_completion(
-    app: &AppHandle,
+async fn poll_transcript_turn_completion<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     session_id: &str,
     reporting_status: &std::sync::Arc<std::sync::Mutex<String>>,
@@ -501,6 +492,7 @@ async fn poll_transcript_turn_completion(
         if let PersistedCompletion::Committed {
             agent_name,
             item_id,
+            ..
         } = persist_turn_notice_with_status(
             state,
             session_id,

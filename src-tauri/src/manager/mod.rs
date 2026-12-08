@@ -1023,11 +1023,33 @@ pub(crate) fn emit_agent_turn_completed(
     session_id: &str,
     reporting_status: &std::sync::Arc<std::sync::Mutex<String>>,
 ) {
+    emit_agent_turn_completed_boundary(app, session_id, reporting_status);
+
+    // Change snapshots run off the turn boundary; this keeps the provider's
+    // completion path short and lets the snapshot coalesce per workspace.
+    let snapshot_app = app.clone();
+    let snapshot_session_id = session_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let state = snapshot_app.state::<AppState>();
+        crate::commands::change_snapshot::snapshot_completed_turn(
+            state.inner(),
+            &snapshot_session_id,
+        )
+        .await;
+    });
+}
+
+fn emit_agent_turn_completed_boundary<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    session_id: &str,
+    reporting_status: &std::sync::Arc<std::sync::Mutex<String>>,
+) {
     let watch_app = app.clone();
     let watch_session_id = session_id.to_string();
+    let watch_status = reporting_status.clone();
     tauri::async_runtime::spawn(async move {
         let state = watch_app.state::<AppState>();
-        record_agent_turn_completed_for_watch(&state, &watch_session_id).await;
+        record_agent_turn_completed_for_watch(&state, &watch_session_id, Some(&watch_status)).await;
     });
     let _ = app.emit(
         "agent-turn-completed",
@@ -1047,19 +1069,6 @@ pub(crate) fn emit_agent_turn_completed(
             claim,
         ));
     }
-
-    // Change snapshots run off the turn boundary; this keeps the provider's
-    // completion path short and lets the snapshot coalesce per workspace.
-    let snapshot_app = app.clone();
-    let snapshot_session_id = session_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        let state = snapshot_app.state::<AppState>();
-        crate::commands::change_snapshot::snapshot_completed_turn(
-            state.inner(),
-            &snapshot_session_id,
-        )
-        .await;
-    });
 }
 
 /// Persists a settled Claude final answer before projecting it to the UI,
@@ -1082,6 +1091,7 @@ pub(crate) fn emit_settled_claude_completion(
         let turn_completion::PersistedCompletion::Committed {
             agent_name,
             item_id,
+            ..
         } = turn_completion::persist_turn_completion(
             &state,
             &completion_session_id,
@@ -1094,7 +1104,7 @@ pub(crate) fn emit_settled_claude_completion(
             return;
         };
         record_claude_completion_commit(&launch_dir, &completion.evidence_id);
-        record_agent_turn_completed_for_watch(&state, &completion_session_id).await;
+        record_agent_turn_completed_for_watch(&state, &completion_session_id, None).await;
         let _ = completion_app.emit(
             "agent-turn-completed",
             serde_json::json!({ "session_id": completion_session_id }),
@@ -1254,12 +1264,21 @@ pub(crate) async fn record_agent_turn_started_for_watch_at_generation(
 /// Adds the provider-confirmed end of a turn to the control-plane watch
 /// stream. Unlike an `idle` status observation, this is only produced from a
 /// provider completion event while the agent was actively processing work.
-pub(crate) async fn record_agent_turn_completed_for_watch(state: &AppState, session_id: &str) {
+pub(crate) async fn record_agent_turn_completed_for_watch(
+    state: &AppState,
+    session_id: &str,
+    reporting_status: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
+) {
     let watch_state = {
         let agents = state.agents.lock().await;
         let Some(agent) = agents.get(session_id) else {
             return;
         };
+        if reporting_status
+            .is_some_and(|status| !std::sync::Arc::ptr_eq(status, &agent.current_status))
+        {
+            return;
+        }
         agent.watch_state.clone()
     };
     if let Ok(mut watch_state) = watch_state.lock() {
@@ -2960,7 +2979,7 @@ mod tests {
         );
     }
 
-    fn test_active_agent(status: &str) -> crate::state::ActiveAgent {
+    pub(super) fn test_active_agent(status: &str) -> crate::state::ActiveAgent {
         crate::state::ActiveAgent {
             config: std::sync::Arc::new(std::sync::Mutex::new(AgentConfig::default())),
             child_process: None,
@@ -3309,7 +3328,7 @@ mod tests {
             .await
             .insert("agent-1".to_string(), agent);
 
-        record_agent_turn_completed_for_watch(&state, "agent-1").await;
+        record_agent_turn_completed_for_watch(&state, "agent-1", None).await;
 
         let agents = state.agents.lock().await;
         let snapshot = agents["agent-1"]

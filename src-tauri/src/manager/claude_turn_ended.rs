@@ -1,11 +1,12 @@
-//! Native Claude turn-ended observations. These are never success verdicts.
+//! Native Claude turn completions from validated turn-ended observations.
 //!
 //! The session-scoped mod captures the provider event into a durable outbox.
 //! Wardian admits receipts only from the current launch, then persists an
-//! Inbox notice before acknowledging. Only admitted receipts may replay after
+//! Inbox completion before acknowledging. Only admitted receipts may replay after
 //! restart; an unobserved or stale producer file cannot become a completion.
 
-use crate::manager::turn_completion::{self, PersistedCompletion};
+use crate::commands::change_snapshot;
+use crate::manager::turn_completion::{self, PersistedCompletion, TurnCompletion};
 use crate::state::AppState;
 use crate::utils::logging::log_debug;
 use serde::{Deserialize, Serialize};
@@ -72,45 +73,33 @@ impl Receipt {
             && self.captured_at_ms >= self.started_at_ms
     }
 
-    fn item(&self) -> serde_json::Value {
-        let outcome = if self.is_aborted {
-            "aborted"
-        } else {
-            "unknown"
-        };
-        // `reason=answer` can also mean stop_hook_prevented. Keep the raw
-        // provider reason as evidence; do not promote it to success or error.
-        let detail = if self.is_aborted {
-            "Turn interrupted"
-        } else {
-            "Outcome unverified"
-        };
-        let summary = if self.answer.trim().is_empty() {
-            detail.to_string()
-        } else {
-            format!(
-                "{detail}\n{}",
-                self.answer.chars().take(500).collect::<String>()
-            )
-        };
-        serde_json::json!({
-            "id": format!("agent-turn-ended:{}:{}:{}:{}", self.wardian_session_id,
-                self.launch_id, self.provider_session_id, self.turn_id),
-            "type": "agent_turn_ended",
-            "timestamp": self.captured_at_ms,
-            "timestamp_source": "claude_mod_turn_complete",
-            "read": false,
-            "agent_session_id": self.wardian_session_id,
-            "agent_name": "",
-            "evidence_id": format!("{}:{}:{}", self.launch_id, self.provider_session_id, self.turn_id),
-            "evidence_source": "provider_runtime",
-            "provider_session_id": self.provider_session_id,
-            "provider_turn_id": self.turn_id,
-            "turn_outcome": outcome,
-            "provider_reason": self.reason,
-            "summary": summary,
-            "response_text": self.answer,
-        })
+    fn evidence_id(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.launch_id, self.provider_session_id, self.turn_id
+        )
+    }
+
+    fn legacy_item_id(&self) -> String {
+        format!(
+            "agent-turn-ended:{}:{}",
+            self.wardian_session_id,
+            self.evidence_id()
+        )
+    }
+
+    fn completion(&self) -> Option<TurnCompletion> {
+        // The mod reports answer, aborted, refusal, or error. It can classify
+        // a Stop hook ending as answer, which is sufficient for Work finished.
+        if self.is_aborted || !matches!(self.reason.as_deref(), None | Some("answer")) {
+            return None;
+        }
+        TurnCompletion::new(
+            &self.evidence_id(),
+            &self.answer,
+            self.captured_at_ms,
+            "claude_mod_turn_complete",
+        )
     }
 }
 
@@ -352,34 +341,94 @@ async fn persist<R: Runtime>(
     receipt: &Receipt,
     generation: Option<u64>,
 ) -> bool {
-    let PersistedCompletion::Committed {
-        agent_name,
-        item_id,
-    } = turn_completion::persist_turn_notice(
-        state,
-        &receipt.wardian_session_id,
-        "claude",
-        generation,
-        receipt.item(),
-    )
-    .await
-    else {
-        return false;
-    };
-    // UI projection never runs completion watches, agent-turn-completed, change
-    // snapshots, or successful automation triggers for these notices.
-    turn_completion::emit_active_completion(
-        app,
-        state,
-        &receipt.wardian_session_id,
-        &agent_name,
-        &item_id,
-    )
-    .await;
+    let session_id = &receipt.wardian_session_id;
     let ack = dir
         .join("receipts")
         .join(format!("notice-{}.ack", receipt.turn_id));
-    if let Err(error) = write_json(&ack, &serde_json::json!({ "id": item_id })) {
+    let legacy_id = receipt.legacy_item_id();
+    let completion = receipt.completion();
+    if read_json::<serde_json::Value>(&ack).is_some_and(|value| {
+        value["id"] == legacy_id
+            || completion.as_ref().is_some_and(|completion| {
+                value["id"]
+                    == turn_completion::completion_item_id(session_id, &completion.evidence_id)
+            })
+    }) {
+        return true;
+    }
+    // A previous version may have committed a notice before writing its ack.
+    // Keep that card, including its read state or dismissal tombstone.
+    let legacy_exists = if generation.is_none() && completion.is_some() {
+        let _queue = state.queue_io_lock.lock().await;
+        crate::utils::queue::load_items()
+            .iter()
+            .any(|item| item["id"] == legacy_id)
+    } else {
+        false
+    };
+    let ack_id = if let Some(completion) = completion.filter(|_| !legacy_exists) {
+        let PersistedCompletion::Committed {
+            agent_name,
+            item_id,
+            inserted,
+        } = turn_completion::persist_turn_completion(
+            state,
+            session_id,
+            "claude",
+            generation,
+            &completion,
+        )
+        .await
+        else {
+            return false;
+        };
+        if inserted {
+            if let Some(generation) = generation {
+                let lifecycle = state.lock_agent_lifecycle(session_id).await;
+                let status = state
+                    .agents
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .filter(|agent| agent.runtime_generation == Some(generation))
+                    .map(|agent| agent.current_status.clone());
+                if let Some(status) = status {
+                    let snapshot =
+                        change_snapshot::completed_turn_snapshot_scope(state, session_id).await;
+                    super::emit_agent_turn_completed_boundary(app, session_id, &status);
+                    if let Some(scope) = snapshot {
+                        let app = app.clone();
+                        let session_id = session_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app.state::<AppState>();
+                            change_snapshot::snapshot_completed_turn_in_scope(
+                                &state,
+                                &session_id,
+                                scope,
+                            )
+                            .await;
+                        });
+                    }
+                }
+                drop(lifecycle);
+                turn_completion::emit_active_completion(
+                    app,
+                    state,
+                    session_id,
+                    &agent_name,
+                    &item_id,
+                )
+                .await;
+            } else {
+                // Startup restores the Inbox without a new live turn boundary.
+                let _ = app.emit("inbox-updated", ());
+            }
+        }
+        item_id
+    } else {
+        legacy_id
+    };
+    if let Err(error) = write_json(&ack, &serde_json::json!({ "id": ack_id })) {
         log_debug(&format!(
             "[Wardian] Claude turn-ended acknowledgement pending: {error}"
         ));
@@ -388,32 +437,40 @@ async fn persist<R: Runtime>(
     true
 }
 
-/// Replays backend-admitted notices, including saved-Off sessions. Raw producer
+/// Replays backend-admitted completions, including saved-Off sessions. Raw producer
 /// files from retired launches have no admission and are deliberately ignored.
 pub(crate) fn replay<R: Runtime>(app: &AppHandle<R>, config: &AgentConfig) {
+    // Startup holds this agent's lifecycle claim until restore can launch it.
+    // Capture the earlier directories now so replay can't take a live receipt.
+    let dirs = replay_launch_dirs(&config.session_id);
     let app = app.clone();
     let config = config.clone();
     // Queue persistence may retry. Startup publication must not wait for it
     // while the normal desktop queue/agent restoration is still settling.
     tauri::async_runtime::spawn(async move {
-        replay_pending(&app, &config).await;
+        replay_pending(&app, &config, dirs).await;
     });
 }
 
-async fn replay_pending<R: Runtime>(app: &AppHandle<R>, config: &AgentConfig) {
-    let Some(root) = root(&config.session_id) else {
-        return;
-    };
+fn replay_launch_dirs(session_id: &str) -> Vec<PathBuf> {
+    root(session_id)
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
+}
+
+async fn replay_pending<R: Runtime>(app: &AppHandle<R>, config: &AgentConfig, dirs: Vec<PathBuf>) {
     let state = app.state::<AppState>();
     let accepted = super::claude::claude_accepted_sessions(config);
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        if !entry
-            .file_type()
-            .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+    for dir in dirs {
+        if !std::fs::symlink_metadata(&dir)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         {
             continue;
         }
-        let dir = entry.path();
         let Some(launch) = read_json::<Launch>(&dir.join("launch.json")) else {
             continue;
         };
@@ -424,17 +481,7 @@ async fn replay_pending<R: Runtime>(app: &AppHandle<R>, config: &AgentConfig) {
             if !accepted.contains(&receipt.provider_session_id) {
                 continue;
             }
-            let ack = dir
-                .join("receipts")
-                .join(format!("notice-{}.ack", receipt.turn_id));
-            if read_json::<serde_json::Value>(&ack)
-                .is_some_and(|ack| ack["id"] == receipt.item()["id"])
-            {
-                continue;
-            }
-            if persist(app, &state, &dir, &receipt, None).await {
-                let _ = app.emit("inbox-updated", ());
-            }
+            persist(app, &state, &dir, &receipt, None).await;
         }
     }
 }

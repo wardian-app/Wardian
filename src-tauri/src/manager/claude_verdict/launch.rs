@@ -346,8 +346,8 @@ pub(crate) fn record_committed(dir: &Path, prompt_id: &str) -> std::io::Result<(
 /// settled-Stop event when it carries a parsable time.
 ///
 /// Settlement alone is never a verdict, so this returns `None` while Claude
-/// supplies no supported turn verdict. Every publication path, including
-/// startup replay of retained launches, converts through here.
+/// supplies no supported turn verdict. The legacy settled-Stop path and its
+/// startup replay both convert through here. Native mod receipts are separate.
 pub(crate) fn inbox_completion(settled: &SettledCompletion) -> Option<TurnCompletion> {
     interactive_turn_verdict().ok()?;
     let (timestamp, timestamp_source) = settled
