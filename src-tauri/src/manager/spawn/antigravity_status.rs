@@ -365,6 +365,22 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_delivery_prompt_accepts_both_idle_and_queued_footers() {
+        assert!(crate::control::provider_output_has_ready_prompt(
+            "antigravity",
+            "\r\n>\r\n? for shortcuts\r\n",
+        ));
+        assert!(crate::control::provider_output_has_ready_prompt(
+            "antigravity",
+            "\r\n>\r\n─────────\r\n  Press up to edit queued messages   auto · model · xhigh · 1 task(s) · /tasks\r\n",
+        ));
+        assert!(!crate::control::provider_output_has_ready_prompt(
+            "antigravity",
+            "\r\n>\r\n  esc to cancel\r\n⣻  Running command..\r\n",
+        ));
+    }
+
+    #[test]
     fn queued_footer_does_not_complete_a_processing_turn() {
         let mut fixture = Fixture::new("Processing...");
         assert_eq!(fixture.feed(QUEUED_PROMPT), 0);
