@@ -193,7 +193,10 @@ pub fn settings_with_approved_directories(
         .as_array_mut()
         .ok_or_else(|| "Claude additionalDirectories is not an array".to_string())?;
     for directory in approved {
-        if !directories.iter().any(|value| value.as_str() == Some(directory.as_str())) {
+        if !directories
+            .iter()
+            .any(|value| value.as_str() == Some(directory.as_str()))
+        {
             directories.push(serde_json::Value::String(directory.clone()));
         }
     }

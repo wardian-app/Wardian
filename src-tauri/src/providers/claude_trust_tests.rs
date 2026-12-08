@@ -11,7 +11,9 @@ fn canonical_dir(temp: &tempfile::TempDir, name: &str) -> String {
     // Use the resolved form so the configured path is exactly canonical.
     let real = std::fs::canonicalize(&dir).expect("canonicalize");
     let text = path_string(&real);
-    text.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(text)
+    text.strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or(text)
 }
 
 fn add_dir_values(args: &[String]) -> Vec<String> {
@@ -64,10 +66,22 @@ fn relative_ambiguous_missing_and_file_paths_need_confirmation() {
     let ambiguous = format!("{base}{sep}..{sep}base", sep = std::path::MAIN_SEPARATOR);
     let missing = path_string(&Path::new(&base).join("missing"));
 
-    assert_eq!(classify_directory("relative/folder"), Err(UnapprovedReason::NotAbsolute));
-    assert_eq!(classify_directory(&ambiguous), Err(UnapprovedReason::Ambiguous));
-    assert_eq!(classify_directory(&missing), Err(UnapprovedReason::Unresolvable));
-    assert_eq!(classify_directory(&path_string(&file)), Err(UnapprovedReason::NotDirectory));
+    assert_eq!(
+        classify_directory("relative/folder"),
+        Err(UnapprovedReason::NotAbsolute)
+    );
+    assert_eq!(
+        classify_directory(&ambiguous),
+        Err(UnapprovedReason::Ambiguous)
+    );
+    assert_eq!(
+        classify_directory(&missing),
+        Err(UnapprovedReason::Unresolvable)
+    );
+    assert_eq!(
+        classify_directory(&path_string(&file)),
+        Err(UnapprovedReason::NotDirectory)
+    );
 }
 
 #[test]
@@ -138,7 +152,10 @@ fn settings_are_created_only_when_needed() {
         value["permissions"]["additionalDirectories"],
         serde_json::json!(["/approved"])
     );
-    assert_eq!(settings_with_approved_directories(None, &[]).expect("none"), None);
+    assert_eq!(
+        settings_with_approved_directories(None, &[]).expect("none"),
+        None
+    );
     assert_eq!(
         settings_with_approved_directories(Some("{}"), &[]).expect("unchanged"),
         Some("{}".to_string())
@@ -165,8 +182,14 @@ fn launch_arguments_grant_approved_directory_and_keep_confirmation_for_others() 
         .expect("merge")
         .expect("settings");
 
-    assert!(added.contains(&"/wardian/common".to_string()), "system directory unchanged");
-    assert!(!added.contains(&approved), "approved directory is not an --add-dir");
+    assert!(
+        added.contains(&"/wardian/common".to_string()),
+        "system directory unchanged"
+    );
+    assert!(
+        !added.contains(&approved),
+        "approved directory is not an --add-dir"
+    );
     assert!(
         added.contains(&"relative/unexpected".to_string()),
         "unapproved directory keeps Claude's prompt"
