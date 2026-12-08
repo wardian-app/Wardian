@@ -169,11 +169,13 @@ fn launch_arguments_grant_approved_directory_and_keep_confirmation_for_others() 
 
     let temp = tempfile::tempdir().expect("temp");
     let approved = canonical_dir(&temp, "configured");
-    let mut config = AgentConfig::default();
-    config.provider = "claude".to_string();
-    config.session_id = "agent".to_string();
-    config.system_include_directories = Some(vec!["/wardian/common".to_string()]);
-    config.include_directories = Some(vec![approved.clone(), "relative/unexpected".to_string()]);
+    let config = AgentConfig {
+        provider: "claude".to_string(),
+        session_id: "agent".to_string(),
+        system_include_directories: Some(vec!["/wardian/common".to_string()]),
+        include_directories: Some(vec![approved.clone(), "relative/unexpected".to_string()]),
+        ..AgentConfig::default()
+    };
 
     let directories = optional_directories_for_launch(&config).expect("claude");
     let launch = launch_config(&config, Some(&directories));
@@ -208,9 +210,11 @@ fn launch_arguments_grant_approved_directory_and_keep_confirmation_for_others() 
 
 #[test]
 fn non_claude_configs_are_not_classified() {
-    let mut codex = AgentConfig::default();
-    codex.provider = "codex".to_string();
-    codex.include_directories = Some(vec!["/anything".to_string()]);
+    let codex = AgentConfig {
+        provider: "codex".to_string(),
+        include_directories: Some(vec!["/anything".to_string()]),
+        ..AgentConfig::default()
+    };
     assert_eq!(optional_directories_for_launch(&codex), None);
     assert!(matches!(launch_config(&codex, None), Cow::Borrowed(_)));
 }
