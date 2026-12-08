@@ -226,6 +226,9 @@ pub async fn send_input_to_agent(
         let agents = state.agents.lock().await;
         agents
             .get(&session_id)
+            // Antigravity marks the exact runtime in its shared PTY writer,
+            // after broker admission, for both desktop and legacy input.
+            .filter(|agent| agent.config.lock().unwrap().provider != "antigravity")
             .map(|agent| agent.current_status.clone())
     } else {
         None
@@ -259,8 +262,10 @@ pub async fn send_input_to_agent(
         } else if is_submit {
             let agents = state.agents.lock().await;
             if let Some(agent) = agents.get(&session_id) {
-                manager::clear_agent_interrupted(&agent.current_status);
                 let provider = agent.config.lock().unwrap().provider.clone();
+                if provider != "antigravity" {
+                    manager::clear_agent_interrupted(&agent.current_status);
+                }
                 if (provider == "opencode" || provider == "gemini" || provider == "antigravity")
                     && manager::mark_agent_prompt_started(agent)
                 {

@@ -5316,6 +5316,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn antigravity_delivery_prompt_accepts_both_idle_and_queued_footers() {
+        assert!(provider_output_has_ready_prompt(
+            "antigravity",
+            "\r\n>\r\n? for shortcuts\r\n",
+        ));
+        assert!(provider_output_has_ready_prompt(
+            "antigravity",
+            "\r\n>\r\n─────────\r\n  Press up to edit queued messages   auto · model · xhigh · 1 task(s) · /tasks\r\n",
+        ));
+        assert!(!provider_output_has_ready_prompt(
+            "antigravity",
+            "\r\n>\r\n  esc to cancel\r\n⣻  Running command..\r\n",
+        ));
+    }
+
+    #[test]
     fn command_delivery_rejects_multi_target_selectors() {
         let all =
             validate_send_message_options("all", None, MessageInputMode::Command).unwrap_err();

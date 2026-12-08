@@ -328,6 +328,7 @@ impl RegistrationPublicationState {
     }
 }
 
+mod antigravity_status;
 #[path = "spawn/recovery_publication.rs"]
 mod recovery_publication;
 
@@ -793,54 +794,6 @@ enum OutputReadyEmitAction {
     EmitNow,
     ScheduleAfter(std::time::Duration),
     Suppress,
-}
-
-/// Antigravity's transcript marks every planner step as `DONE`, including
-/// script execution and interim progress prose. A visible compose prompt is
-/// the provider's actual end-of-turn boundary. This gate observes the PTY
-/// output only while the submitted turn is processing and consumes the first
-/// ready prompt, so terminal redraws cannot emit duplicate completions.
-#[derive(Default)]
-struct AntigravityTurnCompletionGate {
-    tracking_processing_turn: bool,
-    output_since_turn_started: String,
-}
-
-impl AntigravityTurnCompletionGate {
-    fn observe_output(&mut self, provider_name: &str, current_status: &str, output: &str) -> bool {
-        if provider_name != "antigravity" || current_status != "Processing..." {
-            self.reset();
-            return false;
-        }
-
-        if !self.tracking_processing_turn {
-            self.tracking_processing_turn = true;
-            self.output_since_turn_started.clear();
-        }
-
-        self.output_since_turn_started.push_str(output);
-        const MAX_PROMPT_PROBE_CHARS: usize = 32_768;
-        let char_count = self.output_since_turn_started.chars().count();
-        if char_count > MAX_PROMPT_PROBE_CHARS {
-            self.output_since_turn_started = self
-                .output_since_turn_started
-                .chars()
-                .skip(char_count - MAX_PROMPT_PROBE_CHARS)
-                .collect();
-        }
-
-        if crate::control::antigravity_output_has_ready_prompt(&self.output_since_turn_started) {
-            self.reset();
-            return true;
-        }
-
-        false
-    }
-
-    fn reset(&mut self) {
-        self.tracking_processing_turn = false;
-        self.output_since_turn_started.clear();
-    }
 }
 
 #[derive(Default)]
@@ -3794,6 +3747,16 @@ async fn spawn_agent_inner(
     if let Some(receipt) = &pi_receipt {
         receipt.bind(runtime_generation);
     }
+    // Startup requires provider evidence before accepting mailbox input. Both
+    // PTY threads keep this exact runtime's status cell across replacement.
+    let current_status = std::sync::Arc::new(std::sync::Mutex::new("Starting".to_string()));
+    let writer_status = current_status.clone();
+    let writer_app = app.clone();
+    let mut antigravity_status =
+        antigravity_status::AntigravityStatusProbe::for_provider(&config.provider);
+    let antigravity_interrupt_fence = antigravity_status
+        .as_ref()
+        .map(|probe| probe.interrupt_fence.clone());
     let sid_for_input = config.session_id.clone();
     let provider_name_for_input = config.provider.clone();
 
@@ -3808,10 +3771,36 @@ async fn spawn_agent_inner(
                 ));
             }
             log_terminal_trace_bytes(&sid_for_input, &provider_name_for_input, "IN", &bytes);
-            let write_result = writer
-                .write_all(&bytes)
-                .and_then(|_| writer.flush())
-                .map_err(|error| error.to_string());
+            let mut write = || {
+                writer
+                    .write_all(&bytes)
+                    .and_then(|_| writer.flush())
+                    .map_err(|error| error.to_string())
+            };
+            let write_result = if let Some(interrupt_fence) = &antigravity_interrupt_fence {
+                interrupt_fence
+                    .write_input(
+                        writer_app.state::<AppState>().inner(),
+                        &sid_for_input,
+                        &writer_status,
+                        &bytes,
+                        write,
+                    )
+                    .map(|observation| {
+                        if let Some((sequence, revision)) = observation {
+                            super::schedule_agent_status_observation(
+                                &writer_app,
+                                &sid_for_input,
+                                &writer_status,
+                                "Idle".into(),
+                                sequence,
+                                revision,
+                            );
+                        }
+                    })
+            } else {
+                write()
+            };
             match write_result {
                 Ok(()) => {
                     let _ = input.completion.send(Ok(()));
@@ -3840,10 +3829,6 @@ async fn spawn_agent_inner(
     let query_count_clone = query_count.clone();
     let init_timestamp = std::sync::Arc::new(std::sync::Mutex::new(Some(born_to_save)));
     let init_timestamp_clone = init_timestamp.clone();
-    // A process can take several seconds to draw an interactive prompt. Until
-    // provider-owned output (or an OpenCode title) proves that prompt exists,
-    // accepting mailbox input races the provider's own startup sequence.
-    let current_status = std::sync::Arc::new(std::sync::Mutex::new("Starting".to_string()));
     let current_status_clone = current_status.clone();
     let spawn_bootstrap_complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let startup_observation = crate::control::startup_readiness::ProviderStartupObservation {
@@ -3945,7 +3930,6 @@ async fn spawn_agent_inner(
         let mut codex_terminal_theme_responder = CodexTerminalThemeProbeResponder::default();
         #[cfg(windows)]
         let mut conpty_startup_responder = ConptyStartupProbeResponder::default();
-        let mut antigravity_turn_completion_gate = AntigravityTurnCompletionGate::default();
         let mut startup_prompt_pending = true;
         let mut codex_choice_pending = false;
         let mut antigravity_workspace_trust_confirmed = false;
@@ -4018,6 +4002,11 @@ async fn spawn_agent_inner(
                     break;
                 }
                 Ok(n) => {
+                    // Take the status epoch before publishing these bytes.
+                    // Broker admission may wait behind the next input write.
+                    let antigravity_epoch = antigravity_status
+                        .as_ref()
+                        .map(|probe| probe.interrupt_fence.epoch());
                     finish_startup_pending_after_recheck(
                         &mut startup_prompt_pending,
                         &startup_readiness_recheck_published,
@@ -4548,23 +4537,9 @@ async fn spawn_agent_inner(
                         *stamp = Some(std::time::SystemTime::now());
                     }
 
-                    let status_before_output = current_status_clone
-                        .lock()
-                        .map(|status| status.clone())
-                        .unwrap_or_default();
-                    if antigravity_turn_completion_gate.observe_output(
-                        &provider_name_for_pty,
-                        &status_before_output,
-                        &text,
-                    ) {
-                        apply_agent_event(
-                            &pty_app,
-                            &sid_for_pty,
-                            AgentEvent::TurnCompleted,
-                            &query_count_clone,
-                            &init_timestamp_clone,
-                            &current_status_clone,
-                        );
+                    if let (Some(probe), Some(epoch)) = (&mut antigravity_status, antigravity_epoch)
+                    {
+                        probe.observe(&pty_app, &sid_for_pty, &current_status_clone, epoch, &text);
                     }
 
                     // Process stream events to capture Session ID / Status changes
@@ -7956,30 +7931,6 @@ mod tests {
             OutputReadyEmitAction::Suppress
         );
         assert!(gate.finish_delayed_emit(true, start + OUTPUT_READY_EMIT_MIN_INTERVAL));
-    }
-
-    #[test]
-    fn antigravity_completion_gate_emits_once_for_the_ready_prompt() {
-        let mut gate = AntigravityTurnCompletionGate::default();
-
-        assert!(!gate.observe_output(
-            "antigravity",
-            "Processing...",
-            "Running the synchronization script...\r\n",
-        ));
-        assert!(gate.observe_output(
-            "antigravity",
-            "Processing...",
-            "\r\n>\r\n? for shortcuts\r\n",
-        ));
-        assert!(!gate.observe_output("antigravity", "Idle", "\r\n>\r\n? for shortcuts\r\n",));
-    }
-
-    #[test]
-    fn antigravity_completion_gate_ignores_ready_prompt_before_processing() {
-        let mut gate = AntigravityTurnCompletionGate::default();
-
-        assert!(!gate.observe_output("antigravity", "Idle", "\r\n>\r\n? for shortcuts\r\n",));
     }
 
     #[test]
