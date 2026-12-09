@@ -36,14 +36,23 @@ fn resize_native_master(master: SharedPtyMaster, geometry: TerminalGeometry) -> 
     let master = master
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    master
+    let diagnostic = std::env::var_os("WARDIAN_TERMINAL_SMOKE_DIAG").is_some();
+    let before = diagnostic.then(|| master.get_size());
+    let result = master
         .resize(PtySize {
             rows: geometry.rows,
             cols: geometry.cols,
             pixel_width: 0,
             pixel_height: 0,
         })
-        .map_err(|error| format!("Failed to resize PTY: {error}"))
+        .map_err(|error| format!("Failed to resize PTY: {error}"));
+    if diagnostic {
+        crate::utils::logging::log_debug(&format!(
+            "TERMINAL_SMOKE_DIAG native resize {before:?} -> {geometry:?}: {result:?}, after={:?}",
+            master.get_size()
+        ));
+    }
+    result
 }
 
 /// Reader threads capture the generation returned at spawn. The broker rejects

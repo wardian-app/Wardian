@@ -1100,11 +1100,15 @@ async function reportTerminalSize(
   rows: number,
   options?: { force?: boolean },
 ) {
+  const trace = Reflect.get(window, "__terminalSmokeTrace") as ((entry: object) => void) | undefined;
   if (cols < MIN_TERMINAL_COLS || rows < MIN_TERMINAL_ROWS) {
     return;
   }
 
   const last = entry.lastReportedSize;
+  trace?.({ type: "report", presentation: entry.presentationId, cols, rows, last, force: options?.force,
+    pendingForce: entry.pendingForceResize, owner: entry.brokerState?.owner_presentation_id,
+    geometry: entry.brokerState?.geometry, applying: entry.applyingCanonicalGeometry });
   if (!options?.force && last && last.cols === cols && last.rows === rows) {
     return;
   }
@@ -1178,6 +1182,8 @@ async function reportTerminalSize(
         cols,
         rows,
       );
+      trace?.({ type: "result", presentation: entry.presentationId, cols, rows,
+        decision: result.decision, geometry: result.geometry });
       const unchangedByBroker = enteringOwnerTransition && !result.snapshot &&
         previousBrokerGeometry !== null && result.geometry?.cols === previousBrokerGeometry.cols &&
         result.geometry.rows === previousBrokerGeometry.rows;
@@ -1193,6 +1199,7 @@ async function reportTerminalSize(
     }
     entry.lastReportedSize = { cols, rows };
   } catch {
+    trace?.({ type: "report-error", presentation: entry.presentationId, cols, rows, resizeAttempted });
     if (enteringOwnerTransition && ownsCurrentTransition()) {
       if (resizeAttempted) {
         // The resize IPC may have committed before its response was lost. Keep
@@ -1504,6 +1511,10 @@ async function fitTerminalToContainer(
     }
     const nextCols = Math.max(MIN_TERMINAL_COLS, proposedDimensions.cols);
     const nextRows = Math.max(MIN_TERMINAL_ROWS, proposedDimensions.rows);
+    (Reflect.get(window, "__terminalSmokeTrace") as ((entry: object) => void) | undefined)?.({
+      type: "fit", presentation: entry.presentationId, width, height, cols: nextCols, rows: nextRows,
+      frame: entry.frameGeometry, lastMeasured, options,
+    });
     if (!entry.legacyMode && entry.frameGeometry) {
       const fitted = fitCanonicalRenderer(
         renderer, container, entry.frameGeometry.cols, entry.frameGeometry.rows,

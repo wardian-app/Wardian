@@ -11,6 +11,7 @@ import {
 import {
   closeWorkbenchSurface, openWorkbenchSurface, waitForWorkbenchReady, workbenchSnapshot,
 } from "../lib/workbench.mjs";
+import { startTerminalSmokeProbe, terminalSmokeEvidence } from "../lib/terminal-smoke-probe.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const COLOR_FLAGS = ["NO_COLOR", "NODE_DISABLE_COLORS", "FORCE_COLOR"];
@@ -84,6 +85,7 @@ process.stdin.resume();
   await waitForAppShell(driver, 20_000);
   await waitForWorkbenchReady(driver);
   await driver.manage().window().setRect({ width: 1600, height: 900 });
+  await startTerminalSmokeProbe(driver);
   // Restored Off sessions default to history. Select the normal Terminal view
   // before the runtime arrives; late ownership must still settle by itself.
   const modeSwitch = await driver.wait(() => driver.findElements(By.css(
@@ -116,6 +118,7 @@ process.stdin.resume();
   await invoke(driver, "resume_agent", { sessionId: agent.session_id });
   // No tab/terminal click or DOM focus after resume. The selected view must
   // complete the normal ownership handshake and resize by itself.
+  let last;
   const restored = await driver.wait(async () => {
     const state = await workbenchSnapshot(driver);
     const tab = state.groups.flatMap(group => group.tabs).find(candidate =>
@@ -147,13 +150,21 @@ process.stdin.resume();
         transform: terminal.style.transform,
       };
     }, presentationId);
+    last = {
+      presentationId, geometry: snapshot.geometry, epoch: snapshot.runtime_generation,
+      hasOutput: text.includes("LAUNCH_ENV_OK"), measurement, broker: probe.broker_state,
+    };
     if (!text.includes("LAUNCH_ENV_OK")) return false;
     if (probe.broker_state.owner_presentation_id !== presentationId || measurement?.visibility !== "visible") return false;
     if (measurement.width - measurement.terminalWidth > 20 ||
         measurement.height - measurement.terminalHeight > 25) return false;
     if (!(snapshot.geometry.cols > 80 && snapshot.geometry.rows > 24)) return false;
     return { snapshot, measurement, text };
-  }, 40_000, "Restored terminal did not reach visible, owned layout with PTY geometry above 80 columns and 24 rows");
+  }, 40_000, "Restored terminal did not reach visible, owned layout with PTY geometry above 80 columns and 24 rows").catch(async (error) => {
+    const evidence = await terminalSmokeEvidence(driver, agent.session_id, harness.isolatedHome);
+    console.error("TERMINAL_SMOKE_DIAG launch", JSON.stringify({ last, ...evidence }));
+    throw error;
+  });
   assert.ok(!restored.text.includes("LAUNCH_ENV_SUPPRESSED"));
   assert.ok(restored.snapshot.geometry.cols > 80);
   assert.ok(restored.snapshot.geometry.rows > 24);

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import "./terminal-launch-parity-fixture.mjs";
+import { startTerminalSmokeProbe, terminalSmokeEvidence } from "../lib/terminal-smoke-probe.mjs";
 
 import {
   createNativeHarness,
@@ -274,6 +275,7 @@ test(
     await waitForAppShell(driver, 20000);
     await waitForWorkbenchReady(driver);
     await driver.manage().window().setRect({ width: 1600, height: 900 });
+    await startTerminalSmokeProbe(driver);
 
     const agent = await invokeTauri(driver, "spawn_agent", {
       req: {
@@ -326,6 +328,15 @@ test(
         snapshot,
         tabs,
       };
+    }).catch(async (error) => {
+      const broker = await invokeTauri(driver, "register_terminal_presentation", { request: {
+        session_id: wardianSessionId, presentation_id: "broker-timeout-probe",
+        client_kind: "desktop", visibility: "hidden", render_state: "suspended",
+        requested_interaction: "read_only", observed_lease_epoch: 0,
+      } });
+      const evidence = await terminalSmokeEvidence(driver, wardianSessionId, harness.isolatedHome);
+      console.error("TERMINAL_SMOKE_DIAG broker", JSON.stringify({ state: broker.broker_state, ...evidence }));
+      throw error;
     });
     const [ownerSurface, mirrorSurface] = mountedPresentations.tabs;
     const ownerPresentationId = `${ownerSurface.surface_id}:agent:${wardianSessionId}`;
