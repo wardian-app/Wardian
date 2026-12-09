@@ -18,6 +18,7 @@ import {
 import { allocateSessionPorts, assertPortOwnedBy, portIsFree } from "./sessionPorts.mjs";
 import { FROZEN_BIN_DIR, freezeArtifact, freezeRunArtifacts } from "./frozenArtifacts.mjs";
 import { nativeSessionOptions } from "./webviewProfile.mjs";
+import { waitForMockStartup } from "./mock-startup.mjs";
 import {
   NATIVE_E2E_HOME_ENV,
   HOME_LOCK_DIRECTORY,
@@ -851,6 +852,39 @@ export async function readTauriEventCapture(driver, capture) {
   return driver.executeScript((id) => (
     window.__WARDIAN_NATIVE_EVENT_CAPTURES__?.[id]?.events ?? []
   ), capture.captureId);
+}
+
+/** Observe the runtime created by a native fixture before it exercises the agent. */
+export async function launchAndWaitForMockStartup(harness, driver, launch, { sessionIdOf, timeoutMs }) {
+  const capture = await startTauriEventCapture(driver, "agent-json-event");
+  try {
+    const startedAt = new Date().toISOString();
+    const result = await launch();
+    const sessionId = sessionIdOf(result);
+    const config = JSON.parse(fs.readFileSync(
+      path.join(harness.isolatedHome, "settings", "state.json"), "utf8",
+    )).find((agent) => agent.session_id === sessionId);
+    await waitForMockStartup({
+      sessionId,
+      providerSessionId: config?.fresh_provider_session_id ?? config?.resume_session,
+      startedAt,
+      timeoutMs,
+      readEvents: () => readTauriEventCapture(driver, capture),
+      readLeases: () => {
+        try {
+          return JSON.parse(fs.readFileSync(
+            path.join(harness.isolatedHome, "runtime", "conversation-leases.json"), "utf8",
+          ));
+        } catch (error) {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        }
+      },
+    });
+    return result;
+  } finally {
+    await stopTauriEventCapture(driver, capture);
+  }
 }
 
 /** Waits until a matching payload is observed without mocking the event bus. */

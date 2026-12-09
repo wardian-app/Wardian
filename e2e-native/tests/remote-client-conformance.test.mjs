@@ -945,6 +945,7 @@ test("paired-client challenge and bearer contract crosses the TLS fixture into t
     isOff: false,
     scenario: "interactive_idle_echo",
     delayMs: 10,
+    startupTimeoutMs: 10_000,
   });
   assert.ok(sinkAgent.session_id);
 
