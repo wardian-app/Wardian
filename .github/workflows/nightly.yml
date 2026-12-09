@@ -64,7 +64,7 @@ jobs:
         run: |
           $failed = 0
           foreach ($round in 1..6) {
-            $env:WARDIAN_E2E_NATIVE_HOME = Join-Path $env:GITHUB_WORKSPACE ".tmp\term-smoke-$round"
+            $env:WARDIAN_E2E_NATIVE_HOME = Join-Path $env:GITHUB_WORKSPACE ".tmp\e2e-native\term-smoke-$round"
             $env:WARDIAN_HOME = $env:WARDIAN_E2E_NATIVE_HOME
             npm run test:e2e:native:fast -- e2e-native/tests/terminal-presentation-broker-native.test.mjs
             $result = $LASTEXITCODE
@@ -84,5 +84,5 @@ jobs:
           name: native-nightly-results
           if-no-files-found: warn
           path: |
-            ${{ github.workspace }}\.tmp\term-smoke-*\wardian_debug.log
+            ${{ github.workspace }}\.tmp\e2e-native\term-smoke-*\wardian_debug.log
             e2e/screenshots/

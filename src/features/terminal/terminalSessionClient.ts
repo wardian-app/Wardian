@@ -406,7 +406,12 @@ export class TerminalSessionClient {
     return this.#serialize(async () => {
       const state = this.#requiredBrokerState();
       if (state.owner_presentation_id !== null || state.pending_activation !== null) return null;
-      return this.#activatePresentation(presentationId, binding);
+      const result = await this.#activatePresentation(presentationId, binding);
+      (Reflect.get(window, "__terminalSmokeTrace") as ((entry: object) => void) | undefined)?.({
+        type: "activated", presentationId, requested: binding.state?.desired_geometry,
+        begin: result?.begin.snapshot?.geometry, ack: result?.ack?.broker_state,
+      });
+      return result;
     });
   }
 
@@ -517,6 +522,8 @@ export class TerminalSessionClient {
 
   async reportViewport(presentationId: string, cols: number, rows: number) {
     const state = this.#requiredBrokerState();
+    const trace = Reflect.get(window, "__terminalSmokeTrace") as ((entry: object) => void) | undefined;
+    trace?.({ type: "viewport-request", presentationId, cols, rows, generation: state.runtime_generation });
     const presentation = await invoke<TerminalPresentationState>(
       "report_terminal_presentation_viewport",
       {
@@ -530,6 +537,7 @@ export class TerminalSessionClient {
       },
     );
     const binding = this.#presentations.get(presentationId);
+    trace?.({ type: "viewport-result", presentationId, desired: presentation.desired_geometry });
     if (binding) {
       binding.state = presentation;
     }
