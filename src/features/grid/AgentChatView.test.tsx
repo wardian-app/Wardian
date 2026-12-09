@@ -1467,10 +1467,15 @@ describe("AgentChatView", () => {
 
     expect(await screen.findByText("message 85")).toBeInTheDocument();
     expect(screen.queryByText("message 1")).not.toBeInTheDocument();
+    const scroll = screen.getByTestId("agent-chat-scroll-region");
+    expect(scroll.style.overflowAnchor).toBe("none");
 
     fireEvent.click(screen.getByRole("button", { name: "Load older transcript" }));
 
     expect(await screen.findByText("message 1")).toBeInTheDocument();
+    // The bottom of a loaded Older window is still a reading position.
+    fireEvent.scroll(scroll);
+    expect(scroll.style.overflowAnchor).toBe("");
   });
 
   it("keeps a turn's collapsed work and its answer in place when older steps of that turn load", async () => {
@@ -1546,6 +1551,61 @@ Visible second line`, exit_code: 0 });
     expect(screen.getByText("New tail message")).toBeInTheDocument();
     expect(scroll.scrollTop).toBe(atBottom ? 400 : 280);
   });
+
+  it.each([
+    { gap: 0, reflow: 0, scrollAway: 0 },
+    { gap: 20, reflow: 0, scrollAway: 0 },
+    { gap: 0, reflow: 20, scrollAway: 0 },
+    { gap: 20, reflow: -20, scrollAway: 0 },
+    { gap: 0, reflow: 20, scrollAway: 100 },
+  ])("preserves scroll through viewport contraction ($gap px above the tail, $reflow px of reflow, $scrollAway px scrolled up)",
+    async ({ gap, reflow, scrollAway }) => {
+      const originalObserver = globalThis.ResizeObserver;
+      const observers = new Map<Element, () => void>();
+      globalThis.ResizeObserver = class {
+        constructor(private readonly callback: ResizeObserverCallback) {}
+        observe(target: Element) {
+          observers.set(target, () => this.callback([], this));
+        }
+        unobserve(target: Element) { observers.delete(target); }
+        disconnect() {}
+      };
+      try {
+        invokeMock.mockImplementation(async (command) => command === "load_agent_chat_page"
+          ? olderReadPage({ progress: "ready", next_before: null, events: [event({ text: "Recent answer" })] })
+          : undefined);
+        render(<AgentChatView sessionId="agent-1" />);
+        await screen.findByText("Recent answer");
+        const scroll = screen.getByTestId("agent-chat-scroll-region");
+        let width = 800;
+        let height = 827;
+        let extent = 15_138;
+        let top = extent - height;
+        Object.defineProperties(scroll, {
+          clientWidth: { get: () => width },
+          clientHeight: { get: () => height },
+          scrollHeight: { get: () => extent },
+          scrollTop: {
+            get: () => top,
+            set: (value: number) => { top = Math.min(value, scroll.scrollHeight - height); },
+          },
+        });
+        act(() => observers.get(scroll)?.());
+        top -= gap;
+        fireEvent.scroll(scroll);
+        height = 791;
+        if (reflow) width -= 40;
+        extent += reflow;
+        top -= scrollAway;
+        fireEvent.scroll(scroll);
+        act(() => observers.get(scroll)?.());
+        const expected = gap || scrollAway ? 15_138 - 827 - gap - scrollAway : extent - height;
+        expect(scroll.scrollTop).toBe(expected);
+      } finally {
+        globalThis.ResizeObserver = originalObserver;
+      }
+    },
+  );
 
   it("follows a loaded message when the same commit removes the working row", async () => {
     const detail = deferred<AgentChatPage>();

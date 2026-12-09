@@ -196,6 +196,8 @@ headers. Scroll toward the beginning or use the older-history control to load
 another page. History can continue updating in the background while recent
 messages remain visible. On first open, submitted messages remain visible while
 Chat waits for its first usable history page.
+Desktop Chat keeps the latest answer visible when the transcript viewport
+shrinks while you are at the end of the conversation.
 
 Explicit full-history inspection returns the recorded conversation. Background
 turn completion follows capture progress independently of opening Chat.

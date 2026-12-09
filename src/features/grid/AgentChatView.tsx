@@ -502,6 +502,32 @@ type TranscriptScrollBoundaryProps = {
 /** Read the old viewport before React mutates its rows and restore it before paint. */
 class TranscriptScrollBoundary extends Component<TranscriptScrollBoundaryProps, object, TranscriptScrollSnapshot | null> {
   private followLoadedBody = false;
+  private viewportObserver: ResizeObserver | null = null;
+  private viewportWidth = 0;
+  private viewportHeight = 0;
+  private viewportTailTop: number | null = null;
+
+  private recordTail(scroll: HTMLDivElement) {
+    const top = scroll.scrollTop;
+    const atTail = this.props.canFollowLoadedBodies() && scroll.scrollHeight - top - scroll.clientHeight <= 1;
+    this.viewportTailTop = atTail ? top : null;
+    // While we own tail following, layout can only clamp the scroll offset.
+    // Keep native scroll anchoring for readers above the tail.
+    scroll.style.overflowAnchor = atTail ? "none" : "";
+  }
+
+  private rememberTailAtCurrentSize() {
+    const scroll = this.props.scrollRef.current;
+    if (scroll && (!this.props.canFollowLoadedBodies()
+      || (scroll.clientWidth === this.viewportWidth && scroll.clientHeight === this.viewportHeight))) {
+      this.recordTail(scroll);
+    }
+  }
+
+  private readonly handleScroll = () => {
+    this.props.onScroll();
+    this.rememberTailAtCurrentSize();
+  };
 
   private readonly bodyScroll = {
     followsTail: () => {
@@ -512,6 +538,7 @@ class TranscriptScrollBoundary extends Component<TranscriptScrollBoundaryProps, 
       const scroll = this.props.scrollRef.current;
       if (!scroll || !this.props.canFollowLoadedBodies()) return;
       scroll.scrollTop = scroll.scrollHeight;
+      this.recordTail(scroll);
       this.followLoadedBody = true;
       // A body can commit on its own. Keep the intent until the parent restore
       // in this commit, if any, and clear it before later layout changes.
@@ -532,19 +559,43 @@ class TranscriptScrollBoundary extends Component<TranscriptScrollBoundaryProps, 
     return { anchor: captureChatScrollAnchor(scroll), followTail };
   }
 
-  componentDidMount() { this.props.onCommit(null, false); }
+  componentDidMount() {
+    this.props.onCommit(null, false);
+    const scroll = this.props.scrollRef.current;
+    if (!scroll || typeof ResizeObserver === "undefined") return;
+    this.viewportWidth = scroll.clientWidth;
+    this.viewportHeight = scroll.clientHeight;
+    this.rememberTailAtCurrentSize();
+    this.viewportObserver = new ResizeObserver(() => {
+      if (this.props.scrollRef.current !== scroll) return;
+      const height = scroll.clientHeight;
+      const newTail = Math.max(0, scroll.scrollHeight - height);
+      if (height > 0 && height < this.viewportHeight && this.viewportTailTop !== null && this.props.canFollowLoadedBodies()) {
+        // An upward scroll can arrive before this observer. Clamping to the
+        // new scroll range is expected, but a lower offset leaves the tail.
+        const clampedTop = Math.min(this.viewportTailTop, newTail);
+        if (scroll.scrollTop >= clampedTop - 1) scroll.scrollTop = newTail;
+      }
+      this.viewportWidth = scroll.clientWidth;
+      this.viewportHeight = height;
+      this.rememberTailAtCurrentSize();
+    });
+    this.viewportObserver.observe(scroll);
+  }
+  componentWillUnmount() { this.viewportObserver?.disconnect(); }
   componentDidUpdate(_previous: TranscriptScrollBoundaryProps, _state: object, snapshot: TranscriptScrollSnapshot | null) {
     this.props.onCommit(snapshot, this.followLoadedBody);
     this.followLoadedBody = false;
+    this.rememberTailAtCurrentSize();
   }
   render() {
-    const { scrollRef, pageScope, onScroll, children } = this.props;
+    const { scrollRef, pageScope, children } = this.props;
     return (
       <div
         className="chat-transcript-scroll min-h-0 flex-1 overflow-auto px-2.5 py-2.5"
         data-testid="agent-chat-scroll-region"
         data-chat-page-scope={pageScope}
-        onScroll={onScroll}
+        onScroll={this.handleScroll}
         ref={scrollRef}
       >
         <ChatBodyScroll.Provider value={this.bodyScroll}>
