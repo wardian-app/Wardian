@@ -6,6 +6,7 @@ use std::time::Duration;
 use tauri::{Emitter, Manager};
 use wardian_core::control::ReplyStatus;
 use wardian_core::conversation_lease::ConversationLeaseOwner;
+use wardian_core::engine::event::InboxAgent;
 use wardian_core::models::AgentConfig;
 use wardian_core::temporary_workers::{
     AutomationWorkerOrigin, RegisterAutomationWorker, TemporaryWorkerRecord, TemporaryWorkerState,
@@ -13,6 +14,22 @@ use wardian_core::temporary_workers::{
 
 type AgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 type LiveAgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+#[derive(Debug, Clone)]
+pub(super) struct InboxAgentDispatch {
+    pub run_root: PathBuf,
+    pub agent: InboxAgent,
+}
+
+impl InboxAgentDispatch {
+    fn record(&self) {
+        if let Err(error) = super::runs::record_first_inbox_agent(&self.run_root, &self.agent) {
+            crate::utils::logging::log_debug(&format!(
+                "[automation] could not record the Inbox agent: {error}"
+            ));
+        }
+    }
+}
 
 /// What the executor needs to run one headless agent prompt.
 #[derive(Debug, Clone)]
@@ -36,6 +53,7 @@ pub struct AgentRunSpec {
     /// Structured automation ownership for an ephemeral worker. Registered
     /// agent conversations leave this unset.
     pub temporary_origin: Option<AutomationWorkerOrigin>,
+    pub(super) inbox_agent: Option<InboxAgentDispatch>,
 }
 
 /// What the executor needs to route one prompt into an already-running agent.
@@ -47,6 +65,7 @@ pub struct LiveAgentRunSpec {
     pub session_id: String,
     pub prompt: String,
     pub timeout: Duration,
+    pub(super) inbox_agent: Option<InboxAgentDispatch>,
 }
 
 /// Boundary between the executor logic and the real headless runtime. Unit tests
@@ -73,6 +92,11 @@ impl AgentRunner for HeadlessAgentRunner {
         Box::pin(async move {
             let mut worker = begin_temporary_worker(&spec)?;
             let cancellation_marker = cancellation_marker(&spec);
+            let after_spawn = || {
+                if let Some(agent) = &spec.inbox_agent {
+                    agent.record();
+                }
+            };
             let run =
                 crate::manager::run_headless_with_options(crate::manager::HeadlessRunOptions {
                     cwd: &spec.cwd,
@@ -86,6 +110,7 @@ impl AgentRunner for HeadlessAgentRunner {
                     timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
                     lease_owner: spec.lease_owner.clone(),
                     cancellation_marker: cancellation_marker.as_deref(),
+                    after_spawn: Some(&after_spawn),
                 })
                 .await
                 .map(|value| {
@@ -193,25 +218,33 @@ impl AgentRunner for TauriHeadlessAgentRunner {
             let mut worker = begin_temporary_worker(&spec)?;
             let cancellation_marker = cancellation_marker(&spec);
             let lease_owner = spec.lease_owner.clone();
-            let result = crate::delivery::run_headless_process_prompt(
-                &state,
-                crate::delivery::HeadlessProcessPromptRequest {
-                    node: spec.node,
-                    provider: spec.provider,
-                    cwd: spec.cwd,
-                    prompt: spec.prompt,
-                    session_id: spec.session_id,
-                    memory_agent_id: registered_agent_session_id.clone(),
-                    resume_session: spec.resume_session,
-                    config_override,
-                    interaction_id: None,
-                    timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
-                    lease_owner: spec.lease_owner,
-                    cancellation_marker,
-                },
-            )
-            .await
-            .map(|result| (result.response, result.provider_session_id));
+            let after_spawn = || {
+                if let Some(agent) = &spec.inbox_agent {
+                    agent.record();
+                }
+            };
+            let result =
+                crate::delivery::headless_process::run_headless_process_prompt_with_authority(
+                    &state,
+                    crate::delivery::HeadlessProcessPromptRequest {
+                        node: spec.node,
+                        provider: spec.provider,
+                        cwd: spec.cwd,
+                        prompt: spec.prompt,
+                        session_id: spec.session_id,
+                        memory_agent_id: registered_agent_session_id.clone(),
+                        resume_session: spec.resume_session,
+                        config_override,
+                        interaction_id: None,
+                        timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
+                        lease_owner: spec.lease_owner,
+                        cancellation_marker,
+                    },
+                    None,
+                    Some(&after_spawn),
+                )
+                .await
+                .map(|result| (result.response, result.provider_session_id));
 
             let registry_result = finish_temporary_worker(worker.as_mut(), &result);
 
@@ -440,11 +473,7 @@ async fn run_live_agent_prompt(
         .lock()
         .map_err(|_| "watch state lock poisoned")?
         .latest_cursor();
-    let task = state
-        .interactions
-        .admit_host_automation_task(&spec.run_id, &spec.node, &spec.session_id, &spec.prompt)
-        .await
-        .map_err(|error| error.to_string())?;
+    let task = admit_live_agent_prompt(&state.interactions, &spec).await?;
     crate::control::spawn_agent_messaging_after_restore(app, &spec.session_id);
     // A timeout is a waiter outcome, not recipient-authored completion, cancellation,
     // or permission to replay uncertain work. The exact task remains inspectable.
@@ -452,7 +481,7 @@ async fn run_live_agent_prompt(
         &state,
         watch_state,
         cursor,
-        &task.record.id,
+        &task.id,
         &spec.session_id,
         spec.timeout,
     )
@@ -460,10 +489,31 @@ async fn run_live_agent_prompt(
     .map_err(|error| {
         format!(
             "automation run {} node {} task {}: {error}",
-            spec.run_id, spec.node, task.record.id
+            spec.run_id, spec.node, task.id
         )
     })?;
     automation_reply_result(&spec.node, reply)
+}
+
+async fn admit_live_agent_prompt(
+    interactions: &crate::state::InteractionState,
+    spec: &LiveAgentRunSpec,
+) -> Result<wardian_core::control::InteractionRecord, String> {
+    interactions
+        .admit_host_automation_task(
+            &spec.run_id,
+            &spec.node,
+            &spec.session_id,
+            &spec.prompt,
+            || {
+                if let Some(agent) = &spec.inbox_agent {
+                    agent.record();
+                }
+            },
+        )
+        .await
+        .map(|task| task.record)
+        .map_err(|error| error.to_string())
 }
 
 fn automation_reply_result(
@@ -606,6 +656,9 @@ impl FakeAgentRunner {
 impl AgentRunner for FakeAgentRunner {
     fn run(&self, spec: AgentRunSpec) -> AgentRunFuture<'_> {
         Box::pin(async move {
+            if let Some(agent) = &spec.inbox_agent {
+                agent.record();
+            }
             self.calls
                 .lock()
                 .expect("fake runner calls lock")
@@ -626,6 +679,7 @@ impl AgentRunner for FakeAgentRunner {
 pub struct FakeLiveAgentRunner {
     responses: std::collections::HashMap<String, String>,
     calls: Mutex<Vec<String>>,
+    mailbox: Option<std::sync::Arc<crate::state::InteractionState>>,
 }
 
 #[cfg(test)]
@@ -636,6 +690,11 @@ impl FakeLiveAgentRunner {
 
     pub fn with_response(mut self, session_id: &str, response: &str) -> Self {
         self.responses.insert(session_id.into(), response.into());
+        self
+    }
+
+    pub fn with_mailbox(mut self, mailbox: std::sync::Arc<crate::state::InteractionState>) -> Self {
+        self.mailbox = Some(mailbox);
         self
     }
 
@@ -651,6 +710,11 @@ impl FakeLiveAgentRunner {
 impl LiveAgentRunner for FakeLiveAgentRunner {
     fn run_live(&self, spec: LiveAgentRunSpec) -> LiveAgentRunFuture<'_> {
         Box::pin(async move {
+            if let Some(mailbox) = &self.mailbox {
+                admit_live_agent_prompt(mailbox, &spec).await?;
+            } else if let Some(agent) = &spec.inbox_agent {
+                agent.record();
+            }
             self.calls
                 .lock()
                 .expect("fake live runner calls lock")
@@ -701,6 +765,7 @@ mod tests {
             config_override: None,
             lease_owner: None,
             temporary_origin: None,
+            inbox_agent: None,
         };
         let out = runner.run(spec).await.unwrap();
         assert!(out.contains("ok"));
@@ -754,7 +819,13 @@ mod tests {
         }
         let task = app_state
             .interactions
-            .admit_host_automation_task("wf_test_reply", "test-node", "agent-1", "write the file")
+            .admit_host_automation_task(
+                "wf_test_reply",
+                "test-node",
+                "agent-1",
+                "write the file",
+                || {},
+            )
             .await
             .unwrap()
             .record;
@@ -799,7 +870,13 @@ mod tests {
             .latest_cursor();
         let task = app_state
             .interactions
-            .admit_host_automation_task("wf_test_marker", "test-node", "agent-1", "write the file")
+            .admit_host_automation_task(
+                "wf_test_marker",
+                "test-node",
+                "agent-1",
+                "write the file",
+                || {},
+            )
             .await
             .unwrap()
             .record;
@@ -858,6 +935,7 @@ mod tests {
                 "test-node",
                 "agent-1",
                 "write the file",
+                || {},
             )
             .await
             .unwrap()
@@ -906,7 +984,7 @@ mod tests {
         let state = crate::state::AppState::new();
         let task = state
             .interactions
-            .admit_host_automation_task("timeout-run", "node", "receiver", "work")
+            .admit_host_automation_task("timeout-run", "node", "receiver", "work", || {})
             .await
             .unwrap();
         let claim = state
@@ -1004,7 +1082,7 @@ mod tests {
         for status in [ReplyStatus::Done, ReplyStatus::Blocked, ReplyStatus::Failed] {
             let task = state
                 .interactions
-                .admit_host_automation_task("status-run", "node", "receiver", "work")
+                .admit_host_automation_task("status-run", "node", "receiver", "work", || {})
                 .await
                 .unwrap();
             let replied = state

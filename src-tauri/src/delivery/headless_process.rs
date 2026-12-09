@@ -34,13 +34,14 @@ pub async fn run_headless_process_prompt(
     state: &crate::state::AppState,
     request: HeadlessProcessPromptRequest,
 ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
-    run_headless_process_prompt_with_authority(state, request, None).await
+    run_headless_process_prompt_with_authority(state, request, None, None).await
 }
 
 pub(crate) async fn run_headless_process_prompt_with_authority(
     state: &crate::state::AppState,
     request: HeadlessProcessPromptRequest,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    after_spawn: Option<&(dyn Fn() + Sync)>,
 ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
     let has_client_send_authority = client_send_authority.is_some();
     let interaction = match request.interaction_id.clone() {
@@ -75,6 +76,7 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
             timeout: request.timeout,
             lease_owner: request.lease_owner.clone(),
             cancellation_marker: request.cancellation_marker.as_deref(),
+            after_spawn,
         },
         client_send_authority,
     )

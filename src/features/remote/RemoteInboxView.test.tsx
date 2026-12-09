@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QueueItem } from "../../types";
+import { publishAgentNames } from "../agents/useAgentNameStore";
 import { RemoteInboxView } from "./RemoteInboxView";
 import { useRemoteStore } from "./useRemoteStore";
 
@@ -11,6 +12,7 @@ const originalRefreshInbox = useRemoteStore.getState().refreshInbox;
 
 afterEach(() => {
   cleanup();
+  publishAgentNames([]);
   window.localStorage.clear();
   useRemoteStore.setState({
     remoteQueueItems: [],
@@ -23,6 +25,25 @@ afterEach(() => {
 });
 
 describe("RemoteInboxView", () => {
+  it("keeps the workflow approval title and subtitle in sync with the roster", () => {
+    publishAgentNames([{ session_id: "reviewer", session_name: "Release Reviewer" }]);
+    useRemoteStore.setState({ remoteQueueItems: [{
+      id: "workflow-approval", type: "approval_request", timestamp: 1, read: false,
+      automation_name: "Release verification",
+      automation_agent: { session_id: "reviewer", name: "Original Reviewer" },
+      notification_title: "Confirm checks",
+      automation_approval: { blueprint_id: "release", blueprint_path: "release.md", run_id: "run", node: "gate" },
+      approval_choices: ["Approve", "Reject"],
+    }] });
+    render(<RemoteInboxView />);
+    expect(screen.getByText("Release Reviewer")).toBeInTheDocument();
+    expect(screen.getByText("Release verification")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open agent" })).not.toBeInTheDocument();
+    act(() => publishAgentNames([]));
+    expect(screen.getByText("Original Reviewer")).toBeInTheDocument();
+  });
+
   it("native turn-ended mobile card preserves unknown outcome in its expanded answer", () => {
     useRemoteStore.setState({ remoteQueueItems: [{
       id: "turn-ended", type: "agent_turn_ended", timestamp: Date.now(), read: false,

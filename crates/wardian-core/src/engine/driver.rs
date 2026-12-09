@@ -1,6 +1,6 @@
 use crate::automation::{Blueprint, Node};
 use crate::engine::core::{self, finalize_if_done, is_approval, step};
-use crate::engine::event::{Event, EventKind};
+use crate::engine::event::{Event, EventKind, InboxAgent, InboxWorkflowSource};
 use crate::engine::executor::*;
 use crate::engine::graph::Graph;
 use crate::engine::interpolate::resolve;
@@ -52,24 +52,43 @@ impl Engine {
         trigger: serde_json::Value,
         run_root: &Path,
     ) -> crate::engine::Result<RunState> {
+        Self::initialize_with_inbox_agent(bp, run_id, trigger, run_root, |_| None)
+    }
+
+    /// Capture an Inbox fallback from the normalized trigger registry used by
+    /// the run, including its startup timestamp and scalar payload wrapping.
+    pub fn initialize_with_inbox_agent(
+        bp: &Blueprint,
+        run_id: impl Into<String>,
+        trigger: serde_json::Value,
+        run_root: &Path,
+        inbox_agent: impl FnOnce(&serde_json::Value) -> Option<InboxAgent>,
+    ) -> crate::engine::Result<RunState> {
         ensure_valid_blueprint(bp)?;
         let g = Graph::new(bp);
         let mut s = RunState::new(run_id.into(), &bp.id);
         let blueprint_hash = blueprint_hash(bp);
         write_blueprint_snapshot(run_root, bp)?;
         let started_run_id = s.run_id.clone();
-        emit(
-            run_root,
-            &g,
-            &mut s,
+        let mut event = Event::new(
+            s.next_seq,
             EventKind::RunStarted {
                 run_id: Some(started_run_id),
                 blueprint_hash: Some(blueprint_hash),
                 blueprint_id: bp.id.clone(),
                 schema: bp.schema,
                 trigger,
+                inbox_source: None,
             },
-        )?;
+        );
+        core::apply(&g, &mut s, &event)?;
+        if let EventKind::RunStarted { inbox_source, .. } = &mut event.kind {
+            *inbox_source = inbox_agent(&s.registry).map(|agent| InboxWorkflowSource {
+                workflow_name: bp.name.clone(),
+                agent,
+            });
+        }
+        persist_event(run_root, &s, &event)?;
         Ok(s)
     }
 
@@ -566,7 +585,11 @@ fn emit(
 ) -> crate::engine::Result<()> {
     let ev = Event::new(s.next_seq, kind);
     core::apply(g, s, &ev)?;
-    append_event(run_root, &ev)?;
+    persist_event(run_root, s, &ev)
+}
+
+fn persist_event(run_root: &Path, s: &RunState, ev: &Event) -> crate::engine::Result<()> {
+    append_event(run_root, ev)?;
     write_checkpoint(run_root, s)?;
     Ok(())
 }

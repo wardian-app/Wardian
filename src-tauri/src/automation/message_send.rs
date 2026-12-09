@@ -111,7 +111,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )
-        .with_run_state(&state);
+        .with_run_state(&state, root.path());
         assert_eq!(
             exec.automation_origin,
             Some(("fixture".into(), "persisted-id".into()))

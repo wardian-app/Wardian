@@ -1217,7 +1217,7 @@ pub async fn automation_resume(
             };
         let exec = runs::live_executor_with_catalog_assignments_and_app(
             app,
-            &resumed_state,
+            (&resumed_state, &run_root),
             workspace,
             provider,
             bindings,
@@ -1349,7 +1349,7 @@ pub async fn approve_automation_for_surface(
             let _headless_execution = headless_execution;
             let exec = runs::live_executor_with_catalog_assignments_and_app(
                 app,
-                &run_state,
+                (&run_state, &run_root),
                 workspace,
                 provider,
                 bindings,
@@ -2385,6 +2385,7 @@ edges:
                     blueprint_id: "wf".into(),
                     schema: 2,
                     trigger: serde_json::json!({}),
+                    inbox_source: None,
                 },
             ),
         )

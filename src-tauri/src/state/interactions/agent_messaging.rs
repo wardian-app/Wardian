@@ -259,12 +259,14 @@ impl InteractionState {
 
     /// Only the in-process automation runner can select host provenance; control
     /// requests still pass managed-agent authentication and ordinary admission.
+    /// The receipt hook runs once admission succeeds, before notifying the mailbox.
     pub(crate) async fn admit_host_automation_task(
         &self,
         run_id: &str,
         node: &str,
         recipient: &str,
         message: &str,
+        on_admitted: impl FnOnce() + Send,
     ) -> Result<store::Admitted, AgentMessagingError> {
         let _mutation = self.mutation_lock.lock().await;
         if self.deleted_sessions.lock().await.contains(recipient) {
@@ -280,6 +282,7 @@ impl InteractionState {
         let admitted = store::with_db(|conn| {
             store::admit_host_automation_task(conn, run_id, node, recipient, message, generation)
         })?;
+        on_admitted();
         self.records
             .lock()
             .await

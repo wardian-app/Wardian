@@ -153,6 +153,8 @@ pub struct HeadlessRunOptions<'a> {
     /// Run-owned marker checked while the provider process is active. This is
     /// never shared with permanent-agent or unrelated provider lifecycles.
     pub cancellation_marker: Option<&'a std::path::Path>,
+    /// Called only after the provider process has successfully spawned.
+    pub after_spawn: Option<&'a (dyn Fn() + Sync)>,
 }
 
 #[derive(Debug)]
@@ -740,6 +742,9 @@ pub(crate) async fn run_headless_with_client_authority(
     cmd.kill_on_drop(true);
     let mut child = spawn_headless_process(&mut cmd, client_send_authority.as_ref()).await?;
     let mut process_tree_guard = HeadlessProcessTreeGuard::new(child.id());
+    if let Some(after_spawn) = options.after_spawn {
+        after_spawn();
+    }
     // Read stdout and stderr concurrently to avoid deadlock when stderr buffer fills.
     let stdout_handle = {
         let stdout = child.stdout.take();
@@ -2204,6 +2209,8 @@ mod tests {
             provider: "mock".into(),
             ..Default::default()
         };
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let after_spawn = || spawned.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let result = run_headless_with_options(HeadlessRunOptions {
             cwd: workspace.path(),
@@ -2217,6 +2224,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             lease_owner: None,
             cancellation_marker: None,
+            after_spawn: Some(&after_spawn),
         })
         .await;
         match previous_scenario {
@@ -2224,6 +2232,7 @@ mod tests {
             None => std::env::remove_var("WARDIAN_MOCK_SCENARIO"),
         }
         result.expect("mock headless run");
+        assert!(spawned.load(std::sync::atomic::Ordering::SeqCst));
 
         let instructions = std::fs::read_to_string(
             test_home
@@ -2293,6 +2302,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             lease_owner: None,
             cancellation_marker: None,
+            after_spawn: None,
         })
         .await;
         match previous_scenario {
@@ -2384,6 +2394,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             lease_owner: None,
             cancellation_marker: None,
+            after_spawn: None,
         })
         .await;
         match previous_scenario {
@@ -2443,6 +2454,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             lease_owner: None,
             cancellation_marker: None,
+            after_spawn: None,
         })
         .await;
         match previous_scenario {
@@ -2551,6 +2563,7 @@ mod tests {
                 timeout: Duration::from_secs(110),
                 lease_owner: None,
                 cancellation_marker: None,
+                after_spawn: None,
             }),
         )
         .await

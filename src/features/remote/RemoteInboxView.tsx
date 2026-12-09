@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from "react";
 import { Bot, CheckCheck, ChevronDown, ChevronUp, Filter, GitBranch, Inbox, Terminal, Trash2, X } from "lucide-react";
 import type { QueueFilterCategory, QueueItem } from "../../types";
+import { useAgentNameStore } from "../agents/useAgentNameStore";
 import { QUEUE_FILTER_CATEGORIES, QUEUE_FILTER_LABELS, queueFilterCategoryForItem } from "../queue/queueFilters";
 import { parseQueueActionChoices, type QueueActionChoice } from "../queue/actionChoices";
 import { ProviderQuestionDetails } from "../queue/ProviderQuestionDetails";
 import {
   QUEUE_TONE_CLASSES,
+  queueAutomationSource,
   queueCardBodyText,
   queueItemIsAgentEvent,
   queueItemLabel,
@@ -64,11 +66,14 @@ function RemoteInboxCard({ item, onAction, onOpenAgent, onSendAgentPrompt, onRef
   const [deliveryUncertain, setDeliveryUncertain] = useState(false);
   const providerChoiceRecoveryByItem = useRemoteStore((state) => state.providerChoiceRecoveryByItem[item.id]);
   const recordProviderChoiceRecovery = useRemoteStore((state) => state.recordProviderChoiceRecovery);
-  const title = item.notification_title ?? item.agent_name ?? item.automation_name ?? "Unknown";
+  const automationAgentId = item.automation_agent?.session_id;
+  const currentName = useAgentNameStore((state) => automationAgentId ? state.names[automationAgentId] : undefined);
+  const source = queueAutomationSource(item, currentName);
+  const title = source?.title ?? item.notification_title ?? item.agent_name ?? item.automation_name ?? "Unknown";
   const bodyText = item.provider_question
     ? undefined
     : item.status === "failed" && item.error ? item.error : item.summary;
-  const Icon = queueItemIsAgentEvent(item) ? Bot : GitBranch;
+  const Icon = source || queueItemIsAgentEvent(item) ? Bot : GitBranch;
   const classes = QUEUE_TONE_CLASSES[queueItemTone(item)];
   const { expandedText, isExpandable } = queueCardBodyText(item, bodyText);
   const summaryId = `remote-queue-item-summary-${item.id}`;
@@ -160,6 +165,7 @@ function RemoteInboxCard({ item, onAction, onOpenAgent, onSendAgentPrompt, onRef
             <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${classes.badge}`}>{queueItemLabel(item)}</span>
             <span className="shrink-0 text-[10px] text-muted-neutral">{relativeTime(item.timestamp)}</span>
           </div>
+          {source?.subtitle && <p className="mt-0.5 break-words text-xs text-muted">{source.subtitle}</p>}
           {bodyText && (
             <div className="mt-2 space-y-2">
               <p id={summaryId} data-testid={summaryId} className={`whitespace-pre-wrap break-words text-[13px] leading-5 text-muted ${isExpandable && !isExpanded ? "line-clamp-4" : isExpandable ? "max-h-80 overflow-y-auto pr-2" : ""}`}>

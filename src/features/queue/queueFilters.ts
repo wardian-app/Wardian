@@ -122,7 +122,7 @@ export function queueItemIsVisible(item: QueueItem, preferences: QueuePreference
 export function queueItemMatchesSearch(item: QueueItem, query: string, agentName?: string): boolean {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
-  const haystack = [item.notification_title, item.agent_name, agentName, item.automation_name, item.summary, item.error]
+  const haystack = [item.notification_title, item.agent_name, agentName, item.automation_agent?.name, item.automation_name, item.summary, item.error]
     .filter(Boolean).join("\n").toLowerCase();
   return words.every((word) => haystack.includes(word));
 }

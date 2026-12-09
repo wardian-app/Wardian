@@ -9,17 +9,19 @@ pub mod schedule;
 pub mod session_close;
 
 use resolve::{AgentBinding, AgentRouteInput, PlannedAgentRoute};
-use runner::{AgentRunSpec, AgentRunner, LiveAgentRunSpec, LiveAgentRunner};
+use runner::{AgentRunSpec, AgentRunner, InboxAgentDispatch, LiveAgentRunSpec, LiveAgentRunner};
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use wardian_core::engine::{
     AgentTaskRequest, ChosenPort, DecisionRequest, MemoryCommitRequest, MessageSendRequest,
     NotifyRequest, ScriptRequest, ShellRequest, StepError, StepExecutor, StepOutput,
 };
-use wardian_core::models::{AutomationAssignments, AutomationRoleAssignment, InvocationKind};
+use wardian_core::models::{
+    AgentConfig, AutomationAssignments, AutomationRoleAssignment, InvocationKind,
+};
 
 /// The real StepExecutor: drives headless agents and local side effects for one
 /// automation run.
@@ -33,6 +35,7 @@ pub struct LiveStepExecutor {
     agent_catalog: HashMap<String, AgentBinding>,
     owner_id: String,
     automation_origin: Option<(String, String)>,
+    run_root: Option<PathBuf>,
     memory_principal: Option<String>,
     notification_app: Option<tauri::AppHandle>,
 }
@@ -104,6 +107,7 @@ impl LiveStepExecutor {
             agent_catalog,
             owner_id: "automation/manual".to_string(),
             automation_origin: None,
+            run_root: None,
             memory_principal: None,
             notification_app: None,
         }
@@ -115,7 +119,12 @@ impl LiveStepExecutor {
     }
 
     /// Apply trusted provenance from durable state in every start/continuation path.
-    pub fn with_run_state(self, state: &wardian_core::engine::RunState) -> Self {
+    pub fn with_run_state(
+        mut self,
+        state: &wardian_core::engine::RunState,
+        run_root: &Path,
+    ) -> Self {
+        self.run_root = Some(run_root.to_path_buf());
         self.with_owner_id(format!("{}/{}", state.blueprint_id, state.run_id))
             .with_automation_origin(state.blueprint_id.clone(), state.run_id.clone())
     }
@@ -151,6 +160,21 @@ impl LiveStepExecutor {
     pub fn with_notification_app(mut self, app: tauri::AppHandle) -> Self {
         self.notification_app = Some(app);
         self
+    }
+
+    fn inbox_agent_dispatch(
+        &self,
+        session_id: &str,
+        config: Option<&AgentConfig>,
+        fallback_name: &str,
+    ) -> Option<InboxAgentDispatch> {
+        self.run_root.as_ref().map(|run_root| InboxAgentDispatch {
+            run_root: run_root.clone(),
+            agent: wardian_core::engine::event::InboxAgent {
+                session_id: Some(session_id.to_owned()),
+                name: inbox_agent_name(config, fallback_name),
+            },
+        })
     }
 
     async fn run_prompt(
@@ -204,6 +228,12 @@ impl LiveStepExecutor {
         } else {
             resolved.session_id
         };
+        let name = if role.is_empty() {
+            &resolved.provider
+        } else {
+            &role
+        };
+        let inbox_agent = self.inbox_agent_dispatch(&session_id, resolved.config.as_ref(), name);
 
         self.runner
             .run(AgentRunSpec {
@@ -217,6 +247,7 @@ impl LiveStepExecutor {
                 config_override: resolved.config,
                 lease_owner: None,
                 temporary_origin: self.temporary_origin(node),
+                inbox_agent,
             })
             .await
             .map_err(StepError::new)
@@ -277,6 +308,8 @@ impl LiveStepExecutor {
                     },
                     ..Default::default()
                 };
+                let name = if role.is_empty() { provider } else { role };
+                let inbox_agent = self.inbox_agent_dispatch(&session_id, None, name);
                 self.runner
                     .run(AgentRunSpec {
                         node: node.to_string(),
@@ -294,6 +327,7 @@ impl LiveStepExecutor {
                         config_override: Some(config_override),
                         lease_owner: None,
                         temporary_origin: self.temporary_origin(node),
+                        inbox_agent,
                     })
                     .await
                     .map_err(StepError::new)
@@ -359,6 +393,7 @@ impl LiveStepExecutor {
                         session_id: agent.session_id.clone(),
                         prompt,
                         timeout: std::time::Duration::from_secs(600),
+                        inbox_agent: self.inbox_agent_dispatch(&agent.session_id, agent.config.as_ref(), role),
                     })
                     .await
                     .map_err(StepError::new)
@@ -430,6 +465,11 @@ impl LiveStepExecutor {
                 config_override: agent.config.clone(),
                 lease_owner: Some(lease_guard.owner().clone()),
                 temporary_origin: None,
+                inbox_agent: self.inbox_agent_dispatch(
+                    &agent.session_id,
+                    agent.config.as_ref(),
+                    &agent.session_id,
+                ),
             })
             .await;
 
@@ -481,6 +521,11 @@ impl LiveStepExecutor {
                 config_override: agent.config.clone(),
                 lease_owner: Some(lease_guard.owner().clone()),
                 temporary_origin: None,
+                inbox_agent: self.inbox_agent_dispatch(
+                    &agent.session_id,
+                    agent.config.as_ref(),
+                    &agent.session_id,
+                ),
             })
             .await;
 
@@ -505,6 +550,14 @@ fn assignment_role_name(agent_ref: &str) -> String {
         .strip_prefix("role:")
         .or_else(|| agent_ref.strip_prefix("class:"))
         .unwrap_or(agent_ref)
+        .to_string()
+}
+
+fn inbox_agent_name(config: Option<&AgentConfig>, fallback: &str) -> String {
+    config
+        .map(|config| config.session_name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(fallback)
         .to_string()
 }
 

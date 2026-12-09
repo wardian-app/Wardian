@@ -1,5 +1,7 @@
 import type { QueueItem, QueuePreferences } from "../../types";
+import { useAgentNameStore } from "../agents/useAgentNameStore";
 import { DEFAULT_QUEUE_SOUND_VOLUME, normalizeQueueSoundVolume, queueEventTypeForItem } from "./queueFilters";
+import { queueAutomationSource, queueItemLabel } from "./queuePresentation";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 
 type DesktopNotificationOptions = {
@@ -109,8 +111,13 @@ export async function dispatchQueueNotification(
   }
 
   if (!preferences.desktop_notifications[eventType]) return;
-  const title = notificationTitle(item);
-  const options = { body: notificationBody(item) };
+  const agentId = item.automation_agent?.session_id;
+  const source = queueAutomationSource(item, agentId ? useAgentNameStore.getState().names[agentId] : undefined);
+  const title = source?.title ?? notificationTitle(item);
+  const body = notificationBody(item);
+  const options = {
+    body: source ? [source.subtitle, queueItemLabel(item), body].filter(Boolean).join("\n") : body,
+  };
   const sendDesktopNotification = dependencies.sendDesktopNotification ?? sendTauriDesktopNotification;
   if (await sendDesktopNotification(title, options)) return;
   if (!(await canSendDesktopNotification())) return;

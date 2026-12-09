@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dispatchQueueNotification, playQueueNotificationSound } from "./queueNotifications";
 import { DEFAULT_QUEUE_PREFERENCES } from "./queueFilters";
 import type { QueuePreferences } from "../../types";
+import { publishAgentNames } from "../agents/useAgentNameStore";
 
 const actionPreferences: QueuePreferences = {
   visible_event_types: DEFAULT_QUEUE_PREFERENCES.visible_event_types,
@@ -36,6 +37,31 @@ describe("dispatchQueueNotification", () => {
   });
   beforeEach(() => {
     vi.restoreAllMocks();
+    publishAgentNames([]);
+  });
+
+  it("uses the current workflow agent for approvals and the saved agent for failed runs", async () => {
+    const sendDesktopNotification = vi.fn(async () => true);
+    const preferences = {
+      ...actionPreferences,
+      desktop_notifications: { ...actionPreferences.desktop_notifications, automation_failed: true },
+    };
+    const item = {
+      id: "release", timestamp: 1, read: false, automation_name: "Release checklist",
+      automation_agent: { session_id: "agent-1", name: "Original Reviewer" },
+    };
+    publishAgentNames([{ session_id: "agent-1", session_name: "Release Reviewer" }]);
+    await dispatchQueueNotification({ ...item, type: "approval_request", summary: "Proceed?" }, preferences, {
+      sendDesktopNotification, playSound: vi.fn(),
+    });
+    expect(sendDesktopNotification).toHaveBeenNthCalledWith(1, "Release Reviewer", {
+      body: "Release checklist\nApproval requested\nProceed?",
+    });
+    publishAgentNames([]);
+    await dispatchQueueNotification({ ...item, type: "automation_completed", status: "failed", error: "Check failed." }, preferences, { sendDesktopNotification });
+    expect(sendDesktopNotification).toHaveBeenNthCalledWith(2, "Original Reviewer", {
+      body: "Release checklist\nAutomation failed\nCheck failed.",
+    });
   });
 
   it("requests and sends a desktop notification for action-needed events by default", async () => {

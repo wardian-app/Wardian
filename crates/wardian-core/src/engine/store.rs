@@ -106,6 +106,7 @@ mod tests {
                     blueprint_id: "wf".into(),
                     schema: 2,
                     trigger: serde_json::json!({}),
+                    inbox_source: None,
                 },
             ),
         )

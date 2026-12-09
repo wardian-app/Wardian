@@ -1,5 +1,20 @@
 use serde::{Deserialize, Serialize};
 
+/// Agent identity captured for an automation Inbox item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxAgent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub name: String,
+}
+
+/// Workflow title and agent fallback captured together at launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxWorkflowSource {
+    pub workflow_name: String,
+    pub agent: InboxAgent,
+}
+
 /// One durable run event. The append-only `events.jsonl` log of these is the
 /// source of truth; folding them via `core::apply` reconstructs `RunState`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +57,9 @@ pub enum EventKind {
         blueprint_id: String,
         schema: u32,
         trigger: serde_json::Value,
+        /// Blueprint fallback captured before dispatch, even if the run fails early.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox_source: Option<InboxWorkflowSource>,
     },
     MessageSendPrepared {
         node: String,
@@ -141,6 +159,7 @@ mod tests {
                 blueprint_id: "wf".into(),
                 schema: 2,
                 trigger: serde_json::json!({"x":1}),
+                inbox_source: None,
             },
         );
         let line = serde_json::to_string(&ev).unwrap();

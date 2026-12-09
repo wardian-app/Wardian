@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AgentConfig, AgentTelemetry, AgentClassDefinition } from "../types";
 import type { CloneMode, OpenSurfaceRequest, WorkbenchShellV1 } from "../types";
+import { useAutomationInboxUpdates } from "../features/queue/useAutomationInboxUpdates";
 import "../styles/App.css";
 
 import AgentWatchlist from "../layout/watchlist/AgentWatchlist";
@@ -242,15 +243,6 @@ type NativeWindowResizePayload = {
   height?: number;
 };
 
-type AutomationInboxUpdate = {
-  automation_id: string;
-  run_instance_id: string;
-  automation_name: string;
-  status: "awaiting_approval" | "completed" | "failed";
-  error?: string;
-  summary?: string;
-};
-
 type NativeWindowCssSize = {
   width: string;
   height: string;
@@ -452,7 +444,6 @@ function AppBody() {
   const appendAgentEvent = useQueueStore((s) => s.appendAgentEvent);
   const applyPersistedAgentCompletion = useQueueStore((s) => s.applyPersistedAgentCompletion);
   const addActionNeeded = useQueueStore((s) => s.addActionNeeded);
-  const addAutomationCompletion = useQueueStore((s) => s.addAutomationCompletion);
   const loadQueueItems = useQueueStore((s) => s.loadItems);
   const loadQueuePreferences = useQueueStore((s) => s.loadPreferences);
 
@@ -1056,25 +1047,7 @@ function AppBody() {
     };
   }, [loadQueueItems, loadQueuePreferences, loadWatchlistState]);
 
-  useEffect(() => {
-    const unlistenAutomationInbox = listen<AutomationInboxUpdate>("automation-inbox-updated", (event) => {
-      const update = event.payload;
-      if (update.status === "awaiting_approval") {
-        void loadQueueItems();
-        return;
-      }
-      addAutomationCompletion({
-        automation_id: update.automation_id,
-        run_instance_id: update.run_instance_id,
-        status: update.status,
-        error: update.error,
-        summary: update.summary,
-      }, update.automation_name);
-    });
-    return () => {
-      unlistenAutomationInbox.then((cleanup) => cleanup());
-    };
-  }, [addAutomationCompletion, loadQueueItems]);
+  useAutomationInboxUpdates();
 
   async function sendCommand(sessionId: string, cmd: string, inboxItemId?: string) {
     try {
