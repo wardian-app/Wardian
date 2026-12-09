@@ -18,6 +18,7 @@ import {
   resolveAgentTerminalPresentationId,
 } from "../lib/terminal-debug.mjs";
 import { openWorkbenchSurface } from "../lib/workbench.mjs";
+import { observeNightlyWindowResize, readNightlyViewport } from "../lib/terminal-nightly-probe.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
@@ -369,7 +370,7 @@ test("desktop terminal preserves broker and renderer scrollback through owner ge
     location.reload();
   });
   await waitForAppShell(driver, 20000);
-  await driver.manage().window().setRect({ width: 1920, height: 1080 });
+  await observeNightlyWindowResize(driver, { width: 1920, height: 1080 });
 
   const filler = await invokeTauri(driver, "spawn_agent", {
     req: {
@@ -464,7 +465,7 @@ test("desktop terminal preserves broker and renderer scrollback through owner ge
 
   // The live-Claude audit failed its wheel checks after shrinking the window
   // (content reflow + terminal refit); guard that transition too.
-  await driver.manage().window().setRect({ width: 980, height: 980 });
+  await observeNightlyWindowResize(driver, { width: 980, height: 980 });
   await driver.wait(async () => await driver.executeScript((sid, pid) => {
     const card = document.getElementById(`agent-card-${sid}`);
     const host = [...(card?.querySelectorAll('[data-testid="agent-terminal-host"]') ?? [])]
@@ -491,6 +492,11 @@ test("desktop terminal preserves broker and renderer scrollback through owner ge
     "wheel-16",
   );
   const latestReplay = narrowHistory.renderer?.snapshotReplays?.at(-1);
+  console.log("TERMINAL_NIGHTLY_DIAG wheel", JSON.stringify({
+    initialGeometry: initialHistory.broker.geometry, narrowGeometry: narrowHistory.broker.geometry,
+    viewport: await readNightlyViewport(driver), replayCountBeforeResize,
+    replays: narrowHistory.renderer?.snapshotReplays?.map((entry) => ({ id: entry.snapshotId, geometry: entry.brokerGeometry })),
+  }));
   assert.ok(
     (narrowHistory.renderer?.snapshotReplays?.length ?? 0) > replayCountBeforeResize,
     "Expected the owner geometry change to trigger a new broker snapshot replay",
@@ -506,7 +512,7 @@ test("desktop terminal preserves broker and renderer scrollback through owner ge
   );
   await assertWheelScrolls(driver, sessionId, presentationId, "narrow");
 
-  await driver.manage().window().setRect({ width: 1920, height: 1080 });
+  await observeNightlyWindowResize(driver, { width: 1920, height: 1080 });
   await new Promise((resolve) => setTimeout(resolve, 2000));
   await sendTerminalPresentationInput(
     driver,

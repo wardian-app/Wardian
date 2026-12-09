@@ -12,6 +12,7 @@ import {
   startNativeSession,
   waitForAppShell,
 } from "../lib/harness.mjs";
+import { readNightlyViewport } from "../lib/terminal-nightly-probe.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
@@ -98,10 +99,16 @@ async function sendTerminalCommand(driver, command) {
 
 async function waitForTerminalText(driver, expected, timeoutMs = 20000) {
   const normalizedExpected = expected.toLowerCase().replaceAll("\\", "/");
+  let text;
   await driver.wait(async () => {
-    const text = await terminalText(driver);
+    text = await terminalText(driver);
     return text.toLowerCase().replaceAll("\\", "/").includes(normalizedExpected);
-  }, timeoutMs);
+  }, timeoutMs, `User terminal did not show ${normalizedExpected}`).catch(async (error) => {
+    console.error("TERMINAL_NIGHTLY_DIAG user terminal", JSON.stringify({
+      viewport: await readNightlyViewport(driver), expected: normalizedExpected, text: text?.slice(-1000),
+    }));
+    throw error;
+  });
 }
 
 async function createOffMockAgent(driver, workspacePath) {
@@ -175,6 +182,7 @@ test("standalone user terminal runs commands and jumps to selected workspace", {
   const { driver } = session;
   await waitForAppShell(driver, 20000);
   const shellId = await configurePortableShell(driver);
+  console.log("TERMINAL_NIGHTLY_DIAG user terminal shell", shellId, JSON.stringify(await readNightlyViewport(driver)));
 
   await openTerminalPanel(driver);
   await sendTerminalCommand(driver, cwdCommand(shellId));

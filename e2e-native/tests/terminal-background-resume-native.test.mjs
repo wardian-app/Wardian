@@ -18,6 +18,7 @@ import {
   resolveAgentTerminalPresentationId,
 } from "../lib/terminal-debug.mjs";
 import { openWorkbenchSurface } from "../lib/workbench.mjs";
+import { observeNightlyWindowResize, readNightlyViewport } from "../lib/terminal-nightly-probe.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
@@ -102,7 +103,7 @@ async function activatePresentation(driver, sessionId, presentationId) {
 async function sendTerminalInput(driver, sessionId, presentationId, input) {
   const snapshot = await readTerminalDebugSnapshot(driver, presentationId);
   assert.equal(snapshot?.broker?.ownerPresentationId, presentationId, "Expected terminal input owner");
-  await invokeTauri(driver, "send_terminal_presentation_input", {
+  const decision = await invokeTauri(driver, "send_terminal_presentation_input", {
     request: {
       session_id: sessionId,
       presentation_id: presentationId,
@@ -111,6 +112,7 @@ async function sendTerminalInput(driver, sessionId, presentationId, input) {
       input,
     },
   });
+  console.log("TERMINAL_NIGHTLY_DIAG input", JSON.stringify(decision));
 }
 
 async function setDocumentVisibility(driver, value) {
@@ -223,7 +225,7 @@ test(
 
     const { driver } = session;
     await waitForAppShell(driver, 20_000);
-    await driver.manage().window().setRect({ width: 1200, height: 820 });
+    await observeNightlyWindowResize(driver, { width: 1200, height: 820 });
     const agent = await invokeTauri(driver, "spawn_agent", {
       req: {
         sessionName: SESSION_NAME,
@@ -262,7 +264,11 @@ test(
     await sendTerminalInput(driver, sessionId, presentationId, `${VISIBLE_BLUR_MARKER}\r`);
     await waitFor("visible terminal output after window blur", 30_000, async () => {
       const snapshot = await readTerminalDebugSnapshot(driver, presentationId);
-      return { ok: terminalText(snapshot).includes(VISIBLE_BLUR_MARKER) };
+      const text = terminalText(snapshot);
+      const broker = await invokeTauri(driver, "request_terminal_snapshot", { request: { session_id: sessionId } });
+      return { ok: text.includes(VISIBLE_BLUR_MARKER), viewport: await readNightlyViewport(driver),
+        marker: VISIBLE_BLUR_MARKER, text: text.slice(-360),
+        broker: { geometry: broker.geometry, sequence: broker.sequence_barrier, grid: broker.visible_grid.slice(-240) } };
     });
     const visibleBlurScreenshot = await captureVisibleBlurEvidence(driver, sessionId);
     if (visibleBlurScreenshot) {

@@ -18,6 +18,7 @@ import {
   resolveAgentTerminalPresentationId,
 } from "../lib/terminal-debug.mjs";
 import { openWorkbenchSurface } from "../lib/workbench.mjs";
+import { observeNightlyWindowResize, readNightlyViewport } from "../lib/terminal-nightly-probe.mjs";
 
 // Visibility-scoped WebGL contexts: terminals only hold a WebGL context while
 // their card is on screen. This test proves the demotion/promotion lifecycle
@@ -56,6 +57,7 @@ async function readCardState(driver, sessionId) {
     }
     const rect = card.getBoundingClientRect();
     return {
+      bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       onScreen: rect.bottom > 0 && rect.top < window.innerHeight,
       hasSnapshotOverlay: Boolean(card.querySelector('[data-testid="terminal-snapshot-overlay"]')),
       overlayPointerEvents:
@@ -232,7 +234,7 @@ test(
       location.reload();
     });
     await waitForAppShell(driver, 20000);
-    await driver.manage().window().setRect({ width: 1400, height: 520 });
+    await observeNightlyWindowResize(driver, { width: 1400, height: 520 });
 
     const topAgent = await invokeTauri(driver, "spawn_agent", {
       req: {
@@ -308,6 +310,7 @@ test(
       return {
         ok: Boolean(snapshot) && snapshot.renderer?.webglActive !== true,
         card,
+        viewport: await readNightlyViewport(driver),
         renderer: snapshot?.renderer ?? null,
       };
     });
