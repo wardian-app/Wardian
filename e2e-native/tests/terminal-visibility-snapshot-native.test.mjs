@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { By, until } from "selenium-webdriver";
+import { By } from "selenium-webdriver";
 
 import {
   createNativeHarness,
@@ -28,12 +28,6 @@ import { openWorkbenchSurface } from "../lib/workbench.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
-const TOP_PROVIDER_SESSION_ID = `e2e-vis-top-${RUN_ID}`;
-const TOP_SESSION_NAME = `E2E-Vis-01-Top-${RUN_ID}`;
-const MIDDLE_PROVIDER_SESSION_ID = `e2e-vis-middle-${RUN_ID}`;
-const MIDDLE_SESSION_NAME = `E2E-Vis-02-Middle-${RUN_ID}`;
-const BOTTOM_PROVIDER_SESSION_ID = `e2e-vis-bottom-${RUN_ID}`;
-const BOTTOM_SESSION_NAME = `E2E-Vis-03-Bottom-${RUN_ID}`;
 const OFFSCREEN_MARKER = `OFFSCREEN_ECHO_${RUN_ID}`;
 const VISIBLE_MARKER = `VISIBLE_ECHO_${RUN_ID}`;
 
@@ -56,8 +50,11 @@ async function readCardState(driver, sessionId) {
       return null;
     }
     const rect = card.getBoundingClientRect();
+    const scrollport = card.closest('[data-testid="agents-overview-container"]')?.getBoundingClientRect();
+    const terminal = card.querySelector('[data-testid="agent-terminal-host"]')?.getBoundingClientRect();
     return {
       onScreen: rect.bottom > 0 && rect.top < window.innerHeight,
+      terminalBelowScrollport: Boolean(terminal && terminal.height > 0 && scrollport && terminal.top >= scrollport.bottom),
       hasSnapshotOverlay: Boolean(card.querySelector('[data-testid="terminal-snapshot-overlay"]')),
       overlayPointerEvents:
         card.querySelector('[data-testid="terminal-snapshot-overlay"]')?.style.pointerEvents ?? null,
@@ -235,45 +232,24 @@ test(
     await waitForAppShell(driver, 20000);
     await setNativeAppWindowSize(driver, { width: 1400, height: 520 });
 
-    const topAgent = await invokeTauri(driver, "spawn_agent", {
-      req: {
-        sessionName: TOP_SESSION_NAME,
-        agentClass: "TestClass",
-        folder: harness.repoRoot,
-        resumeSession: TOP_PROVIDER_SESSION_ID,
-        isOff: false,
-        configOverride: { provider: "mock" },
-      },
-    });
-    const topSessionId = topAgent.session_id;
-    assert.notEqual(topSessionId, TOP_PROVIDER_SESSION_ID);
-    const middleAgent = await invokeTauri(driver, "spawn_agent", {
-      req: {
-        sessionName: MIDDLE_SESSION_NAME,
-        agentClass: "TestClass",
-        folder: harness.repoRoot,
-        resumeSession: MIDDLE_PROVIDER_SESSION_ID,
-        isOff: false,
-        configOverride: { provider: "mock" },
-      },
-    });
-    const middleSessionId = middleAgent.session_id;
-    assert.notEqual(middleSessionId, MIDDLE_PROVIDER_SESSION_ID);
-    const bottomAgent = await invokeTauri(driver, "spawn_agent", {
-      req: {
-        sessionName: BOTTOM_SESSION_NAME,
-        agentClass: "TestClass",
-        folder: harness.repoRoot,
-        resumeSession: BOTTOM_PROVIDER_SESSION_ID,
-        isOff: false,
-        configOverride: { provider: "mock" },
-      },
-    });
-    const bottomSessionId = bottomAgent.session_id;
-    assert.notEqual(bottomSessionId, BOTTOM_PROVIDER_SESSION_ID);
+    const sessionIds = [];
+    for (const slot of ["01", "02", "03"]) {
+      const resumeSession = `e2e-vis-${slot}-${RUN_ID}`;
+      const agent = await invokeTauri(driver, "spawn_agent", {
+        req: {
+          sessionName: `E2E-Vis-${slot}-${RUN_ID}`,
+          agentClass: "TestClass",
+          folder: harness.repoRoot,
+          resumeSession,
+          isOff: false,
+          configOverride: { provider: "mock" },
+        },
+      });
+      assert.notEqual(agent.session_id, resumeSession);
+      sessionIds.push(agent.session_id);
+    }
 
     await openWorkbenchSurface(driver, "agents-overview");
-    await driver.wait(until.elementLocated(By.id(`agent-card-${bottomSessionId}`)), 20000);
     if (!(await driver.executeScript(() => Boolean(window.__wardianTerminalDebug?.snapshot)))) {
       if (skipNativeBuild) {
         t.skip("Built Wardian app does not expose terminal debug snapshots; run without WARDIAN_NATIVE_SKIP_BUILD.");
@@ -285,6 +261,18 @@ test(
     // single-card fallback. Both renderer identities must exist before any
     // visibility assertion is meaningful.
     await selectGridMode(driver);
+    // The roster can prepend new agents. Select roles from the rendered rows.
+    const [topSessionId, bottomSessionId] = await driver.wait(() => driver.executeScript((ids) => {
+      const cards = ids.map((id) => {
+        const rect = document.getElementById(`agent-card-${id}`)?.getBoundingClientRect();
+        return rect?.height > 0 ? { id, top: rect.top, bottom: rect.bottom } : null;
+      });
+      if (cards.some((card) => card === null)) return false;
+      cards.sort((a, b) => a.top - b.top);
+      const first = cards[0];
+      const last = cards.at(-1);
+      return last.top >= first.bottom ? [first.id, last.id] : false;
+    }, sessionIds), 20_000, "Timed out waiting for separate top and bottom Agents grid rows");
     const topPresentationId = await resolveAgentTerminalPresentationId(driver, topSessionId);
     const bottomPresentationId = await resolveAgentTerminalPresentationId(driver, bottomSessionId);
 
@@ -300,14 +288,12 @@ test(
       const snapshot = await readTerminalDebugSnapshot(driver, topPresentationId);
       return { ok: snapshot?.renderer?.webglActive === true, snapshot: snapshot?.renderer };
     });
-    // The IntersectionObserver is the visibility authority (it accounts for
-    // scroll-container clipping a raw rect probe cannot); assert on its
-    // observable outcome — the below-the-fold terminal holds no WebGL context.
+    // Establish the intended clipping and observe the renderer's demotion.
     const bottomOffscreen = await waitFor("bottom terminal demoted off screen", 30000, async () => {
       const card = await readCardState(driver, bottomSessionId);
       const snapshot = await readTerminalDebugSnapshot(driver, bottomPresentationId);
       return {
-        ok: Boolean(snapshot) && snapshot.renderer?.webglActive !== true,
+        ok: card?.terminalBelowScrollport && snapshot?.renderer?.webglActive === false,
         card,
         renderer: snapshot?.renderer ?? null,
       };
@@ -371,7 +357,8 @@ test(
       const snapshot = await readTerminalDebugSnapshot(driver, bottomPresentationId);
       const card = await readCardState(driver, bottomSessionId);
       return {
-        ok: snapshot?.renderer?.webglActive === false && card?.hasSnapshotOverlay === true,
+        ok: card?.terminalBelowScrollport && snapshot?.renderer?.webglActive === false
+          && card.hasSnapshotOverlay === true,
         renderer: snapshot?.renderer ?? null,
         card,
       };
