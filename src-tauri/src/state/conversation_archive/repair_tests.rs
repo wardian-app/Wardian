@@ -62,6 +62,40 @@ fn watch_retry_preserves_legacy_fallback_cursor_after_reopening() {
 }
 
 #[test]
+fn mock_watch_retry_preserves_the_published_observation_receipt() {
+    let (_guard, _temp) = isolated_home();
+    let archive = ConversationArchiveState::default();
+    let context = ConversationArchiveContext {
+        provider: "mock".into(),
+        provider_source_key: Some("mock:session:session-one".into()),
+        ..archive_context()
+    };
+    let mut event = watch_event();
+    event.provider = "mock".into();
+    let receipt = "c60e52bf-71f2-43f1-a313-9ea96fe2f7bc:1";
+    event.metadata["mock_observation_id"] = serde_json::json!(receipt);
+    archive
+        .append_chat_events_with_context(context.clone(), std::slice::from_ref(&event))
+        .expect("publish receipted watch observation");
+    let conversation_id = archive
+        .active_conversation_id_for_test("agent-1")
+        .expect("active conversation");
+    let directory = agent_conversation_dir("agent-1", &conversation_id).expect("directory");
+    let path = directory.join("sources.jsonl");
+    let original: Vec<ConversationSourceRecord> = read_jsonl_records(&path).expect("sources");
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].cursor.as_deref(), Some(receipt));
+
+    event.sequence = Some(9);
+    event.metadata["transcript_cursor"] = serde_json::json!("agent-1:0000000000000009");
+    archive
+        .append_chat_events_with_context(context, &[event])
+        .expect("retry the same receipted watch observation");
+    let retried: Vec<ConversationSourceRecord> = read_jsonl_records(&path).expect("sources");
+    assert_eq!(retried, original);
+}
+
+#[test]
 fn watch_retry_rejects_changed_explicit_provider_cursor() {
     let (_guard, _temp) = isolated_home();
     let archive = ConversationArchiveState::default();
