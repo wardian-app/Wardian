@@ -112,6 +112,10 @@ These exist in the bundle but are undocumented, so they are not used:
    verified completions. It is supported today, but it replaces the native TUI
    and the permission dialog.
 
-Until one of these exists, Wardian creates no Inbox completion for
-interactive Claude turns. The Stop-round settlement evidence remains
-available as the necessary condition that a future verdict must also satisfy.
+The Stop-round settlement evidence remains available for future work on
+explicit task verdicts. The Inbox uses the shared **Work finished** semantics
+as of [#1988](https://github.com/wardian-app/Wardian/issues/1988). A validated
+native mod `turn.complete` with a final answer can produce a completion.
+The mod can report an interruption, refusal, or error explicitly. A Stop hook
+ending can still be classified as `answer`, so the card records that a turn
+ended with an answer. See [native Claude turn completions](../specs/claude-native-turn-ended-inbox.md).

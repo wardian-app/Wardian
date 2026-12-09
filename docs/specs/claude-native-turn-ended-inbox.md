@@ -1,11 +1,10 @@
-# Native Claude turn-ended Inbox observations
+# Native Claude turn completions in Inbox
 
-Issue: #1700. This adds turn-end awareness without asserting task success.
-
-Claude's native mod API documents `turn.complete` as a turn-ended signal,
-including interrupted turns. Its `answer` reason does not prove success: a
-forced prevention of continuation can still receive that classification.
-Keep the existing interactive successful-verdict guard in place.
+[#1988](https://github.com/wardian-app/Wardian/issues/1988) makes validated
+Claude turns use the same **Work finished** completion as Codex. The card
+records that a turn ended with an answer. It carries the answer as evidence
+of what the agent did. This supersedes the separate turn-ended presentation
+introduced in [#1700](https://github.com/wardian-app/Wardian/issues/1700).
 
 ## Evidence and delivery
 
@@ -25,18 +24,26 @@ must not be guessed from queue order.
 The plugin retains a launch-scoped `$.store` outbox and retries writing its
 receipt files. The backend requires complete validated JSON, a matching native
 handshake, and the current runtime incarnation. It atomically admits a receipt
-to disk under the agent lifecycle lock, persists its canonical Inbox item,
-then acknowledges it. Only backend-admitted files are eligible for restart
-replay. Unadmitted producer files from retired launches cannot create notices.
+to disk under the agent lifecycle lock. Eligible receipts become canonical
+Inbox items before acknowledgement. Only backend-admitted files are eligible
+for restart replay. Unadmitted producer files from retired launches cannot
+create completions.
 Receipt identities include Wardian session, launch, provider session and turn.
 Read state and dismissal tombstones survive retries and stale desktop saves.
 
-These notices use `agent_turn_ended` / `agent-turn-ended`. Unknown outcomes use
-neutral styling and **Outcome unverified**; an explicit interruption uses
-**Turn interrupted**. Empty captured answers remain empty. Expanding details
-retains the outcome qualifier and shows the captured answer. Existing agent
-notification preferences also govern these notices. No success watch,
-`agent-turn-completed`, change snapshot or automation completion is emitted.
+An eligible receipt has a non-blank answer and no interruption flag. The
+documented mod reasons are `answer`, `aborted`, `refusal`, and `error`. An
+explicit reason must be `answer`. The receipt also supports older observations
+where the reason was omitted. If the provider exposes a hook-prevented ending as
+a distinct reason, it is excluded. Claude can classify a Stop hook ending as
+`answer`, so the card reports a completed turn in that case too.
+
+Live completions use `agent_completed`, the shared `agent-turn-completed` IPC
+event, and the standard turn boundary for watches, automations, and change
+snapshots. The same notification preferences apply. The card keeps the exact
+answer, with a bounded summary for the collapsed view. Replays restore the card
+without reporting new live work. Persisted `agent_turn_ended` records and prior
+acknowledgements keep their original identity, read state, and dismissal state.
 
 ## Availability and proof boundary
 

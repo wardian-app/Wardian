@@ -27,27 +27,38 @@ fn fixture() -> (Launch, Receipt) {
 }
 
 #[test]
-fn native_answer_reason_never_claims_success_and_keeps_exact_text() {
+fn native_answer_uses_the_standard_completion_and_keeps_exact_text() {
     let (launch, receipt) = fixture();
     assert!(receipt.valid_for(&launch));
-    let item = receipt.item();
-    assert_eq!(item["type"], "agent_turn_ended");
-    assert_eq!(item["turn_outcome"], "unknown");
-    assert_eq!(item["provider_reason"], "answer");
+    let completion = receipt.completion().unwrap();
+    let item =
+        turn_completion::completion_inbox_item(&receipt.wardian_session_id, "Claude", &completion);
+    assert_eq!(item["type"], "agent_completed");
+    assert_eq!(
+        item["id"],
+        "agent-completed:owned-agent:owned-launch:claude-session:turn-A"
+    );
+    assert_eq!(item["timestamp_source"], "claude_mod_turn_complete");
+    assert_eq!(item["summary"], "Exact provider text.");
     assert_eq!(item["response_text"], "Exact provider text.\n\n");
     assert!(item.get("status").is_none());
-    assert_eq!(item, receipt.item());
+    assert_eq!(completion, receipt.completion().unwrap());
 }
 
 #[test]
-fn interruption_with_no_answer_is_a_notice_without_stale_text() {
+fn only_a_non_interrupted_final_answer_can_complete() {
     let (_, mut receipt) = fixture();
-    receipt.answer.clear();
     receipt.is_aborted = true;
-    let item = receipt.item();
-    assert_eq!(item["turn_outcome"], "aborted");
-    assert_eq!(item["response_text"], "");
-    assert_eq!(item["summary"], "Turn interrupted");
+    assert!(receipt.completion().is_none());
+    receipt.is_aborted = false;
+    for reason in ["aborted", "refusal", "error", "stop_hook_prevented"] {
+        receipt.reason = Some(reason.into());
+        assert!(receipt.completion().is_none(), "{reason}");
+    }
+    receipt.reason = None;
+    assert!(receipt.completion().is_some());
+    receipt.answer = " \n\t".into();
+    assert!(receipt.completion().is_none());
 }
 
 #[test]
@@ -108,7 +119,10 @@ fn launch_provider_and_turn_all_participate_in_dedup_identity() {
         let mut json = serde_json::to_value(&receipt).unwrap();
         json[field] = "another-identity".into();
         let other: Receipt = serde_json::from_value(json).unwrap();
-        assert_ne!(receipt.item()["id"], other.item()["id"]);
+        assert_ne!(
+            receipt.completion().unwrap().evidence_id,
+            other.completion().unwrap().evidence_id
+        );
     }
 }
 
@@ -129,14 +143,165 @@ fn raw_or_torn_producer_files_cannot_replay_as_admitted_evidence() {
     assert!(receipts(temp.path(), &launch, "admitted-").is_empty());
 }
 
-#[test]
-fn dismissal_tombstone_stays_suppressed_for_ended_notice() {
-    let (_, receipt) = fixture();
-    let mut item = receipt.item();
-    let id = item["id"].as_str().unwrap().to_string();
-    assert!(turn_completion::active_completion(&[item.clone()], &id).is_some());
-    item["dismissed"] = true.into();
-    assert!(turn_completion::active_completion(&[item], &id).is_none());
+fn test_app(
+    receipt: &Receipt,
+) -> (
+    tauri::App<tauri::test::MockRuntime>,
+    crate::state::ActiveAgent,
+) {
+    let app = tauri::test::mock_app();
+    app.manage(AppState::new());
+    let mut agent = crate::manager::tests::test_active_agent("Idle");
+    agent.runtime_generation = Some(7);
+    {
+        let mut config = agent.config.lock().unwrap();
+        config.session_id = receipt.wardian_session_id.clone();
+        config.session_name = "Claude fixture".into();
+        config.provider = "claude".into();
+    }
+    (app, agent)
+}
+
+#[tokio::test]
+async fn live_answer_publishes_one_card_and_one_shared_turn_boundary() {
+    use tauri::Listener;
+
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (_, mut receipt) = fixture();
+    let (app, agent) = test_app(&receipt);
+    let state = app.state::<AppState>();
+    let watch = agent.watch_state.clone();
+    state
+        .agents
+        .lock()
+        .await
+        .insert(receipt.wardian_session_id.clone(), agent);
+    std::fs::create_dir(home.path().join("receipts")).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = seen.clone();
+    app.listen("agent-turn-completed", move |event| {
+        listener
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+    });
+
+    receipt.is_aborted = true;
+    assert!(persist(app.handle(), &state, home.path(), &receipt, Some(7)).await);
+    assert!(crate::utils::queue::load_items().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    receipt.is_aborted = false;
+    receipt.turn_id = "turn-B".into();
+    assert!(!persist(app.handle(), &state, home.path(), &receipt, Some(6)).await);
+    assert!(persist(app.handle(), &state, home.path(), &receipt, Some(7)).await);
+    // A lost acknowledgement may retry a persisted receipt. The canonical
+    // card and the live boundary were already committed.
+    std::fs::remove_file(home.path().join("receipts/notice-turn-B.ack")).unwrap();
+    assert!(persist(app.handle(), &state, home.path(), &receipt, Some(7)).await);
+
+    let items = crate::utils::queue::load_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["type"], "agent_completed");
+    assert_eq!(items[0]["agent_name"], "Claude fixture");
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0],
+        serde_json::json!({ "session_id": receipt.wardian_session_id })
+    );
+    assert_eq!(events[1]["inbox_item"], items[0]);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let snapshot = watch.lock().unwrap().snapshot_since(None, None).unwrap();
+            let completed = snapshot
+                .events
+                .iter()
+                .filter(|event| event.kind == "turn_completed")
+                .count();
+            if completed > 0 {
+                assert_eq!(completed, 1);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("shared turn boundary visible to Watch");
+}
+
+#[tokio::test]
+async fn replay_preserves_legacy_acknowledgements_and_dismissed_cards() {
+    use tauri::Listener;
+
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (mut launch, mut receipt) = fixture();
+    let (app, agent) = test_app(&receipt);
+    let state = app.state::<AppState>();
+    let config = {
+        let mut config = agent.config.lock().unwrap();
+        config.resume_session = Some(receipt.provider_session_id.clone());
+        config.clone()
+    };
+    state
+        .agents
+        .lock()
+        .await
+        .insert(receipt.wardian_session_id.clone(), agent);
+    std::fs::create_dir(home.path().join("receipts")).unwrap();
+    let legacy = serde_json::json!({
+        "id": receipt.legacy_item_id(), "type": "agent_turn_ended", "read": true, "dismissed": true,
+        "turn_outcome": "unknown", "response_text": receipt.answer,
+    });
+    crate::utils::queue::save_items(std::slice::from_ref(&legacy)).unwrap();
+    assert!(persist(app.handle(), &state, home.path(), &receipt, None).await);
+    assert_eq!(
+        crate::utils::queue::load_items(),
+        std::slice::from_ref(&legacy)
+    );
+    assert!(turn_completion::active_completion(
+        std::slice::from_ref(&legacy),
+        legacy["id"].as_str().unwrap()
+    )
+    .is_none());
+
+    receipt.turn_id = "already-acknowledged".into();
+    write_json(
+        &home.path().join("receipts/notice-already-acknowledged.ack"),
+        &serde_json::json!({ "id": receipt.legacy_item_id() }),
+    )
+    .unwrap();
+    assert!(persist(app.handle(), &state, home.path(), &receipt, None).await);
+    assert_eq!(crate::utils::queue::load_items(), [legacy]);
+
+    let live_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = live_events.clone();
+    app.listen("agent-turn-completed", move |_| {
+        listener.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    receipt.turn_id = "pending-at-startup".into();
+    let launch_root = root(&config.session_id).unwrap();
+    let write_admission = |launch: &Launch, receipt: &Receipt| {
+        let dir = launch_root.join(&launch.launch_id);
+        std::fs::create_dir_all(dir.join("receipts")).unwrap();
+        write_json(&dir.join("launch.json"), launch).unwrap();
+        write_json(
+            &dir.join(format!("admitted-{}.json", receipt.turn_id)),
+            receipt,
+        )
+        .unwrap();
+    };
+    write_admission(&launch, &receipt);
+    let dirs = replay_launch_dirs(&config.session_id);
+    let pending_id = receipt.evidence_id();
+    launch.launch_id = "live-after-startup".into();
+    receipt.launch_id = launch.launch_id.clone();
+    write_admission(&launch, &receipt);
+    replay_pending(app.handle(), &config, dirs).await;
+    let restored = crate::utils::queue::load_items();
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0]["type"], "agent_completed");
+    assert_eq!(restored[0]["evidence_id"], pending_id);
+    assert_eq!(live_events.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]

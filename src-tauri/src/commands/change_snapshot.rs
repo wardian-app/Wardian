@@ -525,21 +525,45 @@ fn latest_turn_for_conversation(
     ))
 }
 
-/// Takes a snapshot for a turn that has just completed.
-///
-/// Runs entirely off the agent's critical path: the caller spawns this, and a
-/// failure is logged and dropped rather than surfaced. A turn that wrote nothing
-/// and ran no shell tool returns before any tree walk happens.
-pub(crate) async fn snapshot_completed_turn(state: &AppState, session_id: &str) {
-    let Some(cwd) = agent_workspace(state, session_id).await else {
-        return;
-    };
-    let Ok(Some(conversation_id)) = state
+pub(crate) struct CompletedTurnSnapshotScope {
+    cwd: String,
+    conversation_id: String,
+}
+
+/// Resolves where a completed turn belongs. A caller holding the runtime
+/// lifecycle lock can capture this scope before the agent is replaced.
+pub(crate) async fn completed_turn_snapshot_scope(
+    state: &AppState,
+    session_id: &str,
+) -> Option<CompletedTurnSnapshotScope> {
+    let cwd = agent_workspace(state, session_id).await?;
+    let conversation_id = state
         .conversation_archive
         .active_conversation_id(session_id)
-    else {
-        return;
-    };
+        .ok()??;
+    Some(CompletedTurnSnapshotScope {
+        cwd,
+        conversation_id,
+    })
+}
+
+/// Takes a snapshot for a turn that has just completed.
+pub(crate) async fn snapshot_completed_turn(state: &AppState, session_id: &str) {
+    if let Some(scope) = completed_turn_snapshot_scope(state, session_id).await {
+        snapshot_completed_turn_in_scope(state, session_id, scope).await;
+    }
+}
+
+/// Reads the captured conversation off the completion path. A turn that
+/// wrote nothing and ran no shell tool returns before any tree walk happens.
+pub(crate) async fn snapshot_completed_turn_in_scope(
+    state: &AppState,
+    session_id: &str,
+    CompletedTurnSnapshotScope {
+        cwd,
+        conversation_id,
+    }: CompletedTurnSnapshotScope,
+) {
     let Some((turn_index, written, tools_used)) =
         latest_turn_for_conversation(&state.conversation_archive, session_id, &conversation_id)
     else {
