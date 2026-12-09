@@ -102,6 +102,7 @@ test("native spawn generates class-based names and normalizes workspace records"
   await waitForAppShell(session.driver, 20000);
 
   const spawnedAgents = [];
+  const expectedNames = ["Coder-alpha", "Coder-bravo", "Coder-charlie"];
   for (const [index, folder] of variants.entries()) {
     const agent = await spawnOffMockAgent(session.driver, {
       sessionId: `e2e-generated-name-${RUN_ID}-${index}`,
@@ -111,7 +112,7 @@ test("native spawn generates class-based names and normalizes workspace records"
     });
 
     spawnedAgents.push(agent);
-    assert.equal(agent.session_name, `Coder-${index + 1}`);
+    assert.equal(agent.session_name, expectedNames[index]);
     assert.equal(agent.folder, expectedFolder);
     assert.equal(agent.folder.includes("\\"), false);
   }

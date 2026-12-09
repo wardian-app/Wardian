@@ -11,7 +11,7 @@ use crate::providers::transcript::{
     bind_mock_watch_message, bind_pi_watch_message, extract_transcript_message,
     CodexWatchBindingState,
 };
-use crate::providers::ProviderFactory;
+use crate::providers::{claude_trust, ProviderFactory};
 use crate::state::{ActiveAgent, AgentWatchState, AppState};
 use crate::utils::fs::*;
 use crate::utils::logging::{log_debug, log_terminal_trace_bytes, log_terminal_trace_note};
@@ -3131,9 +3131,20 @@ async fn spawn_agent_inner(
         )?),
         None => None,
     };
-    if let Some(hook) = claude_hook.as_ref() {
+    // Configured optional directories whose real path is exactly the configured
+    // path are granted through launch settings, which Claude applies without its
+    // interactive directory trust prompt. Every other one stays `--add-dir`.
+    let claude_optional_directories = claude_trust::optional_directories_for_launch(&config);
+    let approved_directories = claude_optional_directories
+        .as_ref()
+        .map(|directories| directories.approved.as_slice())
+        .unwrap_or_default();
+    if let Some(settings) = claude_trust::settings_with_approved_directories(
+        claude_hook.as_ref().map(|hook| hook.settings_arg.as_str()),
+        approved_directories,
+    )? {
         provider_args.push("--settings".to_string());
-        provider_args.push(hook.settings_arg.clone());
+        provider_args.push(settings);
     }
 
     let background_processes = Vec::new();
@@ -3152,7 +3163,9 @@ async fn spawn_agent_inner(
             provider.get_spawn_args(&config, is_resume)
         }
     } else {
-        provider.get_spawn_args(&config, is_resume)
+        let launch_config =
+            claude_trust::launch_config(&config, claude_optional_directories.as_ref());
+        provider.get_spawn_args(&launch_config, is_resume)
     };
     if let Some(plan) = &pi_launch_plan {
         plan.apply_args(&mut spawn_args)?;
