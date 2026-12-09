@@ -9,6 +9,7 @@ import {
   createNativeHarness,
   ensureNativeAppBuilt,
   invokeTauri,
+  invokeTauriResult,
   prepareIsolatedHome,
   startNativeSession,
   waitForAppShell,
@@ -88,9 +89,14 @@ setInterval(() => {}, 1000);
 
 async function waitForTranscript(driver, agentSessionId) {
   return await driver.wait(async () => {
-    const page = await invokeTauri(driver, "load_agent_chat_page", {
+    const result = await invokeTauriResult(driver, "load_agent_chat_page", {
       sessionId: agentSessionId,
     });
+    // The page command deliberately fails fast while the roster snapshot is
+    // locked. The existing transcript wait owns the retry and deadline.
+    if (!result.ok && result.error?.message === "chat snapshot temporarily busy") return false;
+    assert.equal(result.ok, true, `load_agent_chat_page failed: ${result.error?.message}`);
+    const page = result.value;
     assert.equal(page.session_id, agentSessionId);
     // The captured suffix is visible even when the earlier prefix remains
     // unverified under the logging policy.
