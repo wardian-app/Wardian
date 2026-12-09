@@ -421,7 +421,7 @@ async fn commit_spawn_registration(
     let expected_class = agent.agent_class.clone();
     let expected_folder = agent.folder.clone();
     let expected_resume = agent.resume_session.clone();
-    let expected_fresh = agent.fresh_provider_session_id.clone();
+    let expected_pending_pi = agent.pending_pi_session_id().map(str::to_owned);
     let saved_model = recovery_model.clone();
     let saved = tokio::task::spawn_blocking(move || {
         std::fs::read_to_string(state_path)
@@ -437,13 +437,12 @@ async fn commit_spawn_registration(
                         && config.agent_class == expected_class
                         && config.folder == expected_folder
                         && config.resume_session == expected_resume
-                        // The Codex fresh marker belongs to live capture provenance.
-                        // Both launch paths prove the saved identity through resume_session.
-                        && match &saved_model {
-                            Some(model) => config.model.as_ref() == Some(model),
-                            None if expected_provider == "codex" => true,
-                            None => config.fresh_provider_session_id == expected_fresh,
-                        }
+                        // The roster persists a pending Pi reservation. For other
+                        // launches the fresh marker belongs to live capture provenance.
+                        && config.pending_pi_session_id() == expected_pending_pi.as_deref()
+                        && saved_model
+                            .as_ref()
+                            .is_none_or(|model| config.model.as_ref() == Some(model))
                 })
             })
     })

@@ -383,7 +383,12 @@ if (!childPreflightOnly && !childIngestionOnly) {
 if (!childPreflightOnly) {
   test(
     "native telemetry ingests one genuine Codex child rollout under an off parent",
-    { timeout: 120000 },
+    {
+      timeout: 120000,
+      skip: !childIngestionOnly && process.env.WARDIAN_E2E_CODEX_CHILD_MANIFEST === undefined
+        ? "genuine Codex child rollout requires WARDIAN_E2E_CODEX_CHILD_MANIFEST"
+        : false,
+    },
     async (t) => {
     const binding = readPrivateChildBinding();
     const sourcePath = process.env.WARDIAN_E2E_CODEX_CHILD_SOURCE ?? binding.source_path;
