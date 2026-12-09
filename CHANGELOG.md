@@ -4,6 +4,21 @@ All notable changes to Wardian will be documented in this file. The format is ba
 
 Entries from `0.3.0` onward are generated automatically by release-please from Conventional Commits. Entries for `0.1.0` through `0.2.1` were backfilled from git history and are thematic summaries rather than exhaustive commit lists.
 
+## [0.6.3](https://github.com/wardian-app/Wardian/compare/v0.6.2...v0.6.3) (2026-12-09)
+
+
+### Features
+
+* **inbox:** publish standard completions for Claude turns ([#1993](https://github.com/wardian-app/Wardian/issues/1993)) ([4f73214](https://github.com/wardian-app/Wardian/commit/4f7321416c3d5b32b19d1fb266cc07ee19382db9))
+* **inbox:** title workflow items by their first agent ([#2006](https://github.com/wardian-app/Wardian/issues/2006)) ([d7578b3](https://github.com/wardian-app/Wardian/commit/d7578b339e813ae675f264abc0cedf279f6e5416))
+
+
+### Bug Fixes
+
+* **antigravity:** track queued turns from the PTY footer ([#1994](https://github.com/wardian-app/Wardian/issues/1994)) ([4d48cd7](https://github.com/wardian-app/Wardian/commit/4d48cd733113ef51925d36676015e4588d2a2339))
+* **claude:** grant configured optional directories without the trust prompt ([#1989](https://github.com/wardian-app/Wardian/issues/1989)) ([950f4ad](https://github.com/wardian-app/Wardian/commit/950f4ad64e56ae25da703a59714a9168e43ff082))
+* **spawn:** confirm durable registration from saved identity ([#1969](https://github.com/wardian-app/Wardian/issues/1969)) ([f3171e9](https://github.com/wardian-app/Wardian/commit/f3171e96ff2f2165ea39520ad1f748594e4e8152))
+
 ## [0.6.2](https://github.com/wardian-app/Wardian/compare/v0.6.1...v0.6.2) (2026-12-03)
 
 
