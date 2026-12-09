@@ -96,12 +96,16 @@ async function sendTerminalCommand(driver, command) {
   await invokeTauri(driver, "send_input_to_user_terminal", { input: `${command}\r` });
 }
 
-async function waitForTerminalText(driver, expected, timeoutMs = 20000) {
-  const normalizedExpected = expected.toLowerCase().replaceAll("\\", "/");
+function normalizeTerminalText(text) {
+  return text.replace(/\r?\n/g, "").toLowerCase().replaceAll("\\", "/");
+}
+
+async function waitForTerminalText(driver, expected, label) {
+  const normalizedExpected = normalizeTerminalText(expected);
   await driver.wait(async () => {
     const text = await terminalText(driver);
-    return text.toLowerCase().replaceAll("\\", "/").includes(normalizedExpected);
-  }, timeoutMs);
+    return normalizeTerminalText(text).includes(normalizedExpected);
+  }, 20000, `User terminal did not print ${label}`);
 }
 
 async function createOffMockAgent(driver, workspacePath) {
@@ -133,14 +137,23 @@ async function clickWatchlistAgent(driver) {
   await agentName.click();
 }
 
+const CWD_START = "CWD[";
+const CWD_END = "]CWD";
+
 function cwdCommand(shellId) {
+  // The delimiters surround shell output. The echoed command contains an
+  // expression instead of the expected path, even during a workspace jump.
   if (shellId === "cmd") {
-    return "cd";
+    return `echo "${CWD_START}%CD%${CWD_END}"`;
   }
   if (shellId === "powershell" || shellId === "pwsh") {
-    return "(Get-Location).Path";
+    return `Write-Output ('${CWD_START}' + (Get-Location).Path + '${CWD_END}')`;
   }
-  return "pwd";
+  return `printf '${CWD_START}%s${CWD_END}\\n' "$PWD"`;
+}
+
+function expectedCwd(directory) {
+  return `${CWD_START}${directory}${CWD_END}`;
 }
 
 test("standalone user terminal runs commands and jumps to selected workspace", { timeout: 180000 }, async (t) => {
@@ -178,10 +191,10 @@ test("standalone user terminal runs commands and jumps to selected workspace", {
 
   await openTerminalPanel(driver);
   await sendTerminalCommand(driver, cwdCommand(shellId));
-  await waitForTerminalText(driver, harness.isolatedHome);
+  await waitForTerminalText(driver, expectedCwd(harness.isolatedHome), "its initial directory");
 
   await sendTerminalCommand(driver, "echo wardian-terminal-smoke");
-  await waitForTerminalText(driver, "wardian-terminal-smoke");
+  await waitForTerminalText(driver, "wardian-terminal-smoke", "the smoke marker");
 
   await createOffMockAgent(driver, workspacePath);
   await driver.navigate().refresh();
@@ -190,5 +203,5 @@ test("standalone user terminal runs commands and jumps to selected workspace", {
   await openTerminalPanel(driver);
   await driver.findElement(By.css('[aria-label="Move to"]')).click();
   await sendTerminalCommand(driver, cwdCommand(shellId));
-  await waitForTerminalText(driver, workspacePath);
+  await waitForTerminalText(driver, expectedCwd(workspacePath), "the selected workspace directory");
 });
