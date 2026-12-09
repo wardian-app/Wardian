@@ -80,6 +80,9 @@ const AUDITED_SECURITY_PIN_TRANSITIONS = [
   { path: ["overrides", "dompurify"], from: "3.4.16", to: "3.4.17" },
   // GHSA-37g9-w4hg-h9qr (unbounded automatic pong responses) affects ws below 8.23.0.
   { path: ["overrides", "ws"], from: "8.21.0", to: "8.23.1" },
+  // GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j (SAFE_FOR_TEMPLATES bypasses)
+  // are fixed in DOMPurify 3.5.0.
+  { path: ["overrides", "dompurify"], from: "3.4.17", to: "3.5.1" },
   // Tauri requires the API's minor to match and updater bindings to match exactly.
   { path: ["dependencies", "@tauri-apps/api"], from: "2.11.0", to: "2.12.0" },
   {
