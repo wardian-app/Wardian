@@ -404,6 +404,14 @@ pub(crate) struct ClientAccessTokenIssue {
     pub(crate) gateway_identity_fingerprint: String,
     pub(crate) challenge_expires_at_ms: i64,
     pub(crate) last_used_at: String,
+    #[cfg(test)]
+    pub(crate) runtime_insertion_pause: Option<RuntimeInsertionPause>,
+}
+
+#[cfg(test)]
+pub(crate) struct RuntimeInsertionPause {
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 pub(crate) async fn issue_client_access_token_for_active_device(
@@ -411,6 +419,8 @@ pub(crate) async fn issue_client_access_token_for_active_device(
     runtime: &Mutex<RemoteRuntimeState>,
     issue: ClientAccessTokenIssue,
 ) -> Result<(String, RemoteClientSessionRecord), String> {
+    #[cfg(test)]
+    let mut issue = issue;
     let _device_store_guard = device_store_lock.lock_owned().await;
     let expected_device_id = issue.device_id.clone();
     let expected_origin = issue.client_origin.clone();
@@ -439,6 +449,14 @@ pub(crate) async fn issue_client_access_token_for_active_device(
         .map_err(|error| error.message)?;
     drop(store);
 
+    #[cfg(test)]
+    if let Some(pause) = issue.runtime_insertion_pause.take() {
+        pause
+            .reached
+            .send(())
+            .expect("test waits for insertion boundary");
+        pause.resume.await.expect("test releases insertion pause");
+    }
     let mut runtime = runtime.lock().await;
     let issued_at_ms = chrono::Utc::now().timestamp_millis();
     if issued_at_ms >= issue.challenge_expires_at_ms {
@@ -1584,7 +1602,9 @@ mod tests {
 
         let device_store_lock = Arc::new(Mutex::new(()));
         let runtime = Arc::new(Mutex::new(RemoteRuntimeState::default()));
-        let runtime_guard = runtime.lock().await;
+        let watchdog = std::time::Duration::from_secs(5);
+        let (reached, insertion_reached) = tokio::sync::oneshot::channel();
+        let (resume_insertion, resume) = tokio::sync::oneshot::channel();
         let issue = ClientAccessTokenIssue {
             device_id: "client-device".to_string(),
             client_origin: "https://client.example".to_string(),
@@ -1592,6 +1612,7 @@ mod tests {
             gateway_identity_fingerprint: "server-fp".to_string(),
             challenge_expires_at_ms: chrono::Utc::now().timestamp_millis() + 60_000,
             last_used_at: "2026-10-30T12:00:00Z".to_string(),
+            runtime_insertion_pause: Some(RuntimeInsertionPause { reached, resume }),
         };
         let issue_lock = device_store_lock.clone();
         let issue_runtime = runtime.clone();
@@ -1599,18 +1620,18 @@ mod tests {
             issue_client_access_token_for_active_device(issue_lock, &issue_runtime, issue).await
         });
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let store = crate::remote::storage::load_device_store_at(temp.path())
-                    .expect("load device store while issuance is paused");
-                if store.devices[0].last_used_at.as_deref() == Some("2026-10-30T12:00:00Z") {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("issuance reaches runtime insertion while holding transition gate");
+        tokio::time::timeout(watchdog, insertion_reached)
+            .await
+            .expect("issuance pause did not settle")
+            .expect("issuance reaches runtime insertion");
+        assert!(
+            device_store_lock.try_lock().is_err(),
+            "issuance holds the transition gate while it waits to insert the token"
+        );
+        assert!(
+            runtime.try_lock().is_ok(),
+            "issuance reaches the pause before locking runtime state"
+        );
 
         let (revoke_started, revoke_started_rx) = tokio::sync::oneshot::channel();
         let revoke_lock = device_store_lock.clone();
@@ -1625,15 +1646,26 @@ mod tests {
             )
             .await
         });
-        revoke_started_rx.await.expect("revocation task started");
-        drop(runtime_guard);
-
-        let (access_token, issued_session) = issuance
+        tokio::time::timeout(watchdog, revoke_started_rx)
             .await
+            .expect("revocation task did not reach its queue point")
+            .expect("revocation task started");
+        assert!(
+            runtime.try_lock().is_ok(),
+            "revocation leaves runtime state available while it waits for the transition gate"
+        );
+        resume_insertion
+            .send(())
+            .expect("issuance waits at insertion boundary");
+
+        let (issued, revoked) =
+            tokio::time::timeout(watchdog, async { tokio::join!(issuance, revocation) })
+                .await
+                .expect("issuance and revocation settle after releasing the pause");
+        let (access_token, issued_session) = issued
             .expect("issuance task")
             .expect("issuance completes before queued revocation");
-        revocation
-            .await
+        revoked
             .expect("revocation task")
             .expect("revocation publishes");
 
@@ -1667,6 +1699,7 @@ mod tests {
                 gateway_identity_fingerprint: "server-fp".to_string(),
                 challenge_expires_at_ms: chrono::Utc::now().timestamp_millis() + 60_000,
                 last_used_at: "2026-10-30T12:02:00Z".to_string(),
+                runtime_insertion_pause: None,
             },
         )
         .await
@@ -1719,6 +1752,7 @@ mod tests {
             gateway_identity_fingerprint: "server-fp".to_string(),
             challenge_expires_at_ms,
             last_used_at: "2026-05-21T00:00:00Z".to_string(),
+            runtime_insertion_pause: None,
         };
         let grants = vec![RemoteReadGrant::AgentsRead, RemoteReadGrant::ChatRead];
         let mut runtime = RemoteRuntimeState::default();
