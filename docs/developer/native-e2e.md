@@ -155,6 +155,12 @@ You can also target a specific file:
 npm run test:e2e:native:fast -- e2e-native/tests/opencode-native.test.mjs
 ```
 
+### Windows titlebar drag
+
+`titlebar-drag-native.test.mjs` needs an interactive Windows desktop. The
+system drag uses the Windows cursor, so the fixture checks that the isolated
+app owns the foreground and the drag point before it sends mouse input.
+
 ### Remote client TLS fixture
 
 `remote-client-tls-fixture.test.mjs` is in the CI tier. It checks the scoped
