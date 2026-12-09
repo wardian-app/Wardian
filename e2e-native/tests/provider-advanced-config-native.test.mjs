@@ -1,6 +1,7 @@
 // @tier nightly — Runs on the nightly schedule; too slow or too broad for every pull request.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -43,7 +44,9 @@ const headless =
   (provider === "codex" && argv.includes("exec")) ||
   (provider === "antigravity" && argv.includes("--print")) ||
   (provider === "opencode" && argv[0] === "run");
-const phase = headless ? "headless" : "interactive";
+const phase = provider === "codex" && argv[0] === "app-server"
+  ? "server"
+  : headless ? "headless" : "interactive";
 const captureDir = process.env.WARDIAN_PROVIDER_ARGV_DIR;
 fs.mkdirSync(captureDir, { recursive: true });
 const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_.-]/g, "_");
@@ -52,7 +55,10 @@ const temporaryPath = capturePath + ".tmp";
 fs.writeFileSync(temporaryPath, JSON.stringify({ provider, phase, session_id: sessionId, argv }), "utf8");
 fs.renameSync(temporaryPath, capturePath);
 
-if (headless) {
+if (phase === "server") {
+  // This shim records launch configuration only. It cannot host a shared session.
+  process.exitCode = 17;
+} else if (headless) {
   let output;
   if (provider === "codex") {
     output =
@@ -179,12 +185,8 @@ function assertProviderArgs(testCase, phase, argv) {
       assertFlag(argv, "--profile", "native-profile");
       assertFlag(argv, "--search");
       assertNoFlag(argv, "--dangerously-bypass-approvals-and-sandbox");
-      if (phase === "headless") {
-        assertFlag(argv, "--skip-git-repo-check");
-        assertFlag(argv, "--ephemeral");
-      } else {
-        assertNoFlag(argv, "--ephemeral");
-      }
+      assertFlag(argv, "--skip-git-repo-check");
+      assertFlag(argv, "--ephemeral");
       break;
     case "codex-bypass":
       assertFlag(argv, "--dangerously-bypass-approvals-and-sandbox");
@@ -192,6 +194,7 @@ function assertProviderArgs(testCase, phase, argv) {
       assertNoFlag(argv, "--ask-for-approval");
       break;
     case "antigravity":
+      assertFlag(argv, "--conversation", testCase.resumeSession);
       assertFlag(argv, "--sandbox");
       assertFlag(argv, "--dangerously-skip-permissions");
       assertFlag(argv, "--mode", "plan");
@@ -203,6 +206,7 @@ function assertProviderArgs(testCase, phase, argv) {
       }
       break;
     case "opencode":
+      assertFlag(argv, "--session", testCase.resumeSession);
       assertFlag(argv, "--agent", "build");
       assertFlag(argv, "--auto");
       break;
@@ -282,6 +286,7 @@ function providerCases(harness) {
     {
       id: "antigravity",
       provider: "antigravity",
+      resumeSession: randomUUID(),
       providerConfig: {
         type: "antigravity",
         sandbox: true,
@@ -294,6 +299,7 @@ function providerCases(harness) {
     {
       id: "opencode",
       provider: "opencode",
+      resumeSession: "ses_native_argv_capture",
       debug: true,
       providerConfig: {
         type: "opencode",
@@ -310,7 +316,7 @@ async function spawnOffAgent(driver, harness, testCase) {
       sessionName: `NativeArgv-${testCase.id}-${runId}`,
       agentClass: "TestClass",
       folder: harness.repoRoot,
-      resumeSession: null,
+      resumeSession: testCase.resumeSession ?? null,
       isOff: true,
       configOverride: {
         provider: testCase.provider,
@@ -335,11 +341,15 @@ test("per-agent advanced config reaches off-agent automation and interactive pro
 
   prepareIsolatedHome(harness);
   const { binDir, captureDir } = seedProviderShims(harness);
+  const codexHome = path.join(harness.isolatedHome, "codex-home");
+  mkdirSync(codexHome);
   const previousPath = process.env.PATH;
   const previousPathExt = process.env.PATHEXT;
   const previousCaptureDir = process.env.WARDIAN_PROVIDER_ARGV_DIR;
+  const previousCodexHome = process.env.CODEX_HOME;
   process.env.PATH = [binDir, previousPath].filter(Boolean).join(path.delimiter);
   process.env.WARDIAN_PROVIDER_ARGV_DIR = captureDir;
+  process.env.CODEX_HOME = codexHome;
   if (process.platform === "win32") {
     process.env.PATHEXT = ".CMD;.EXE;.BAT";
   }
@@ -357,25 +367,18 @@ test("per-agent advanced config reaches off-agent automation and interactive pro
     else process.env.PATHEXT = previousPathExt;
     if (previousCaptureDir === undefined) delete process.env.WARDIAN_PROVIDER_ARGV_DIR;
     else process.env.WARDIAN_PROVIDER_ARGV_DIR = previousCaptureDir;
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
   }
 
-  const spawnedSessionIds = [];
-  t.after(async () => {
-    for (const sessionId of spawnedSessionIds) {
-      try {
-        await invokeTauri(session.driver, "kill_agent", { sessionId });
-      } catch {
-        // The recorder may have already exited after a failed assertion.
-      }
-    }
-    await session.close();
-  });
+  // The recorders capture argv and never finish provider startup. The native
+  // supervisor owns their processes and closes them with the app.
+  t.after(() => session.close());
 
   await waitForAppShell(session.driver, 20000);
 
   for (const testCase of providerCases(harness)) {
     const agent = await spawnOffAgent(session.driver, harness, testCase);
-    spawnedSessionIds.push(agent.session_id);
 
     const listed = await invokeTauri(session.driver, "list_agents");
     const persisted = listed.find((entry) => entry.session_id === agent.session_id);
@@ -411,6 +414,25 @@ test("per-agent advanced config reaches off-agent automation and interactive pro
       assert.ok(!["failed", "cancelled"].includes(run.state.status), "Off-agent argv automation failed");
       return run.state.status === "completed";
     }, 30_000, "Off-agent argv run did not finish before interactive coverage", 200);
+    if (testCase.id === "codex-policy") {
+      await assert.rejects(
+        invokeTauri(session.driver, "resume_agent", { sessionId: agent.session_id }),
+        /shared Codex does not yet support profile\/custom launch arguments/,
+      );
+      continue;
+    }
+    if (testCase.id === "codex-bypass") {
+      await assert.rejects(
+        invokeTauri(session.driver, "resume_agent", { sessionId: agent.session_id }),
+        /captured Codex daemon is no longer alive/,
+      );
+      const { argv } = await waitForCapture(captureDir, "codex", "server", agent.session_id);
+      assert.equal(argv[0], "app-server");
+      for (const setting of ['sandbox_mode="danger-full-access"', 'approval_policy="never"']) {
+        assert.ok(argv.some((value, index) => value === setting && argv[index - 1] === "-c"), setting);
+      }
+      continue;
+    }
     rmSync(capturePath(captureDir, testCase.provider, "interactive", agent.session_id), { force: true });
     await invokeTauri(session.driver, "resume_agent", { sessionId: agent.session_id });
     const interactiveCapture = await waitForCapture(
@@ -420,14 +442,12 @@ test("per-agent advanced config reaches off-agent automation and interactive pro
       agent.session_id,
     );
     assertProviderArgs(testCase, "interactive", interactiveCapture.argv);
-    await invokeTauri(session.driver, "pause_agent", { sessionId: agent.session_id });
   }
 
   const freshClaude = await spawnOffAgent(session.driver, harness, {
     id: "claude-fresh-resume",
     provider: "claude",
   });
-  spawnedSessionIds.push(freshClaude.session_id);
 
   const staleProviderSession = "stale-claude-provider-session";
   const freshClaudeConfig = (await invokeTauri(session.driver, "list_agents"))
@@ -458,5 +478,4 @@ test("per-agent advanced config reaches off-agent automation and interactive pro
     .find((entry) => entry.session_id === freshClaude.session_id);
   assert.equal(resumedFreshClaude.resume_session, freshProviderSession);
   assert.notEqual(resumedFreshClaude.resume_session, staleProviderSession);
-  await invokeTauri(session.driver, "pause_agent", { sessionId: freshClaude.session_id });
 });
