@@ -67,6 +67,8 @@ Wardian launches visible Antigravity agents with `agy --prompt-interactive ""` s
 
 **New Session** starts a fresh interactive Antigravity session without a hidden bootstrap prompt while retaining the Wardian agent, habitat, and saved history. Wardian stores the provider conversation ID after the first real user prompt updates Antigravity's workspace conversation mapping. If Wardian restarts before that first prompt, the agent starts fresh again because no provider conversation exists yet to resume.
 
+Wardian marks a turn complete when the interactive prompt returns to `? for shortcuts`. The `Press up to edit queued messages` footer indicates that the composer accepts queued input. Wardian shows Processing when Antigravity begins a queued follow-up, based on the `esc to cancel` hint or the queued footer with a working spinner.
+
 Antigravity stores runtime state under `~/.gemini/antigravity-cli`. Wardian discovers the conversation ID from the provider cache and reads `brain/<conversation-id>/.system_generated/logs/transcript.jsonl` for status, assistant transcript text, and tool activity. `wardian agent watch` uses completed `MODEL` `PLANNER_RESPONSE` transcript records as provider-adapted assistant output, planner `tool_calls` as tool-call rows, and model action records such as `RUN_COMMAND`, `VIEW_FILE`, `CODE_ACTION`, `SEARCH_WEB`, `LIST_DIRECTORY`, `GREP_SEARCH`, `READ_URL_CONTENT`, `ASK_QUESTION`, and `GENERIC` as tool-result rows.
 
 ### Debug First
