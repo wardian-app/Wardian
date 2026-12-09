@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod chat_transcript;
 mod chat_turn_membership;
 pub mod claude;
+pub mod claude_trust;
 pub mod codex;
 pub mod codex_model_selection;
 pub mod factory;

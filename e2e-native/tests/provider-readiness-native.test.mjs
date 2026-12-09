@@ -25,6 +25,7 @@ const providerCommands = {
 
 function fakeCommandName(command) {
   if (process.platform === "win32") {
+    if (command === "gemini") return "gemini.cmd";
     return `${command}.exe`;
   }
   return command;
@@ -109,6 +110,7 @@ test("native provider readiness reports user-facing provider commands from the a
     [...byProvider.keys()],
     ["claude", "codex", "gemini", "antigravity", "opencode", "pi"],
   );
+  assert.equal(byProvider.get("gemini").executable, path.join(providerBin, fakeCommandName("gemini")));
   for (const [provider, command] of Object.entries(providerCommands)) {
     const entry = byProvider.get(provider);
     assert.equal(entry.available, true, `${provider} should be available: ${JSON.stringify(entry)}`);

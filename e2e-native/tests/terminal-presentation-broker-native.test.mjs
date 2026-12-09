@@ -272,8 +272,17 @@ test(
 
     const { driver } = session;
     await waitForAppShell(driver, 20000);
-    await waitForWorkbenchReady(driver);
-    await driver.manage().window().setRect({ width: 1600, height: 900 });
+    const workbench = await waitForWorkbenchReady(driver);
+    const appWindow = driver.manage().window();
+    let workbenchSize;
+    await driver.wait(async () => {
+      await appWindow.setRect({ width: 1600, height: 900 });
+      const { width, height } = await workbench.getRect();
+      workbenchSize = { width, height };
+      // A narrow split can clip the mock's PTY markers when the terminal
+      // renderer reports its measured viewport after an explicit resize.
+      return width > 700 && height > 400;
+    }, 20_000, () => `Workbench did not reach fixture split size: ${JSON.stringify(workbenchSize)}`);
 
     const agent = await invokeTauri(driver, "spawn_agent", {
       req: {

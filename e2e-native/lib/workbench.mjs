@@ -282,17 +282,22 @@ export async function openWorkbenchSurface(
   );
   await driver.wait(until.elementIsVisible(dialog), timeoutMs);
 
-  const option = await dialog.findElement(By.css(
-    `[role="option"]${attributeSelector("surface-type", surfaceType)}`,
-  ));
+  const optionSelector = By.css(`[role="option"]${attributeSelector("surface-type", surfaceType)}`);
+  const option = await dialog.findElement(optionSelector);
   if (toSide) {
     const platform = await driver.executeScript(() => navigator.platform);
     const primaryKey = /Mac|iPhone|iPad/.test(String(platform)) ? Key.COMMAND : Key.CONTROL;
-    await driver.actions()
-      .keyDown(primaryKey)
-      .click(option)
-      .keyUp(primaryKey)
-      .perform();
+    // The palette can move while the native window settles. Use its keyboard
+    // split command once the intended option is active.
+    const search = await dialog.findElement(By.css('[role="combobox"]'));
+    await search.sendKeys(await option.getAttribute("aria-label"));
+    await driver.wait(async () => {
+      const [match] = await dialog.findElements(optionSelector);
+      const activeOptionId = await search.getAttribute("aria-activedescendant");
+      return Boolean(match && activeOptionId && activeOptionId === await match.getAttribute("id"));
+    }, timeoutMs, `Open to Side did not select ${surfaceType}`);
+    await search.sendKeys(Key.chord(primaryKey, Key.ENTER));
+    await driver.wait(until.stalenessOf(dialog), timeoutMs, "Open to Side palette did not close");
   } else {
     await option.click();
   }

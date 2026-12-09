@@ -82,21 +82,34 @@ process.stdin.resume();
   session = await startNativeSession(harness);
   const { driver } = session;
   await waitForAppShell(driver, 20_000);
-  await waitForWorkbenchReady(driver);
-  await driver.manage().window().setRect({ width: 1600, height: 900 });
+  const workbench = await waitForWorkbenchReady(driver);
+  const appWindow = driver.manage().window();
+  const requestedWindowSize = { width: 1600, height: 900 };
+  await appWindow.setRect(requestedWindowSize);
+  const terminalHost = By.css(
+    `[data-testid="agent-terminal-host"][data-terminal-session-id="${agent.session_id}"]`,
+  );
   // Restored Off sessions default to history. Select the normal Terminal view
   // before the runtime arrives; late ownership must still settle by itself.
-  const modeSwitch = await driver.wait(() => driver.findElements(By.css(
+  const switchToTerminal = By.css(
     `[data-testid="agent-session-surface"][data-resource-key="${agent.session_id}"] button[title="Switch to Terminal"]`,
-  )).then(elements => elements[0] ?? false), 20_000, "Restored Off session did not default to Chat");
-  assert.equal(await modeSwitch.isDisplayed(), true);
-  assert.equal((await driver.findElements(By.css(
-    `[data-testid="agent-terminal-host"][data-terminal-session-id="${agent.session_id}"]`,
-  ))).length, 0, "Off history must not mount a hidden terminal");
+  );
+  let workbenchSize;
+  const modeSwitch = await driver.wait(async () => {
+    const { width, height } = await workbench.getRect();
+    workbenchSize = { width, height };
+    // A maximized Windows WebView can restore to its default bounds during
+    // Set Window Rect. Confirm the fixture has room before selecting Terminal.
+    if (width <= 700 || height <= 400) {
+      await appWindow.setRect(requestedWindowSize);
+      return false;
+    }
+    const [button] = await driver.findElements(switchToTerminal);
+    return button && await button.isDisplayed() ? button : false;
+  }, 20_000, () => `Restored Off Chat was not visible at fixture size: ${JSON.stringify(workbenchSize)}`);
+  assert.equal((await driver.findElements(terminalHost)).length, 0, "Off history must not mount a hidden terminal");
   await modeSwitch.click();
-  await driver.wait(() => driver.findElements(By.css(
-    `[data-testid="agent-terminal-host"][data-terminal-session-id="${agent.session_id}"]`,
-  )).then(elements => elements.length > 0), 20_000);
+  await driver.wait(() => driver.findElements(terminalHost).then(elements => elements.length > 0), 20_000);
   const offRuntime = await driver.executeAsyncScript((sid, done) => {
     window.__TAURI_INTERNALS__.invoke("request_terminal_snapshot", {
       request: { session_id: sid },
@@ -161,9 +174,7 @@ process.stdin.resume();
   assert.ok(restored.measurement.height > 400);
   const evidenceDirectory = path.join(harness.repoRoot, "e2e", "screenshots", "terminal-launch-parity", harness.runId);
   fs.mkdirSync(evidenceDirectory, { recursive: true });
-  const terminal = await driver.findElement(By.css(
-    `[data-testid="agent-terminal-host"][data-terminal-session-id="${agent.session_id}"]`,
-  ));
+  const terminal = await driver.findElement(terminalHost);
   fs.writeFileSync(path.join(evidenceDirectory, "restored-terminal.png"), await terminal.takeScreenshot(), "base64");
   fs.writeFileSync(path.join(evidenceDirectory, "measurement.json"), JSON.stringify(restored.measurement, null, 2));
 });
