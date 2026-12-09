@@ -458,7 +458,12 @@ test(
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line));
     const linkRecord = auditRecords.find(
-      (record) => record.operation === "link" && record.outcome === "applied" && record.a === deltaId,
+      // Audit records store the canonical (sorted) pair, so match either order.
+      (record) =>
+        record.operation === "link" &&
+        record.outcome === "applied" &&
+        ((record.a === deltaId && record.b === epsilonId) ||
+          (record.a === epsilonId && record.b === deltaId)),
     );
     assert.ok(linkRecord, "audit log should contain the delta-initiated link");
     assert.equal(linkRecord.caller, `agent:${deltaId}`);
