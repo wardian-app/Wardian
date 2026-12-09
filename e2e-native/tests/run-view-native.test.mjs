@@ -159,7 +159,9 @@ test("native run commands list and read seeded automation run state", { timeout:
 
   await waitForAppShell(session.driver, 20000);
 
-  const runs = await invokeTauri(session.driver, "automation_list_runs");
+  const { runs, truncated, next_offset } = await invokeTauri(session.driver, "automation_list_runs");
+  assert.equal(truncated, false);
+  assert.equal(next_offset, null);
   assert.equal(runs.length, 1);
   assert.equal(runs[0].run_id, seeded.runId);
   assert.equal(runs[0].blueprint_id, seeded.blueprintId);
