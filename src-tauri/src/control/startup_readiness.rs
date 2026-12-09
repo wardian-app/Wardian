@@ -697,11 +697,40 @@ pub(crate) fn claude_workspace_trust_prompt_selection(output: &str) -> Option<(b
     Some((selected(no_exit), selected(yes_trust)))
 }
 
-/// Recognizes Claude Code's additional-directory trust prompt, shown at startup
-/// for an `--add-dir` path Claude does not already trust. `cleaned` is the
-/// ANSI-stripped, lowercased screen. Wardian never answers this prompt.
-fn claude_directory_trust_prompt_is_current(cleaned: &str) -> bool {
-    cleaned.contains("adding a new directory:") && cleaned.contains("yes, add it")
+/// Recognizes Claude Code's additional-directory trust dialog, shown at startup
+/// for an `--add-dir` path Claude does not already trust. Wardian never answers
+/// it. The dialog must be the current screen: the last exact header, then the
+/// No and Yes choice rows adjacent and in order, with only Claude's
+/// confirmation footer below them. A resumed transcript that quotes the dialog
+/// above a ready composer therefore cannot veto readiness.
+fn claude_directory_trust_prompt_is_current(output: &str) -> bool {
+    let cleaned = strip_ansi_controls(output);
+    let lines = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let Some(header) = lines
+        .iter()
+        .rposition(|line| line.eq_ignore_ascii_case("Adding a new directory:"))
+    else {
+        return false;
+    };
+    let rows = &lines[header + 1..];
+    let Some(no_row) = rows.iter().position(|line| {
+        let option = claude_trust_option_text(line);
+        option.eq_ignore_ascii_case("No, start without it")
+            || option.eq_ignore_ascii_case("No, exit")
+    }) else {
+        return false;
+    };
+    let Some(yes_row) = rows.get(no_row + 1) else {
+        return false;
+    };
+    claude_trust_option_text(yes_row).eq_ignore_ascii_case("Yes, add it")
+        && rows[no_row + 2..]
+            .iter()
+            .all(|line| line.to_ascii_lowercase().starts_with("enter to confirm"))
 }
 
 /// Provider startup can require an explicit account or workspace decision
@@ -713,7 +742,7 @@ pub(crate) fn provider_output_requires_startup_action(provider: &str, output: &s
         "claude" => {
             cleaned.contains("allow external claude.md file imports?")
                 || claude_workspace_trust_prompt_is_current(output)
-                || claude_directory_trust_prompt_is_current(&cleaned)
+                || claude_directory_trust_prompt_is_current(output)
         }
         "codex" => crate::delivery::codex_menu::current_screen_requires_choice(
             &strip_ansi_controls(output),
@@ -1775,7 +1804,7 @@ mod tests {
 
     #[test]
     fn claude_additional_directory_prompt_requires_startup_action() {
-        let prompt = "Adding a new directory:\n/extra/folder\nThis session hasn't worked here before.\n❯ No, exit\nYes, add it";
+        let prompt = "Adding a new directory:\n/extra/folder\nThis session hasn't worked here before.\n❯ No, start without it\n  Yes, add it\n\nEnter to confirm · Esc to exit";
         assert!(provider_output_requires_startup_action("claude", prompt));
         assert!(provider_output_requires_startup_action(
             "claude",
@@ -1784,6 +1813,20 @@ mod tests {
         assert!(!provider_output_requires_startup_action(
             "claude",
             "Claude Code\n> \n? for shortcuts"
+        ));
+        // A resumed transcript quoting the dialog above a ready composer is not
+        // the current dialog, and neither are reordered or separated choices.
+        assert!(!provider_output_requires_startup_action(
+            "claude",
+            &format!("{prompt}\nI chose Yes, add it.\n────\n❯ \n? for shortcuts")
+        ));
+        assert!(!provider_output_requires_startup_action(
+            "claude",
+            "Adding a new directory:\n/extra/folder\nYes, add it\nNo, start without it"
+        ));
+        assert!(!provider_output_requires_startup_action(
+            "claude",
+            "Adding a new directory:\n/extra/folder\nNo, start without it\nsomething else\nYes, add it"
         ));
     }
 

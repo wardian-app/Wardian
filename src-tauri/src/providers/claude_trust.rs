@@ -17,7 +17,8 @@
 //! directories and the workspace trust flow are not affected.
 
 use std::borrow::Cow;
-use std::path::{Component, Path};
+use std::ffi::OsString;
+use std::path::{Component, Path, Prefix};
 
 use wardian_core::models::AgentConfig;
 
@@ -63,26 +64,61 @@ impl UnapprovedReason {
     }
 }
 
-/// Normalise a path for exact comparison. Windows compares case-insensitively.
-fn comparison_key(path: &str) -> String {
-    let mut key = path.trim().replace('\\', "/");
-    if let Some(rest) = key.strip_prefix("//?/UNC/") {
-        key = format!("//{rest}");
-    } else if let Some(rest) = key.strip_prefix("//?/") {
-        key = rest.to_string();
-    }
-    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
-        key.pop();
-    }
-    if cfg!(windows) {
-        key = key.to_lowercase();
-    }
-    key
+/// The root of a path for comparison. Only spellings of the same root that
+/// Windows defines as equivalent compare equal: a verbatim (`\\?\`) and a plain
+/// drive or UNC prefix, and drive letters in either case. Every other prefix is
+/// compared exactly.
+#[derive(Debug, PartialEq, Eq)]
+enum RootKey {
+    None,
+    Disk(u8),
+    Unc(OsString, OsString),
+    Other(OsString),
 }
 
-/// Classify one configured optional directory.
+/// A lossless comparison key: the root plus each native path component,
+/// compared byte for byte. Names keep their case, whitespace and any character
+/// the platform allows in a name (a Unix name may contain a backslash).
+/// Separators and trailing separators carry no name, so they do not count.
+/// `None` for paths with `.` or `..`, whose meaning depends on resolution.
+fn comparison_key(path: &Path) -> Option<(RootKey, Vec<OsString>)> {
+    let mut root = RootKey::None;
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                root = match prefix.kind() {
+                    Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                        RootKey::Disk(letter.to_ascii_uppercase())
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        RootKey::Unc(server.to_os_string(), share.to_os_string())
+                    }
+                    _ => RootKey::Other(prefix.as_os_str().to_os_string()),
+                };
+            }
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name.to_os_string()),
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    Some((root, names))
+}
+
+/// Whether `real` (a resolved path) is exactly the `configured` path. Any
+/// difference, including case on a case-insensitive volume, fails closed and
+/// leaves the directory to Claude's own confirmation.
+fn is_exact_real_path(configured: &Path, real: &Path) -> bool {
+    match (comparison_key(configured), comparison_key(real)) {
+        (Some(configured), Some(real)) => configured == real,
+        _ => false,
+    }
+}
+
+/// Classify one configured optional directory. The path is used exactly as
+/// configured, without trimming.
 pub fn classify_directory(configured: &str) -> Result<(), UnapprovedReason> {
-    let path = Path::new(configured.trim());
+    let path = Path::new(configured);
     if !path.is_absolute() {
         return Err(UnapprovedReason::NotAbsolute);
     }
@@ -96,22 +132,22 @@ pub fn classify_directory(configured: &str) -> Result<(), UnapprovedReason> {
     if !real.is_dir() {
         return Err(UnapprovedReason::NotDirectory);
     }
-    if comparison_key(&real.to_string_lossy()) != comparison_key(configured) {
+    if !is_exact_real_path(path, &real) {
         return Err(UnapprovedReason::Relocated);
     }
     Ok(())
 }
 
-/// Classify every configured optional directory, preserving order.
+/// Classify every configured optional directory, preserving order. Blank
+/// entries are skipped; every other entry is classified exactly as configured.
 pub fn classify_optional_directories(directories: &[String]) -> OptionalDirectories {
     let mut result = OptionalDirectories::default();
     for directory in directories {
-        let trimmed = directory.trim();
-        if trimmed.is_empty() {
+        if directory.trim().is_empty() {
             continue;
         }
-        match classify_directory(trimmed) {
-            Ok(()) => result.approved.push(trimmed.to_string()),
+        match classify_directory(directory) {
+            Ok(()) => result.approved.push(directory.clone()),
             Err(reason) => result.needs_confirmation.push(UnapprovedDirectory {
                 path: directory.clone(),
                 reason,

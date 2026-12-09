@@ -53,8 +53,23 @@ fn exact_canonical_directory_is_approved() {
     let configured = canonical_dir(&temp, "notes");
     assert_eq!(classify_directory(&configured), Ok(()));
     let classified = classify_optional_directories(std::slice::from_ref(&configured));
-    assert_eq!(classified.approved, vec![configured]);
+    assert_eq!(classified.approved, vec![configured.clone()]);
     assert!(classified.needs_confirmation.is_empty());
+
+    // Spellings that only resemble the real path fail closed: names keep their
+    // whitespace, case and (on Unix) backslashes.
+    let padded = format!("{configured} ");
+    assert!(classify_optional_directories(&[padded]).approved.is_empty());
+    #[cfg(windows)]
+    {
+        assert_eq!(classify_directory(&format!(r"\\?\{configured}")), Ok(()));
+        assert_eq!(
+            classify_directory(&configured.to_uppercase()),
+            Err(UnapprovedReason::Relocated)
+        );
+    }
+    #[cfg(unix)]
+    assert!(!is_exact_real_path(Path::new("/a\\b"), Path::new("/a/b")));
 }
 
 #[test]
