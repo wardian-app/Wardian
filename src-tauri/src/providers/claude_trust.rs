@@ -115,6 +115,15 @@ fn is_exact_real_path(configured: &Path, real: &Path) -> bool {
     }
 }
 
+/// Whether the configured spelling contains a `.` or `..` segment anywhere.
+/// This inspects the raw text split on the platform's separators, because
+/// `Path::components` silently drops interior and trailing `.` segments.
+fn has_dot_segment(configured: &str) -> bool {
+    configured
+        .split(std::path::is_separator)
+        .any(|segment| segment == "." || segment == "..")
+}
+
 /// Classify one configured optional directory. The path is used exactly as
 /// configured, without trimming.
 pub fn classify_directory(configured: &str) -> Result<(), UnapprovedReason> {
@@ -122,10 +131,7 @@ pub fn classify_directory(configured: &str) -> Result<(), UnapprovedReason> {
     if !path.is_absolute() {
         return Err(UnapprovedReason::NotAbsolute);
     }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
+    if has_dot_segment(configured) {
         return Err(UnapprovedReason::Ambiguous);
     }
     let real = std::fs::canonicalize(path).map_err(|_| UnapprovedReason::Unresolvable)?;

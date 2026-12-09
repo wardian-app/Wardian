@@ -89,6 +89,23 @@ fn relative_ambiguous_missing_and_file_paths_need_confirmation() {
         classify_directory(&ambiguous),
         Err(UnapprovedReason::Ambiguous)
     );
+    // `Path::components` drops these `.` segments; the raw spelling must not.
+    let sep = std::path::MAIN_SEPARATOR;
+    for dotted in [format!("{base}{sep}.{sep}"), format!("{base}{sep}.")] {
+        assert_eq!(
+            classify_directory(&dotted),
+            Err(UnapprovedReason::Ambiguous),
+            "{dotted}"
+        );
+    }
+    let interior = Path::new(&base)
+        .parent()
+        .map(|parent| format!("{}{sep}.{sep}base", path_string(parent)))
+        .expect("parent");
+    assert_eq!(
+        classify_directory(&interior),
+        Err(UnapprovedReason::Ambiguous)
+    );
     assert_eq!(
         classify_directory(&missing),
         Err(UnapprovedReason::Unresolvable)
