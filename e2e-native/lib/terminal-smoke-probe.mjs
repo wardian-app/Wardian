@@ -6,6 +6,12 @@ export async function startTerminalSmokeProbe(driver) {
       if (trace.length > 200) trace.shift();
     };
     window.__terminalSmokeEvidence = () => trace;
+    const recordBounds = (type) => window.__terminalSmokeTrace({
+      type, innerWidth, innerHeight, outerWidth, outerHeight,
+      devicePixelRatio, visibility: document.visibilityState,
+    });
+    recordBounds("before-window-rect");
+    window.addEventListener("resize", () => recordBounds("window-resize"));
     for (const type of ["keydown", "mousedown", "mouseup", "click"]) {
       document.addEventListener(type, (event) => {
         const option = event.target?.closest?.('[role="option"]');
@@ -17,6 +23,13 @@ export async function startTerminalSmokeProbe(driver) {
       }, { capture: true });
     }
   });
+}
+
+export async function setObservedTerminalSmokeRect(driver) {
+  const rect = await driver.manage().window().setRect({ width: 1600, height: 900 });
+  await driver.executeScript((windowRect) => window.__terminalSmokeTrace({
+    type: "set-window-rect-returned", windowRect, innerWidth, innerHeight, outerWidth, outerHeight,
+  }), rect);
 }
 
 export async function terminalSmokeEvidence(driver, sessionId, isolatedHome) {
@@ -36,7 +49,13 @@ export async function terminalSmokeEvidence(driver, sessionId, isolatedHome) {
             cellWidth: renderer.cssCellWidth, cellHeight: renderer.cssCellHeight },
         };
       });
-    return { hosts, trace: window.__terminalSmokeEvidence?.() };
+    const groupBounds = [...document.querySelectorAll('[data-testid="workbench-group"]')].map((group) => {
+      const { width, height } = group.getBoundingClientRect();
+      return { id: group.dataset.groupId, width, height };
+    });
+    return { hosts, groupBounds, innerWidth, innerHeight, outerWidth, outerHeight,
+      palette: Boolean(document.querySelector('[role="dialog"][aria-label="Open Surface"]')),
+      trace: window.__terminalSmokeEvidence?.() };
   }, sessionId);
   const fs = await import("node:fs");
   const path = await import("node:path");

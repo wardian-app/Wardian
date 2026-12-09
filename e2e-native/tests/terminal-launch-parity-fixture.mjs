@@ -11,7 +11,7 @@ import {
 import {
   closeWorkbenchSurface, openWorkbenchSurface, waitForWorkbenchReady, workbenchSnapshot,
 } from "../lib/workbench.mjs";
-import { startTerminalSmokeProbe, terminalSmokeEvidence } from "../lib/terminal-smoke-probe.mjs";
+import { setObservedTerminalSmokeRect, startTerminalSmokeProbe, terminalSmokeEvidence } from "../lib/terminal-smoke-probe.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const COLOR_FLAGS = ["NO_COLOR", "NODE_DISABLE_COLORS", "FORCE_COLOR"];
@@ -84,8 +84,8 @@ process.stdin.resume();
   const { driver } = session;
   await waitForAppShell(driver, 20_000);
   await waitForWorkbenchReady(driver);
-  await driver.manage().window().setRect({ width: 1600, height: 900 });
   await startTerminalSmokeProbe(driver);
+  await setObservedTerminalSmokeRect(driver);
   // Restored Off sessions default to history. Select the normal Terminal view
   // before the runtime arrives; late ownership must still settle by itself.
   const modeSwitch = await driver.wait(() => driver.findElements(By.css(

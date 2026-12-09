@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import "./terminal-launch-parity-fixture.mjs";
-import { startTerminalSmokeProbe, terminalSmokeEvidence } from "../lib/terminal-smoke-probe.mjs";
+import { setObservedTerminalSmokeRect, startTerminalSmokeProbe, terminalSmokeEvidence } from "../lib/terminal-smoke-probe.mjs";
 
 import {
   createNativeHarness,
@@ -274,8 +274,8 @@ test(
     const { driver } = session;
     await waitForAppShell(driver, 20000);
     await waitForWorkbenchReady(driver);
-    await driver.manage().window().setRect({ width: 1600, height: 900 });
     await startTerminalSmokeProbe(driver);
+    await setObservedTerminalSmokeRect(driver);
 
     const agent = await invokeTauri(driver, "spawn_agent", {
       req: {
