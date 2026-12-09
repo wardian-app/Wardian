@@ -18,7 +18,7 @@ on:
       terminal_case:
         description: Native test cases to repeat
         type: choice
-        options: [both, restored, desktop]
+        options: [both, restored]
         default: both
 
 jobs:
@@ -84,14 +84,16 @@ jobs:
       - name: Reproduce terminal smoke with diagnostics
         shell: pwsh
         run: |
-          if ($env:TERMINAL_CASE -in 'restored', 'desktop') {
-            $env:NODE_OPTIONS = "--test-name-pattern=$env:TERMINAL_CASE"
+          $target = if ($env:TERMINAL_CASE -eq 'restored') {
+            'e2e-native/tests/terminal-launch-parity-fixture.mjs'
+          } else {
+            'e2e-native/tests/terminal-presentation-broker-native.test.mjs'
           }
           $failed = 0
           foreach ($round in 1..6) {
             $env:WARDIAN_E2E_NATIVE_HOME = Join-Path $env:GITHUB_WORKSPACE ".tmp\e2e-native\term-smoke-$round"
             $env:WARDIAN_HOME = $env:WARDIAN_E2E_NATIVE_HOME
-            npm run test:e2e:native:fast -- e2e-native/tests/terminal-presentation-broker-native.test.mjs
+            npm run test:e2e:native:fast -- $target
             $result = $LASTEXITCODE
             Write-Host "TERMINAL_SMOKE_DIAG batch=${{ matrix.batch }} round=$round exit=$result"
             if ($result -ne 0) { $failed++ }
