@@ -8,6 +8,7 @@ import {
   createNativeHarness,
   ensureNativeAppBuilt,
   invokeTauri,
+  launchAndWaitForMockStartup,
   prepareIsolatedHome,
   startNativeSession,
   waitForAppShell,
@@ -450,12 +451,14 @@ export async function createNativeAcceptanceFixture({
     fs.mkdirSync(folder, { recursive: true });
     return folder.split(path.sep).join("/");
   };
-  const spawnAgent = ({ sessionName, workspaceName = sessionName, isOff = false, scenario, delayMs = 0 }) => runSessionOperation(async (signal) => {
+  const spawnAgent = ({
+    sessionName, workspaceName = sessionName, isOff = false, scenario, delayMs = 0, startupTimeoutMs,
+  }) => runSessionOperation(async (signal) => {
     const session = requireSession();
     const folder = workspacePath(workspaceName);
     const configOverride = { provider: "mock" };
     if (scenario) configOverride.provider_config = { type: "mock", scenario, delay_ms: delayMs };
-    const agent = await invokeTauri(session.driver, "spawn_agent", {
+    const launch = () => invokeTauri(session.driver, "spawn_agent", {
       req: {
         sessionName,
         agentClass: "Coder",
@@ -465,6 +468,12 @@ export async function createNativeAcceptanceFixture({
         configOverride,
       },
     });
+    const agent = startupTimeoutMs === undefined
+      ? await launch()
+      : await launchAndWaitForMockStartup(owned.harness, session.driver, launch, {
+        sessionIdOf: (spawned) => spawned.session_id,
+        timeoutMs: startupTimeoutMs,
+      });
     if (signal.aborted) throw Object.assign(new Error("fixture closed while spawning a test agent"), { name: "AbortError" });
     return agent;
   });

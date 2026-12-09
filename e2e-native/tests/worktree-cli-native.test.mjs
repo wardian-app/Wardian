@@ -9,6 +9,7 @@ import {
   createNativeHarness,
   ensureNativeAppBuilt,
   freezeBuiltCliForRun,
+  launchAndWaitForMockStartup,
   prebuiltCliForRun,
   prepareIsolatedHome,
   startNativeSession,
@@ -159,14 +160,9 @@ test("CLI worktree mode enables, lists, and disables without deleting the physic
   const sessionId = spawnedAgent.session_id;
   assert.notEqual(sessionId, PROVIDER_SESSION_ID);
 
-  const enabled = runCli(cliPath, harness, [
-    "agent",
-    "worktree",
-    "enable",
-    SESSION_NAME,
-    "--name",
-    WORKTREE_NAME,
-  ]);
+  const enabled = await launchAndWaitForMockStartup(harness, session.driver, () => (
+    runCli(cliPath, harness, ["agent", "worktree", "enable", SESSION_NAME, "--name", WORKTREE_NAME])
+  ), { sessionIdOf: () => sessionId });
   assert.equal(enabled.ok, true);
   assert.equal(enabled.agent?.uuid, sessionId);
   assert.equal(enabled.agent?.name, SESSION_NAME);
