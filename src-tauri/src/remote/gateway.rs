@@ -1187,6 +1187,8 @@ async fn create_client_auth_token<R: Runtime>(
             gateway_identity_fingerprint: current_config.gateway_identity_fingerprint,
             challenge_expires_at_ms: challenge.expires_at_ms,
             last_used_at: millis_to_rfc3339(now_ms),
+            #[cfg(test)]
+            runtime_insertion_pause: None,
         },
     )
     .await
