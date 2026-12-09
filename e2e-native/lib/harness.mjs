@@ -756,6 +756,32 @@ export async function waitForAppShell(driver, timeoutMs = 15000) {
   }
 }
 
+/** Resize the native window and wait for both the browser and AppShell to lay out at that size. */
+export async function setNativeAppWindowSize(driver, size) {
+  const nativeWindow = driver.manage().window();
+  const matches = (actual) => actual && Math.abs(actual.width - size.width) <= 1
+    && Math.abs(actual.height - size.height) <= 1;
+  await nativeWindow.setRect(size);
+  let actualWindow;
+  let layout;
+  await driver.wait(async () => {
+    actualWindow = await nativeWindow.getRect();
+    if (!matches(actualWindow)) {
+      // Restoring a maximized WebView on Windows can lose the first request.
+      await nativeWindow.setRect(size);
+      return false;
+    }
+    layout = await driver.executeScript(() => {
+      const shell = document.querySelector('[data-testid="app-shell"]')?.getBoundingClientRect();
+      return {
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        shell: shell ? { width: shell.width, height: shell.height } : null,
+      };
+    });
+    return matches(layout.viewport) && matches(layout.shell);
+  }, 20_000, () => `Native app did not lay out at ${size.width}×${size.height}: ${JSON.stringify({ actualWindow, layout })}`);
+}
+
 /**
  * Invokes a Tauri command through the native WebView without converting a
  * structured backend rejection into the unhelpful string "[object Object]".

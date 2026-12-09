@@ -10,6 +10,7 @@ import {
   createNativeHarness,
   ensureNativeAppBuilt,
   prepareIsolatedHome,
+  setNativeAppWindowSize,
   startNativeSession,
   waitForAppShell,
 } from "../lib/harness.mjs";
@@ -232,7 +233,7 @@ test(
       location.reload();
     });
     await waitForAppShell(driver, 20000);
-    await driver.manage().window().setRect({ width: 1400, height: 520 });
+    await setNativeAppWindowSize(driver, { width: 1400, height: 520 });
 
     const topAgent = await invokeTauri(driver, "spawn_agent", {
       req: {
