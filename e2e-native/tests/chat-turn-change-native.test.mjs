@@ -938,6 +938,21 @@ async function measureChat(driver, sessionId, label, name, evidence, requireTerm
       } catch { /* Preserve the original command result or rejection. */ }
     }
     try { timing.page.plannedAtPage = plan.plannedAtPage ?? null; } catch { /* Diagnostic only. */ }
+    if (!["keyboard", "wheel"].includes(plan.control)) {
+      const evidence = await driver.executeScript(() => ({
+        current: window.__chatAcceptance.candidateStatus(),
+        original: window.__chatAcceptance.state.phase.body?.scopeMode,
+        phase: window.__chatAcceptance.state.phase.label,
+      }));
+      console.info("DIAG_CHAT_CONTROL", JSON.stringify({
+        reason: plan.reason, overflow: plan.overflow, latchValid: plan.latchValid,
+        composer: plan.composer, phase: evidence.phase, original: evidence.original,
+        current: evidence.current && {
+          rejection: evidence.current.firstRejectionGate, scope: evidence.current.scopeMode,
+          candidateValid: evidence.current.candidateValid, scroll: evidence.current.scroll,
+        },
+      }));
+    }
     assert.ok(["keyboard", "wheel"].includes(plan.control), "no safe owned usability control");
     const input = plan.control === "keyboard" ? plan.input : null;
     if (input) {

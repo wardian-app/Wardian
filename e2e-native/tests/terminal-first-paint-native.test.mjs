@@ -78,7 +78,28 @@ async function selectGridMode(driver) {
 }
 
 async function waitForStableRenderers(driver, presentations, expected = null) {
+  let diagnostics = null;
   return await driver.wait(async () => {
+    diagnostics = await driver.executeScript((pairs) => pairs.map(([sessionId, presentationId]) => {
+      const host = document.getElementById(`agent-card-${sessionId}`)?.querySelector('[data-testid="agent-terminal-host"]');
+      const rect = host?.getBoundingClientRect();
+      const snapshot = window.__wardianTerminalDebug?.snapshot(presentationId);
+      const renderer = snapshot?.renderer;
+      const terminal = host?.querySelector(".xterm");
+      return {
+        viewport: [innerWidth, innerHeight],
+        rect: rect && [rect.x, rect.y, rect.width, rect.height],
+        visibility: host && getComputedStyle(host).visibility,
+        viewportHit: rect && document.elementFromPoint(rect.x + 4, rect.y + 4)?.closest('[data-testid="agent-terminal-host"]') === host,
+        renderer: renderer && { instanceId: renderer.instanceId, cols: renderer.cols,
+          rows: renderer.rows, ready: renderer.ready,
+          marker: renderer.allLines?.some((line) => line.includes("first-paint-row-08")) },
+        layout: terminal ? [terminal.clientWidth, terminal.clientHeight] : null,
+        owner: snapshot?.broker?.ownerPresentationId === presentationId,
+        reported: snapshot?.lastReportedSize,
+        parsed: snapshot?.allLines?.some((line) => line.includes("first-paint-row-08")),
+      };
+    }), presentations);
     const snapshots = {};
     for (const [sessionId, presentationId] of presentations) {
       const snapshot = await readTerminalDebugSnapshot(driver, presentationId);
@@ -117,7 +138,7 @@ async function waitForStableRenderers(driver, presentations, expected = null) {
       }
     }
     return { snapshots, hostState };
-  }, 30_000, "Timed out waiting for settled terminal renderers");
+  }, 30_000, () => `Timed out waiting for settled terminal renderers DIAG_SETTLE ${JSON.stringify({ returning: Boolean(expected), diagnostics })}`);
 }
 
 test(
