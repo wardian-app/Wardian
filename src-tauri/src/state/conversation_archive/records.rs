@@ -99,7 +99,7 @@ pub(super) fn source_record_for_retry(
     let Some(archived) = archived_event else {
         return Some(source);
     };
-    if source.source_id.starts_with("src_")
+    if source.source_id == format!("src_{seq}")
         && event.kind == AgentChatEventKind::Message
         && archived.id == event.id
         && archived.session_id == event.session_id
