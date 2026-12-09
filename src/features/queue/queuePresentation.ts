@@ -62,6 +62,12 @@ export function queueItemIsAgentEvent(item: QueueItem): boolean {
   return item.type === "agent_completed" || item.type === "agent_turn_ended" || item.type === "action_needed" || item.type === "agent_update" || item.type === "approval_request";
 }
 
+/** Workflow cards use the live agent name when available and the saved name otherwise. */
+export function queueAutomationSource(item: QueueItem, currentName?: string) {
+  if (!item.automation_agent) return undefined;
+  return { title: currentName || item.automation_agent.name, subtitle: item.automation_name };
+}
+
 /**
  * Text a card shows collapsed and expanded. A completion card keeps a bounded
  * summary; expanding it shows the agent's full final answer.

@@ -2981,7 +2981,7 @@ async fn host_automation_uses_canonical_manual_claim_and_authorized_correlated_r
     agent(&state, "other", "Other").await;
     let task = state
         .interactions
-        .admit_host_automation_task("run-1288", "review", "receiver", "host work")
+        .admit_host_automation_task("run-1288", "review", "receiver", "host work", || {})
         .await
         .unwrap();
     assert_eq!(task.record.sender_session_id, None);
@@ -3057,7 +3057,7 @@ async fn host_automation_native_claim_keeps_provenance_and_atomic_reply() {
     let state = AppState::new();
     let task = state
         .interactions
-        .admit_host_automation_task("run-native", "build", "receiver", "work")
+        .admit_host_automation_task("run-native", "build", "receiver", "work", || {})
         .await
         .unwrap();
     let claim = state

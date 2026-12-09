@@ -499,6 +499,12 @@ export interface ProviderQuestion {
     questions: ProviderQuestionPrompt[];
 }
 
+/** Run-time workflow source. The saved name remains available after deletion. */
+export interface AutomationInboxAgent {
+    session_id?: string;
+    name: string;
+}
+
 export interface QueueItem {
     id: string;
     type: "action_needed" | "agent_completed" | "agent_turn_ended" | "automation_completed" | "agent_update" | "approval_request";
@@ -515,6 +521,7 @@ export interface QueueItem {
     automation_id?: string;
     automation_run_id?: string;
     automation_name?: string;
+    automation_agent?: AutomationInboxAgent | null;
     status?: "completed" | "failed";
     error?: string;
     // shared

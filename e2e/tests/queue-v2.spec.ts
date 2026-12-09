@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import path from "node:path";
 import { openSurface } from "../fixtures/workbench";
 import { makeWorkbenchDocument } from "../fixtures/workbenchIpcMock";
 
@@ -98,6 +99,8 @@ async function installQueueV2IpcMock(page: Page) {
         run_id: payload.run_instance_id,
         node: "approve-release",
         title: payload.automation_name,
+        automation_name: payload.automation_name,
+        automation_agent: payload.automation_agent,
         prompt: "Approve the release automation?",
         created_at: new Date().toISOString(),
       }] : [];
@@ -380,6 +383,48 @@ test.describe("Inbox", () => {
     await expect(page.getByText("Automation completed", { exact: true })).toBeVisible();
     await expect(page.getByText("Release automation completed successfully.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeHidden();
+  });
+
+  test("shows the first workflow agent on completed, failed and approval cards", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 770 });
+    await installQueueV2IpcMock(page);
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await openSurface(page, "inbox");
+    await page.evaluate(() => {
+      const emit = window.__WARDIAN_E2E_AUTOMATION_INBOX_UPDATE__;
+      emit?.({
+        automation_id: "atlas-build", run_instance_id: "build",
+        automation_name: "Atlas build report", status: "completed",
+        automation_agent: { session_id: "mock-session-e2e-001", name: "Former Builder" },
+        summary: "The build report is ready.",
+      });
+      emit?.({
+        automation_id: "atlas-verify", run_instance_id: "verify",
+        automation_name: "Atlas verification", status: "failed",
+        automation_agent: { session_id: "missing-verifier", name: "Release Verifier" },
+        error: "The sample checksum did not match.",
+      });
+      emit?.({
+        automation_id: "atlas-publish", run_instance_id: "publish",
+        automation_name: "Atlas publish gate", status: "awaiting_approval",
+        automation_agent: { session_id: "missing-reviewer", name: "Release Reviewer" },
+      });
+    });
+    const search = page.getByRole("searchbox", { name: "Search Inbox" });
+    await search.fill("Atlas");
+    const cards = page.getByTestId("inbox-scroll-region");
+    await expect(cards.getByText("E2E Coder", { exact: true })).toBeVisible();
+    await expect(cards.getByText("Release Verifier", { exact: true })).toBeVisible();
+    await expect(cards.getByText("Release Reviewer", { exact: true })).toBeVisible();
+    await expect(cards.getByText("Atlas build report", { exact: true })).toBeVisible();
+    await expect(cards.getByText("Atlas verification", { exact: true })).toBeVisible();
+    await expect(cards.getByText("Atlas publish gate", { exact: true })).toBeVisible();
+
+    const screenshots = process.env.WARDIAN_WORKFLOW_INBOX_SCREENSHOTS;
+    if (screenshots) {
+      await page.locator('[data-testid="surface-panel"][data-surface-type="inbox"]')
+        .screenshot({ path: path.join(screenshots, "desktop-inbox.png"), animations: "disabled" });
+    }
   });
 
   test("loads older desktop Inbox history when the user scrolls to the end", async ({ page }) => {

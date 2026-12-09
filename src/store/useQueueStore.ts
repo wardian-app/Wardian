@@ -65,6 +65,7 @@ interface QueueState {
       status: "completed" | "failed";
       error?: string;
       summary?: string;
+      automation_agent?: QueueItem["automation_agent"];
     },
     automationName?: string,
   ) => void;
@@ -225,6 +226,8 @@ interface AutomationInboxApprovalDto {
   title: string;
   prompt: string;
   created_at?: string;
+  automation_name?: string;
+  automation_agent?: QueueItem["automation_agent"];
 }
 
 interface AutomationInboxTerminalDto {
@@ -235,6 +238,7 @@ interface AutomationInboxTerminalDto {
   error?: string;
   summary?: string;
   updated_at?: string;
+  automation_agent?: QueueItem["automation_agent"];
 }
 
 async function loadAutomationApprovalItems(): Promise<QueueItem[]> {
@@ -247,7 +251,8 @@ async function loadAutomationApprovalItems(): Promise<QueueItem[]> {
       read: false,
       automation_id: approval.blueprint_id,
       automation_run_id: approval.run_id,
-      automation_name: approval.title,
+      automation_name: approval.automation_name ?? approval.title,
+      automation_agent: approval.automation_agent,
       notification_title: approval.title,
       summary: approval.prompt,
       proposed_action: "Continue this automation beyond its approval gate",
@@ -276,6 +281,7 @@ async function loadAutomationTerminalItems(): Promise<QueueItem[]> {
       automation_id: run.automation_id,
       automation_run_id: run.run_instance_id,
       automation_name: run.automation_name,
+      automation_agent: run.automation_agent,
       status: run.status,
       error: run.error,
       summary: run.summary ? boundSummary(run.summary) : undefined,
@@ -579,6 +585,7 @@ export const useQueueStore = create<QueueState>((set, get) => ({
       automation_id,
       automation_run_id: run_instance_id,
       automation_name: automationName ?? automation_id,
+      automation_agent: payload.automation_agent,
       status,
       error,
       summary: summary ? boundSummary(summary) : undefined,

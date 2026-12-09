@@ -16,6 +16,7 @@ import { parseQueueActionChoices, type QueueActionChoice } from "../features/que
 import { ProviderQuestionDetails } from "../features/queue/ProviderQuestionDetails";
 import {
   QUEUE_TONE_CLASSES,
+  queueAutomationSource,
   queueCardBodyText,
   queueItemIsAgentEvent,
   queueItemLabel,
@@ -51,7 +52,7 @@ function queueItemAccent(item: QueueItem) {
 }
 
 function QueueItemIcon({ item }: { item: QueueItem }) {
-  const Icon = queueItemIsAgentEvent(item) ? Bot : GitBranch;
+  const Icon = item.automation_agent || queueItemIsAgentEvent(item) ? Bot : GitBranch;
   const iconClass = QUEUE_TONE_CLASSES[queueItemTone(item)].icon;
 
   return (
@@ -82,7 +83,10 @@ function QueueCard({ item, onOpenAgent, onSendAgentPrompt }: QueueCardProps) {
   const isAgent = queueItemIsAgentEvent(item);
   const isActionNeeded = item.type === "action_needed";
   const isApprovalRequest = item.type === "approval_request";
-  const title = item.notification_title ?? (isAgent ? item.agent_name : item.automation_name);
+  const automationAgentId = item.automation_agent?.session_id;
+  const currentName = useAgentNameStore((state) => automationAgentId ? state.names[automationAgentId] : undefined);
+  const source = queueAutomationSource(item, currentName);
+  const title = source?.title ?? item.notification_title ?? (isAgent ? item.agent_name : item.automation_name);
   const bodyText = item.provider_question
     ? undefined
     : item.status === "failed" && item.error ? item.error : item.summary;
@@ -157,6 +161,7 @@ function QueueCard({ item, onOpenAgent, onSendAgentPrompt }: QueueCardProps) {
             <StatusBadge item={item} />
             <span className="text-[10px] text-muted-neutral shrink-0">{relativeTime(item.timestamp)}</span>
           </div>
+          {source?.subtitle && <p className="mt-0.5 break-words text-xs text-muted">{source.subtitle}</p>}
           {bodyText && (
             <div className="mt-2 space-y-2">
               <p
@@ -433,7 +438,8 @@ export function InboxView({ onOpenAgent, onSendAgentPrompt }: InboxViewProps) {
     const visibleItems: QueueItem[] = [];
     let hiddenUnread = 0;
     for (const item of items) {
-      const name = item.agent_session_id ? agentNames[item.agent_session_id] : undefined;
+      const agentId = item.automation_agent?.session_id ?? item.agent_session_id;
+      const name = agentId ? agentNames[agentId] : undefined;
       if (queueItemIsVisible(item, preferences) && queueItemMatchesSearch(item, query, name)) visibleItems.push(item);
       else if (!item.read) hiddenUnread += 1;
     }

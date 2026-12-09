@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::Emitter;
 use wardian_core::automation::Blueprint;
-use wardian_core::engine::event::{Event, EventKind};
+use wardian_core::engine::event::{Event, EventKind, InboxAgent};
 use wardian_core::engine::store::{
     append_event, read_blueprint_snapshot, read_checkpoint, read_events, write_checkpoint,
 };
@@ -51,13 +51,58 @@ pub struct AutomationInboxUpdate {
     pub automation_id: String,
     pub run_instance_id: String,
     pub automation_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_agent: Option<InboxAgent>,
     pub status: String,
     pub error: Option<String>,
     pub summary: Option<String>,
     pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_prompt: Option<String>,
 }
 
 pub const AUTOMATION_INBOX_UPDATED_EVENT: &str = "automation-inbox-updated";
+
+fn first_inbox_agent_path(run_root: &Path) -> PathBuf {
+    run_root.join("first-inbox-agent.json")
+}
+
+/// Publish the admitted agent's identity once, before invoking its runner.
+/// A resumed run keeps the first dispatch's name and stable ID.
+pub(super) fn record_first_inbox_agent(run_root: &Path, agent: &InboxAgent) -> std::io::Result<()> {
+    let path = first_inbox_agent_path(run_root);
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(run_root)?;
+    serde_json::to_writer(file.as_file_mut(), agent)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
+
+/// Project the first dispatch and the immutable launch fallback. Legacy runs
+/// may have dispatched an unrecorded agent before resuming on the new version.
+pub(crate) fn automation_inbox_source<'a>(
+    events: &'a [Event],
+    run_root: &Path,
+) -> Option<(&'a str, InboxAgent)> {
+    let Some(EventKind::RunStarted {
+        inbox_source: Some(source),
+        ..
+    }) = events.first().map(|event| &event.kind)
+    else {
+        return None;
+    };
+    let agent = std::fs::File::open(first_inbox_agent_path(run_root))
+        .ok()
+        .and_then(|file| serde_json::from_reader(file).ok())
+        .unwrap_or_else(|| source.agent.clone());
+    Some((&source.workflow_name, agent))
+}
 
 pub fn automation_inbox_update_with_name(
     automation_name: &str,
@@ -82,16 +127,40 @@ pub fn automation_inbox_update_with_name(
         _ => None,
     });
     let updated_at = events.last().map(|event| event.ts.clone());
+    let (automation_name, automation_agent) = automation_inbox_source(&events, run_root)
+        .map_or((automation_name, None), |(name, agent)| (name, Some(agent)));
+    let approval_prompt = match events.last().map(|event| &event.kind) {
+        Some(EventKind::AwaitingApproval { node }) if status == "awaiting_approval" => {
+            read_blueprint_snapshot(run_root)
+                .ok()
+                .flatten()
+                .and_then(|blueprint| {
+                    blueprint
+                        .find_node(node)
+                        .map(|node| automation_approval_prompt(node).to_string())
+                })
+        }
+        _ => None,
+    };
 
     Some(AutomationInboxUpdate {
         automation_id: state.blueprint_id,
         run_instance_id: state.run_id,
         automation_name: automation_name.to_string(),
+        automation_agent,
         status: status.to_string(),
         error,
         summary,
         updated_at,
+        approval_prompt,
     })
+}
+
+pub(crate) fn automation_approval_prompt(node: &wardian_core::automation::Node) -> &str {
+    node.fields
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("Approve this automation step?")
 }
 
 pub fn emit_automation_inbox_update(
@@ -290,7 +359,7 @@ pub fn live_executor_with_catalog_and_assignments(
 /// Construct a host executor only with durable run provenance.
 pub fn live_executor_with_catalog_assignments_and_app(
     app: tauri::AppHandle,
-    run_state: &RunState,
+    (run_state, run_root): (&RunState, &Path),
     workspace: PathBuf,
     default_provider: String,
     bindings: HashMap<String, String>,
@@ -307,7 +376,7 @@ pub fn live_executor_with_catalog_assignments_and_app(
         agent_catalog,
     )
     .with_notification_app(app)
-    .with_run_state(run_state)
+    .with_run_state(run_state, run_root)
 }
 
 fn invocation_path(run_root: &Path) -> PathBuf {
@@ -559,8 +628,15 @@ pub fn prepare_new_run_with_assignments_and_memory_principal(
         InvokerAttribution::default(),
         memory_principal,
     )?;
-    Engine::initialize_with_id(blueprint, run_id.to_string(), input, run_root)
-        .map_err(|err| err.to_string())
+    initialize_inbox_run(
+        blueprint,
+        run_id,
+        run_root,
+        bindings,
+        assignments,
+        default_provider,
+        input,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,8 +659,15 @@ pub fn prepare_new_scheduled_run_with_assignments(
         assignments,
         Some(schedule_id.to_string()),
     )?;
-    Engine::initialize_with_id(blueprint, run_id.to_string(), input, run_root)
-        .map_err(|err| err.to_string())
+    initialize_inbox_run(
+        blueprint,
+        run_id,
+        run_root,
+        bindings,
+        assignments,
+        default_provider,
+        input,
+    )
 }
 
 /// Everything a listener-invoked run needs to initialize, grouped so the
@@ -617,12 +700,71 @@ pub fn prepare_new_listener_run(
         InvokerAttribution::listener(setup.listener_id),
         None,
     )?;
-    Engine::initialize_with_id(
+    initialize_inbox_run(
         setup.blueprint,
-        setup.run_id.to_string(),
-        input,
+        setup.run_id,
         setup.run_root,
+        setup.bindings,
+        setup.assignments,
+        setup.default_provider,
+        input,
     )
+}
+
+fn initialize_inbox_run(
+    blueprint: &Blueprint,
+    run_id: &str,
+    run_root: &Path,
+    bindings: &HashMap<String, String>,
+    assignments: &AutomationAssignments,
+    default_provider: &str,
+    input: Value,
+) -> Result<RunState, String> {
+    let graph = wardian_core::engine::graph::Graph::new(blueprint);
+    let chosen_node = graph.first_agent_node();
+    Engine::initialize_with_inbox_agent(blueprint, run_id, input, run_root, |registry| {
+        chosen_node.map(|node| {
+            let raw = node
+                .fields
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let reference =
+                wardian_core::engine::interpolate::resolve(raw, registry).unwrap_or_default();
+            let role = super::assignment_role_name(&reference);
+            let (target, provider, explicit_target) = match assignments.get(&role) {
+                Some(AutomationRoleAssignment::Agent { agent_id, .. }) => {
+                    (Some(agent_id.as_str()), default_provider, true)
+                }
+                Some(AutomationRoleAssignment::TemporaryProvider { provider, .. }) => {
+                    (None, provider.as_str(), false)
+                }
+                None => match bindings.get(&role) {
+                    Some(target)
+                        if wardian_core::automation::assignment::is_known_provider(target) =>
+                    {
+                        (None, target.as_str(), false)
+                    }
+                    Some(target) => (Some(target.as_str()), default_provider, true),
+                    None => (Some(reference.as_str()), default_provider, false),
+                },
+            };
+            let config = target.and_then(crate::manager::persisted_agent_config);
+            let session_id = config
+                .as_ref()
+                .map(|config| config.session_id.clone())
+                .or_else(|| target.filter(|_| explicit_target).map(str::to_owned));
+            let label = if role.trim().is_empty() {
+                node.name.as_deref().unwrap_or(provider)
+            } else {
+                role.as_str()
+            };
+            InboxAgent {
+                session_id,
+                name: super::inbox_agent_name(config.as_ref(), label),
+            }
+        })
+    })
     .map_err(|err| err.to_string())
 }
 
@@ -682,7 +824,7 @@ pub async fn drive_started_run_with_catalog_assignments_and_memory_principal(
     let exec = if let Some(app) = app {
         live_executor_with_catalog_assignments_and_app(
             app,
-            &state,
+            (&state, &run_root),
             workspace,
             default_provider,
             bindings,
@@ -697,8 +839,8 @@ pub async fn drive_started_run_with_catalog_assignments_and_memory_principal(
             assignments,
             agent_catalog,
         )
-    }
-    .with_run_state(&state);
+        .with_run_state(&state, &run_root)
+    };
     let exec = match memory_principal {
         Some(agent_id) => exec.with_memory_principal(agent_id),
         None => exec,
@@ -868,6 +1010,327 @@ edges:
         let update = automation_inbox_update_with_name(&blueprint.name, &run_root).unwrap();
         assert_eq!(update.status, "failed");
         assert_eq!(update.error.as_deref(), Some("approval rejected"));
+    }
+
+    #[tokio::test]
+    async fn automation_inbox_prefers_the_first_dispatched_agent_over_the_blueprint_fallback() {
+        use crate::automation::runner::{FakeAgentRunner, FakeLiveAgentRunner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set_async(dir.path(), &mock_script_path()).await;
+        let blueprint = wardian_core::automation::parse::parse_str(
+            r#"---
+schema: 2
+id: release
+name: Release checklist
+nodes:
+  - id: followup
+    type: task
+    fields: { agent: "role:publisher", prompt: Publish the checklist }
+  - id: trigger
+    type: manual_trigger
+  - id: choose
+    type: branch
+    fields: { condition: trigger.output.review }
+  - id: standard
+    type: task
+    fields: { agent: "role:planner", prompt: Draft the checklist }
+  - id: review
+    type: task
+    fields: { agent: "{{trigger.output.agent}}", prompt: "Review {{trigger.output.subject}}" }
+  - id: approve
+    type: approval
+    fields: { prompt: Approve this checklist? }
+edges:
+  - { from: trigger, to: choose }
+  - { from: choose, from_port: on_false, to: standard }
+  - { from: choose, from_port: on_true, to: review }
+  - { from: review, to: approve }
+  - { from: approve, to: followup }
+---
+"#,
+        )
+        .unwrap();
+        let configs = [
+            AgentConfig {
+                session_id: "planner-id".into(),
+                session_name: "Release Planner".into(),
+                ..Default::default()
+            },
+            AgentConfig {
+                session_id: "reviewer-id".into(),
+                session_name: "Release Reviewer".into(),
+                ..Default::default()
+            },
+            AgentConfig {
+                session_id: "publisher-id".into(),
+                session_name: "Release Publisher".into(),
+                ..Default::default()
+            },
+        ];
+        let settings = dir.path().join("settings");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(
+            settings.join("state.json"),
+            serde_json::to_vec(&configs).unwrap(),
+        )
+        .unwrap();
+        let assignments = HashMap::from([
+            (
+                "planner".into(),
+                AutomationRoleAssignment::Agent {
+                    agent_id: "planner-id".into(),
+                    conversation: AgentConversationMode::Current,
+                    busy_policy: BusyPolicy::Fail,
+                },
+            ),
+            (
+                "reviewer".into(),
+                AutomationRoleAssignment::Agent {
+                    agent_id: "reviewer-id".into(),
+                    conversation: AgentConversationMode::Current,
+                    busy_policy: BusyPolicy::Fail,
+                },
+            ),
+            (
+                "publisher".into(),
+                AutomationRoleAssignment::Agent {
+                    agent_id: "publisher-id".into(),
+                    conversation: AgentConversationMode::Current,
+                    busy_policy: BusyPolicy::Fail,
+                },
+            ),
+        ]);
+        let bindings = HashMap::new();
+        let input = serde_json::json!({"review": true, "agent": "role:reviewer", "subject": "the checklist"});
+        let early_failure = dir.path().join("early-failure");
+        initialize_inbox_run(
+            &blueprint,
+            "early",
+            &early_failure,
+            &bindings,
+            &assignments,
+            "mock",
+            input.clone(),
+        )
+        .unwrap();
+        mark_run_failed(&early_failure, "preflight failed").unwrap();
+        let failed = automation_inbox_update_with_name(&blueprint.name, &early_failure).unwrap();
+        let planner = Some(InboxAgent {
+            session_id: Some("planner-id".into()),
+            name: "Release Planner".into(),
+        });
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.automation_agent, planner);
+
+        let run_root = dir.path().join("run");
+        let state = initialize_inbox_run(
+            &blueprint,
+            "run",
+            &run_root,
+            &bindings,
+            &assignments,
+            "mock",
+            input.clone(),
+        )
+        .unwrap();
+        let catalog: HashMap<_, _> = configs
+            .iter()
+            .map(|config| {
+                let binding =
+                    agent_binding_from_config(config, dir.path(), "mock", true, true).unwrap();
+                (binding.session_id.clone(), binding)
+            })
+            .collect();
+        let runner = Arc::new(FakeLiveAgentRunner::new());
+        let exec = LiveStepExecutor::new_with_assignments_and_live_runner(
+            Arc::new(FakeAgentRunner::new()),
+            Some(runner.clone()),
+            dir.path().into(),
+            "mock".into(),
+            bindings.clone(),
+            assignments.clone(),
+            catalog.clone(),
+        )
+        .with_run_state(&state, &run_root);
+        let parked = Engine::drive_from_state(&blueprint, state, &run_root, &exec)
+            .await
+            .unwrap();
+        assert_eq!(parked.status, RunStatus::AwaitingApproval);
+        let approval = automation_inbox_update_with_name(&blueprint.name, &run_root).unwrap();
+        let expected = Some(InboxAgent {
+            session_id: Some("reviewer-id".into()),
+            name: "Release Reviewer".into(),
+        });
+        assert_eq!(approval.automation_agent, expected);
+        assert_eq!(
+            approval.approval_prompt.as_deref(),
+            Some("Approve this checklist?")
+        );
+
+        Engine::grant_approval(&blueprint, &run_root, "approve", "operator", None, &exec)
+            .await
+            .unwrap();
+        let completed = automation_inbox_update_with_name("renamed-or-missing", &run_root).unwrap();
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.automation_name, "Release checklist");
+        assert_eq!(completed.automation_agent, expected);
+        assert_eq!(runner.calls(), vec!["reviewer-id", "publisher-id"]);
+
+        let mut busy_agents = catalog.clone();
+        busy_agents.get_mut("reviewer-id").unwrap().is_input_ready = false;
+        for (policy, status) in [
+            (BusyPolicy::Fail, "failed"),
+            (BusyPolicy::Skip, "completed"),
+        ] {
+            let mut assignments = assignments.clone();
+            assignments.insert(
+                "reviewer".into(),
+                AutomationRoleAssignment::Agent {
+                    agent_id: "reviewer-id".into(),
+                    conversation: AgentConversationMode::Current,
+                    busy_policy: policy,
+                },
+            );
+            let run_root = dir.path().join(status);
+            let state = initialize_inbox_run(
+                &blueprint,
+                status,
+                &run_root,
+                &bindings,
+                &assignments,
+                "mock",
+                input.clone(),
+            )
+            .unwrap();
+            let runner = Arc::new(FakeLiveAgentRunner::new());
+            let exec = LiveStepExecutor::new_with_assignments_and_live_runner(
+                Arc::new(FakeAgentRunner::new()),
+                Some(runner.clone()),
+                dir.path().into(),
+                "mock".into(),
+                bindings.clone(),
+                assignments,
+                busy_agents.clone(),
+            )
+            .with_run_state(&state, &run_root);
+            Engine::drive_from_state(&blueprint, state, &run_root, &exec)
+                .await
+                .unwrap();
+            let update = automation_inbox_update_with_name(&blueprint.name, &run_root).unwrap();
+            assert_eq!(update.status, status);
+            assert_eq!(update.automation_agent, planner);
+            assert!(runner.calls().is_empty());
+            assert!(!first_inbox_agent_path(&run_root).exists());
+        }
+
+        let oversized = dir.path().join("rejected");
+        let mut oversized_input = input;
+        oversized_input["subject"] = serde_json::json!("x".repeat(64 * 1024));
+        let state = initialize_inbox_run(
+            &blueprint,
+            "rejected",
+            &oversized,
+            &bindings,
+            &assignments,
+            "mock",
+            oversized_input,
+        )
+        .unwrap();
+        let interactions = crate::state::AppState::new().interactions.clone();
+        let runner = Arc::new(FakeLiveAgentRunner::new().with_mailbox(interactions));
+        let exec = LiveStepExecutor::new_with_assignments_and_live_runner(
+            Arc::new(FakeAgentRunner::new()),
+            Some(runner.clone()),
+            dir.path().into(),
+            "mock".into(),
+            bindings.clone(),
+            assignments.clone(),
+            catalog,
+        )
+        .with_run_state(&state, &oversized);
+        Engine::drive_from_state(&blueprint, state, &oversized, &exec)
+            .await
+            .unwrap();
+        let update = automation_inbox_update_with_name(&blueprint.name, &oversized).unwrap();
+        assert_eq!(update.status, "failed");
+        assert!(update.error.as_deref().unwrap().contains("at most 64 KiB"));
+        assert_eq!(update.automation_agent, planner);
+        assert!(runner.calls().is_empty());
+        assert!(!first_inbox_agent_path(&oversized).exists());
+
+        let approval_first = wardian_core::automation::parse::parse_str(
+            r#"---
+schema: 2
+id: approval-first
+name: Confirm checklist
+nodes:
+  - id: trigger
+    type: manual_trigger
+  - id: gate
+    type: approval
+    fields: { prompt: Continue? }
+  - id: review
+    type: task
+    fields: { agent: "{{trigger.output.payload}}", prompt: Review the checklist }
+edges:
+  - { from: trigger, to: gate }
+  - { from: gate, to: review }
+---
+"#,
+        )
+        .unwrap();
+        let before_dispatch = dir.path().join("approval-first");
+        let state = initialize_inbox_run(
+            &approval_first,
+            "approval-first",
+            &before_dispatch,
+            &bindings,
+            &assignments,
+            "mock",
+            serde_json::json!("role:reviewer"),
+        )
+        .unwrap();
+        Engine::drive_from_state(
+            &approval_first,
+            state,
+            &before_dispatch,
+            &wardian_core::engine::MockExecutor::new(),
+        )
+        .await
+        .unwrap();
+        let update =
+            automation_inbox_update_with_name(&approval_first.name, &before_dispatch).unwrap();
+        assert_eq!(update.status, "awaiting_approval");
+        assert_eq!(update.automation_agent, expected);
+        assert!(!first_inbox_agent_path(&before_dispatch).exists());
+    }
+
+    #[test]
+    fn automation_inbox_keeps_titles_for_workflows_without_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let blueprint = wardian_core::automation::parse::parse_str(
+            "---\nschema: 2\nid: no-agent\nname: File check\nnodes: []\nedges: []\n---\n",
+        )
+        .unwrap();
+        initialize_inbox_run(
+            &blueprint,
+            "run",
+            dir.path(),
+            &HashMap::new(),
+            &HashMap::new(),
+            "mock",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        mark_run_failed(dir.path(), "halted").unwrap();
+        let update = automation_inbox_update_with_name(&blueprint.name, dir.path()).unwrap();
+        assert!(update.automation_agent.is_none());
+        assert_eq!(update.automation_name, "File check");
+        assert!(serde_json::to_value(update)
+            .unwrap()
+            .get("automation_agent")
+            .is_none());
     }
 
     #[test]

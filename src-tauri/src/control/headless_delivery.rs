@@ -203,6 +203,7 @@ pub(super) async fn deliver_headless_message(
             cancellation_marker: None,
         },
         client_send_authority.clone(),
+        None,
     )
     .await;
 

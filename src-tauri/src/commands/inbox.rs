@@ -8,6 +8,7 @@ use wardian_core::control::{
     InboxNotificationDecision, InboxNotificationKind, InboxNotificationPayload, InteractionBodyRef,
     InteractionStatus,
 };
+use wardian_core::engine::event::{Event, EventKind, InboxAgent};
 use wardian_core::limits::{MAX_AUTOMATION_RUNS, MAX_INBOX_NOTIFICATIONS};
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,6 +43,10 @@ pub struct AutomationInboxApprovalDto {
     pub title: String,
     pub prompt: String,
     pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_agent: Option<InboxAgent>,
 }
 
 /// Terminal automation runs are durable Inbox evidence. The frontend uses this
@@ -308,44 +313,36 @@ fn list_automation_inbox_approvals_page_blocking_from_snapshot(
         else {
             continue;
         };
-        let detail = crate::commands::automation::automation_read_run(
+        let mut detail = crate::commands::automation::automation_read_run(
             blueprint_id.to_string(),
             run_id.to_string(),
         )?;
-        let Some(node) = detail
-            .get("events")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|events| {
-                events.iter().rev().find_map(|event| {
-                    (event.get("kind").and_then(serde_json::Value::as_str)
-                        == Some("awaiting_approval"))
-                    .then(|| event.get("node").and_then(serde_json::Value::as_str))
-                    .flatten()
-                })
-            })
-        else {
+        let events: Vec<Event> =
+            serde_json::from_value(detail["events"].take()).map_err(|error| error.to_string())?;
+        let Some(node) = events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::AwaitingApproval { node } => Some(node),
+            _ => None,
+        }) else {
             continue;
         };
-        let blueprint: wardian_core::automation::Blueprint = serde_json::from_value(
-            detail
-                .get("blueprint")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        )
-        .map_err(|_| "could not read automation approval blueprint".to_string())?;
+        let blueprint: wardian_core::automation::Blueprint =
+            serde_json::from_value(detail["blueprint"].take())
+                .map_err(|_| "could not read automation approval blueprint".to_string())?;
         let Some(approval_node) = blueprint
             .nodes
             .iter()
-            .find(|candidate| candidate.id == node)
+            .find(|candidate| &candidate.id == node)
         else {
             continue;
         };
-        let prompt = approval_node
-            .fields
-            .get("prompt")
+        let prompt = runs::automation_approval_prompt(approval_node).to_string();
+        let source = run
+            .get("path")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("Approve this automation step?")
-            .to_string();
+            .and_then(|path| runs::automation_inbox_source(&events, std::path::Path::new(path)));
+        let (automation_name, automation_agent) = source.map_or((None, None), |(name, agent)| {
+            (Some(name.to_string()), Some(agent))
+        });
         approvals.push(AutomationInboxApprovalDto {
             blueprint_id: blueprint_id.to_string(),
             blueprint_path: blueprint_path.to_string(),
@@ -356,6 +353,8 @@ fn list_automation_inbox_approvals_page_blocking_from_snapshot(
                 .clone()
                 .unwrap_or_else(|| format!("{} approval", blueprint.name)),
             prompt,
+            automation_name,
+            automation_agent,
             created_at: run
                 .get("updated_at")
                 .and_then(serde_json::Value::as_str)

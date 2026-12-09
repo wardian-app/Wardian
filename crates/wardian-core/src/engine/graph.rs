@@ -1,4 +1,5 @@
-use crate::automation::Blueprint;
+use crate::automation::{find_node_type, Blueprint, Node, NodeKind};
+use std::collections::HashSet;
 
 /// Precomputed adjacency over a blueprint's edges, addressed by edge index so
 /// `RunState` can track delivered/skipped edges compactly.
@@ -66,6 +67,44 @@ impl<'a> Graph<'a> {
             .filter(|nd| nd.parent.as_deref() == Some(loop_id))
             .map(|nd| nd.id.clone())
             .collect()
+    }
+
+    /// The authored first agent when no runtime route is available. Traverse
+    /// dependency waves, using blueprint order for nodes ready in the same wave.
+    pub fn first_agent_node(&self) -> Option<&Node> {
+        let mut visited = HashSet::new();
+        loop {
+            let ready: Vec<_> = self
+                .bp
+                .nodes
+                .iter()
+                .filter(|node| {
+                    !visited.contains(node.id.as_str())
+                        && self
+                            .bp
+                            .edges
+                            .iter()
+                            .filter(|edge| edge.to == node.id)
+                            .all(|edge| {
+                                visited.contains(edge.from.as_str())
+                                    && (edge.from_port != "done"
+                                        || self.bp.nodes.iter().all(|child| {
+                                            child.parent.as_deref() != Some(edge.from.as_str())
+                                                || visited.contains(child.id.as_str())
+                                        }))
+                            })
+                })
+                .collect();
+            if ready.is_empty() {
+                return None;
+            }
+            for node in ready {
+                if find_node_type(&node.r#type).is_some_and(|def| def.kind == NodeKind::Agent) {
+                    return Some(node);
+                }
+                visited.insert(node.id.as_str());
+            }
+        }
     }
 }
 

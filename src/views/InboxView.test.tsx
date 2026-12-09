@@ -4,11 +4,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { InboxView } from "./InboxView";
 import { useQueueStore } from "../store/useQueueStore";
 import { normalizeQueuePreferences } from "../features/queue/queueFilters";
-import { useAgentNameStore } from "../features/agents/useAgentNameStore";
+import { publishAgentNames, useAgentNameStore } from "../features/agents/useAgentNameStore";
 
 vi.mocked(invoke).mockResolvedValue([]);
 
 function resetStore() {
+  publishAgentNames([]);
   useQueueStore.setState({
     items: [],
     inboxNotificationsTruncated: false,
@@ -23,6 +24,30 @@ function resetStore() {
 
 describe("InboxView", () => {
   beforeEach(resetStore);
+
+  it("displays and searches the current workflow agent and falls back to the saved name after deletion", () => {
+    publishAgentNames([{ session_id: "planner", session_name: "Release Planner" }]);
+    useQueueStore.setState({ items: [{
+      id: "workflow", type: "automation_completed", timestamp: 1, read: false,
+      status: "completed", automation_name: "Deployment checklist",
+      automation_agent: { session_id: "planner", name: "Original Planner" },
+    }] });
+    render(<InboxView />);
+    const search = screen.getByRole("searchbox", { name: "Search Inbox" });
+    fireEvent.change(search, { target: { value: "deployment release" } });
+    expect(screen.getByText("Release Planner")).toBeInTheDocument();
+    expect(screen.getByText("Deployment checklist")).toBeInTheDocument();
+
+    fireEvent.change(search, { target: { value: "" } });
+    act(() => publishAgentNames([{ session_id: "planner", session_name: "Build Planner" }]));
+    expect(screen.getByText("Build Planner")).toBeInTheDocument();
+    expect(screen.queryByText("Release Planner")).not.toBeInTheDocument();
+
+    act(() => publishAgentNames([]));
+    fireEvent.change(search, { target: { value: "deployment original" } });
+    expect(screen.getByText("Original Planner")).toBeInTheDocument();
+    expect(screen.getByText("Deployment checklist")).toBeInTheDocument();
+  });
 
   it("shows empty state when no items", () => {
     render(<InboxView />);

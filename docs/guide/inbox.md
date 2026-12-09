@@ -24,6 +24,8 @@ Press `Ctrl+P` / `Cmd+P`, select a pane's **+** button, or use the empty-pane Ho
 
 Each item shows its source, agent or automation, time, and summary. Long text is collapsed by default; use **Show details** to expand it. On a completion card, **Show details** shows the agent's full answer, not only the summary.
 
+Workflow outcomes and approvals show the first agent the run used, with the workflow name below it. If the run has yet to reach an agent, Inbox uses the first agent from the workflow blueprint. If the workflow has no agent, the workflow name is the title. Renaming an agent updates its workflow cards. After deletion, the cards show the agent's saved name. Desktop alerts use the same names, and Inbox search matches both.
+
 To keep large histories responsive, desktop and mobile Inbox initially show the
 newest 20 cards and load up to 20 older cards as you scroll near the end of the
 list or select **Load older items**. This only limits what is mounted on screen;

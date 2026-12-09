@@ -9,6 +9,54 @@ test.use({
   userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
 });
 
+test("remote Inbox shows the agent and workflow on each workflow outcome", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 541 });
+  const now = Date.now();
+  await page.route("**/remote/api/**", async (route) => {
+    const endpoint = new URL(route.request().url()).pathname;
+    const payloads: Record<string, unknown> = {
+      "/remote/api/session": { csrf_nonce: "test-inbox", expires_at: "2099-05-21T08:05:00.000Z" },
+      "/remote/api/agents": { agents: [{
+        session_id: "builder", session_name: "E2E Coder", agent_class: "Coder", provider: "mock",
+        workspace: "<agent-workspace>", status: "Idle",
+      }] },
+      "/remote/api/watchlists": { watchlists: [], teams: [] },
+      "/remote/api/queue": { items: [
+        {
+          id: "publish", type: "approval_request", timestamp: now, read: false,
+          automation_name: "Atlas publish gate", automation_agent: { name: "Release Reviewer" },
+          summary: "Approve publishing the sample report?", approval_choices: ["Approve", "Reject"],
+          automation_approval: { blueprint_id: "publish", blueprint_path: "publish.md", run_id: "p1", node: "gate" },
+        },
+        {
+          id: "verify", type: "automation_completed", status: "failed", timestamp: now - 60_000, read: false,
+          automation_name: "Atlas verification", automation_agent: { name: "Release Verifier" },
+          error: "The sample checksum did not match.",
+        },
+        {
+          id: "build", type: "automation_completed", status: "completed", timestamp: now - 120_000, read: false,
+          automation_name: "Atlas build report", automation_agent: { session_id: "builder", name: "Former Builder" },
+          summary: "The build report is ready.",
+        },
+      ] },
+    };
+    await route.fulfill({ json: payloads[endpoint] ?? {} });
+  });
+  await page.routeWebSocket("**/remote/api/**", () => {});
+  await page.goto("/remote", { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "Inbox" }).click();
+  const cards = page.getByTestId("remote-inbox-scroll-region");
+  await expect(cards.getByRole("article").filter({ hasText: "Atlas build report" })).toContainText("E2E Coder");
+  await expect(cards.getByRole("article").filter({ hasText: "Atlas verification" })).toContainText("Release Verifier");
+  await expect(cards.getByRole("article").filter({ hasText: "Atlas publish gate" })).toContainText("Release Reviewer");
+  await expect(cards.getByRole("button", { name: "Approve", exact: true })).toBeVisible();
+
+  const screenshots = process.env.WARDIAN_WORKFLOW_INBOX_SCREENSHOTS;
+  if (screenshots) {
+    await page.locator("main").screenshot({ path: path.join(screenshots, "remote-inbox.png"), animations: "disabled" });
+  }
+});
+
 function remoteActionBody(body: unknown): {
   action?: string;
   target?: string;
