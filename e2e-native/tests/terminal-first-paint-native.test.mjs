@@ -10,6 +10,7 @@ import {
   createNativeHarness,
   ensureNativeAppBuilt,
   prepareIsolatedHome,
+  setNativeAppWindowSize,
   startNativeSession,
   waitForAppShell,
 } from "../lib/harness.mjs";
@@ -146,7 +147,6 @@ test(
     session = await startNativeSession(harness);
     const { driver } = session;
     await waitForAppShell(driver, 20_000);
-    await driver.manage().window().setRect({ width: 1400, height: 900 });
 
     const spawnedAgents = [];
     for (const agent of AGENTS) {
@@ -179,6 +179,8 @@ test(
         await resolveAgentTerminalPresentationId(driver, agent.sessionId),
       ]);
     }
+    // Verify the intended viewport after startup and Grid layout settle.
+    await setNativeAppWindowSize(driver, { width: 1400, height: 900 });
     const initial = await waitForStableRenderers(driver, presentations);
     const initialRenderer = Object.fromEntries(Object.entries(initial.snapshots).map(
       ([sessionId, snapshot]) => [sessionId, {
