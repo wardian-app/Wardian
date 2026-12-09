@@ -10,14 +10,37 @@ on:
     # 04:00 UTC, after the working day in the maintainer's timezone.
     - cron: "0 4 * * *"
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact candidate commit to build and test
+        required: false
+        type: string
+      files:
+        description: Comma-separated native file stems
+        required: false
+        type: string
 
 jobs:
   native-nightly:
     name: Native E2E (nightly tier)
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJSON(inputs.revision != '' && '[1]' || '[1,2]') }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Verify checkout
+        shell: pwsh
+        env:
+          EXPECTED_REVISION: ${{ inputs.revision }}
+        run: |
+          $revision = git rev-parse HEAD
+          if ($env:EXPECTED_REVISION -and $revision -cne $env:EXPECTED_REVISION) { throw 'Candidate mismatch' }
+          Write-Host "STANDALONE_NATIVE checkout=$revision"
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
@@ -60,18 +83,28 @@ jobs:
             -Value "--remote-debugging-port=0" `
             -PropertyType String `
             -Force | Out-Null
-      - name: Run nightly-tier native suite
-        run: npm run test:e2e:native:nightly
+      - name: Run isolated native cases repeatedly
+        shell: pwsh
+        run: |
+          $allowed = @('remote-client-conformance', 'titlebar-drag-native', 'worktree-cli-native')
+          $targets = if ($env:NATIVE_CASES) { $env:NATIVE_CASES.Split(',') } else { $allowed }
+          $rounds = if ($env:EXACT_CANDIDATE) { 3 } else { 2 }
+          $failures = 0
+          foreach ($round in 1..$rounds) {
+            foreach ($target in $targets) {
+              if ($target -cnotin $allowed) { throw 'Unknown native test target' }
+              $env:WARDIAN_E2E_NATIVE_HOME = Join-Path $env:GITHUB_WORKSPACE ".tmp\e2e-native\wardian-e2e-$round-$($allowed.IndexOf($target))"
+              $env:WARDIAN_HOME = $env:WARDIAN_E2E_NATIVE_HOME
+              npm run test:e2e:native:fast -- "e2e-native/tests/$target.test.mjs"
+              $result = $LASTEXITCODE
+              Write-Host "STANDALONE_NATIVE batch=${{ matrix.batch }} round=$round file=$target exit=$result"
+              if ($result -ne 0) { $failures++ }
+            }
+          }
+          if ($failures -gt 0) { throw "$failures standalone native runs failed" }
         env:
+          NATIVE_CASES: ${{ inputs.files }}
+          EXACT_CANDIDATE: ${{ inputs.revision }}
           WARDIAN_HOME: ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
           WARDIAN_E2E_NATIVE_HOME: ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
           WARDIAN_NATIVE_SESSION_START_ATTEMPTS: "3"
-      - name: Upload failure artifacts
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-nightly-results
-          if-no-files-found: warn
-          path: |
-            ${{ github.workspace }}\.tmp\e2e-native\wardian-e2e-nightly
-            e2e/screenshots/
