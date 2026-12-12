@@ -482,7 +482,15 @@ is focused on:
 The watchlist itself does not expose inline actions. Tap an agent row to open
 the detail view before sending prompts, pausing, resuming, clearing, or killing
 an agent. Use the back button or the phone/browser back gesture to return from
-agent detail to the watchlist without leaving the installed PWA.
+agent detail to the Remote tab you came from without leaving the installed PWA.
+
+Tap **Garden** to see the paired roster as a map. Agents share districts by
+team or workspace, and their colored rings show their current status. Drag to
+pan, pinch to zoom, or use the zoom and fit buttons. Tap a district's count to
+zoom in when its agents are too close together to tap individually. Tap an
+agent to open its detail and return to the same position and zoom with Back.
+The phone arranges the map from its paired roster and team membership. Manual
+placements made on desktop are local to the desktop Garden.
 
 Use the gear icon in the watchlist header to open mobile Settings. This panel
 keeps phone-local preferences such as theme, the default agent detail view, and

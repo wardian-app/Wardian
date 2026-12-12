@@ -307,6 +307,11 @@ export interface AgentFacetContext {
   worktreeId?: string;
 }
 
+export type GardenAgentFacets = Pick<AgentConfig,
+  "folder" | "git_worktree_source" | "git_worktree_folder" | "include_directories" |
+  "system_include_directories" | "agent_class" | "provider" | "model" |
+  "allowed_mcp_server_names" | "extensions">;
+
 /**
  * Facets for an agent.
  *
@@ -317,7 +322,7 @@ export interface AgentFacetContext {
  * lens semantics from `graphProjection.ts` without a separate edge pass.
  */
 export function emitAgentFacets(
-  agent: AgentConfig,
+  agent: GardenAgentFacets,
   ref: EntityRef,
   context: AgentFacetContext = {},
 ): GardenEntityFacets {

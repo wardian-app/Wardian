@@ -5,6 +5,7 @@ import { RemoteBottomNav } from "./RemoteBottomNav";
 import { RemoteWatchlistView } from "./RemoteWatchlistView";
 import { useRemoteStore } from "./useRemoteStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
+import type { RemoteGardenMemory } from "./remoteGardenProjection";
 
 const RemoteAgentDetailView = lazy(() =>
   import("./RemoteAgentDetailView").then((module) => ({ default: module.RemoteAgentDetailView }))
@@ -20,6 +21,9 @@ const RemotePairingView = lazy(() =>
 );
 const RemoteSettingsView = lazy(() =>
   import("./RemoteSettingsView").then((module) => ({ default: module.RemoteSettingsView }))
+);
+const RemoteGardenView = lazy(() =>
+  import("./RemoteGardenView").then((module) => ({ default: module.RemoteGardenView }))
 );
 
 const REMOTE_HISTORY_SETTINGS_VIEW = "settings";
@@ -61,6 +65,11 @@ export const RemoteMobileApp: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsOpenRef = useRef(false);
   const resumeRefreshInFlightRef = useRef(false);
+  const gardenMemory = useRef<RemoteGardenMemory>({});
+
+  useEffect(() => {
+    if (status !== "ready") gardenMemory.current = {};
+  }, [status]);
 
   useEffect(() => {
     settingsOpenRef.current = settingsOpen;
@@ -211,25 +220,26 @@ export const RemoteMobileApp: React.FC = () => {
         <Suspense fallback={<RemoteSurfaceFallback />}>
           <RemoteInboxView />
         </Suspense>
+      ) : activeRemoteTab === "garden" ? (
+        <Suspense fallback={<RemoteSurfaceFallback />}>
+          <RemoteGardenView memory={gardenMemory} />
+        </Suspense>
       ) : (
-        <RemotePlaceholderPanel tab={activeRemoteTab} />
+        <RemoteLibraryPlaceholder />
       )}
       <RemoteBottomNav />
     </main>
   );
 };
 
-function RemotePlaceholderPanel({ tab }: { tab: "automations" | "queue" | "garden" | "library" }) {
-  const label =
-    tab === "automations" ? "Automations" : tab === "queue" ? "Inbox" : tab === "garden" ? "Garden" : "Library";
-
+function RemoteLibraryPlaceholder() {
   return (
     <section className="flex min-h-0 flex-1 flex-col">
       <header className="shrink-0 border-b border-wardian-border bg-wardian-bg/95 px-4 py-3 backdrop-blur">
-        <h1 className="truncate text-base font-semibold text-primary">{label}</h1>
+        <h1 className="truncate text-base font-semibold text-primary">Library</h1>
       </header>
       <div className="flex flex-1 items-center justify-center px-6 text-center text-sm text-muted-neutral">
-        {label} is not available in the mobile PWA yet.
+        Library is not available in the mobile PWA yet.
       </div>
     </section>
   );
