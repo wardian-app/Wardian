@@ -27,7 +27,7 @@ export interface DistrictPopulation {
 }
 
 /** A crowded district becomes one population target, including its signal paint. */
-export function districtPopulations(agents: readonly GardenAgentUnit[], districts: ReadonlyMap<string, TerrainDistrict>, bands: ReadonlyMap<string, DistrictBand>, scale: number, membership?: ReadonlyMap<string, string>): Map<string, DistrictPopulation> {
+export function districtPopulations(agents: readonly GardenAgentUnit[], districts: ReadonlyMap<string, TerrainDistrict>, bands: ReadonlyMap<string, DistrictBand>, scale: number, membership?: ReadonlyMap<string, string>, targetSpacing = 28): Map<string, DistrictPopulation> {
   const members = new Map([...districts.keys()].map((id) => [id, [] as GardenAgentUnit[]]));
   for (const agent of agents) {
     const id = agentDistrict(agent, districts, membership);
@@ -40,16 +40,19 @@ export function districtPopulations(agents: readonly GardenAgentUnit[], district
       counts.set(status, (counts.get(status) ?? 0) + 1);
     }
     const statuses = [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([status, count]) => ({ status, label: status === "Unknown" ? "Unknown" : formatAgentStatusLabel(status), count }));
-    const clustered = bands.get(id) === "habitat" && units.some((unit, index) => units.slice(index + 1).some((other) => Math.hypot(unit.position.x - other.position.x, unit.position.y - other.position.y) * scale < 28));
+    const clustered = bands.get(id) === "habitat" && units.some((unit, index) =>
+      units.slice(index + 1).some((other) => Math.hypot(unit.position.x - other.position.x, unit.position.y - other.position.y) * scale < targetSpacing));
     return [id, { agentIds: units.map((unit) => unit.ref.id), statuses,
       summary: `${units.length} ${units.length === 1 ? "agent" : "agents"}${statuses.length ? ` · ${statuses.map((entry) => `${entry.count} ${entry.label}`).join(" · ")}` : ""}`, clustered }];
   }));
 }
 
+export const WORKSTREAM_MIN_EXTENT = 340;
+
 /** Screen extent, with a dead band to avoid flickering at a resting threshold. */
 export function districtBand(radius: number, scale: number, previous: DistrictBand = "habitat"): DistrictBand {
   const extent = radius * 2 * scale;
-  return extent >= (previous === "workstream" ? 280 : 340) ? "workstream" : "habitat";
+  return extent >= (previous === "workstream" ? 280 : WORKSTREAM_MIN_EXTENT) ? "workstream" : "habitat";
 }
 
 /** Membership supplied by the projection wins; geometry is a legacy fallback. */

@@ -804,7 +804,7 @@ describe("RemoteMobileApp", () => {
     expect(useRemoteStore.getState().activeRemoteTab).toBe("garden");
   });
 
-  it("shows bottom navigation placeholders without exposing watchlist actions", async () => {
+  it("opens the Garden from the Remote watchlist shell", async () => {
     useRemoteStore.setState({
       agents: [
         {
@@ -838,7 +838,8 @@ describe("RemoteMobileApp", () => {
     expect(screen.queryByLabelText("Prompt")).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Garden" }));
-    expect(screen.getByText("Garden is not available in the mobile PWA yet.")).toBeVisible();
+    expect(await screen.findByRole("region", { name: "Garden map" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Garden" })).toBeVisible();
   });
 
   it("does not expose a broadcast prompt from the mobile watchlist", async () => {

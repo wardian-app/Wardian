@@ -1,0 +1,188 @@
+.remote-garden {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: clip;
+  isolation: isolate;
+  background: var(--color-wardian-bg);
+}
+
+.remote-garden-viewport {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+  user-select: none;
+  overflow: clip;
+  background-image: radial-gradient(circle, var(--color-garden-grid-dot) 1px, transparent 1.6px);
+  background-size: 18px 18px;
+}
+
+.remote-garden-world {
+  position: absolute;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.remote-garden-disc,
+.remote-garden-orbit {
+  position: absolute;
+  border-radius: 50%;
+  border: 2px solid var(--color-wardian-border);
+}
+
+.remote-garden-disc {
+  background: color-mix(in srgb, var(--color-wardian-card) 84%, var(--color-garden-grid-dot));
+  box-shadow: inset 0 0 0 6px var(--color-wardian-bg);
+}
+
+.remote-garden-orbit { border-color: var(--color-garden-lattice-ring); }
+
+.remote-garden-ground {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  border: 1px solid var(--color-wardian-border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-garden-plate) 66%, transparent);
+  padding: 6px 8px;
+  color: var(--color-wardian-text-muted-neutral);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-garden-district-label,
+.remote-garden-population,
+.remote-garden-agent {
+  position: absolute;
+  transform: translate(-50%, -50%);
+}
+
+.remote-garden-district-label {
+  overflow: hidden;
+  pointer-events: none;
+  padding: 3px 8px;
+  border: 1px solid var(--color-wardian-border);
+  border-radius: 999px;
+  background: var(--color-garden-plate);
+  font-size: 11px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-garden-population,
+.remote-garden-agent {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.remote-garden-population > span,
+.remote-garden-cell {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--color-garden-plate);
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.remote-garden-cell {
+  border: 2px solid var(--garden-agent-status);
+  box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--garden-agent-status) 16%, transparent);
+}
+
+.remote-garden-agent-caption {
+  position: absolute;
+  top: 42px;
+  left: 50%;
+  width: max-content;
+  max-width: var(--garden-agent-label-width);
+  transform: translateX(-50%);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--color-garden-plate);
+  font-size: 11px;
+  font-weight: 650;
+  pointer-events: none;
+}
+
+.remote-garden-agent-caption > span,
+.remote-garden-agent-caption > small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.remote-garden-agent-leader {
+  position: absolute;
+  height: 1px;
+  background: var(--color-wardian-text-muted-neutral);
+  opacity: .4;
+  transform-origin: 0 50%;
+  pointer-events: none;
+}
+
+.remote-garden-agent-caption > small {
+  color: var(--color-wardian-text-muted-neutral);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.remote-garden-heading {
+  position: absolute;
+  inset: 0 0 auto;
+  padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 16px max(16px, env(safe-area-inset-left));
+  pointer-events: none;
+  background: linear-gradient(var(--color-wardian-bg) 54%, transparent);
+}
+
+.remote-garden-heading h1 { font-size: 20px; font-weight: 700; }
+.remote-garden-heading p { color: var(--color-wardian-text-muted-neutral); font-size: 12px; }
+
+.remote-garden-controls {
+  position: absolute;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: 12px;
+  display: flex;
+  overflow: hidden;
+  border: 1px solid var(--color-wardian-border);
+  border-radius: 12px;
+  background: var(--color-garden-plate);
+  box-shadow: var(--shadow-wardian-card);
+}
+
+.remote-garden-controls button {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  touch-action: manipulation;
+  cursor: pointer;
+}
+
+.remote-garden-controls button + button { border-inline-start: 1px solid var(--color-wardian-border); }
+.remote-garden-controls button:disabled { opacity: .38; cursor: default; }
+.remote-garden-controls svg { width: 19px; height: 19px; }
+
+.remote-garden-viewport:focus-visible,
+.remote-garden button:focus-visible {
+  outline: 2px solid var(--color-wardian-accent);
+  outline-offset: -2px;
+}
+
+.remote-garden-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--color-wardian-text-muted-neutral);
+  pointer-events: none;
+}
