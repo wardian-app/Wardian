@@ -144,7 +144,7 @@ export interface AgentDistrictContext {
  * on `watchlists/index.json` ordering would make the map machine-specific.
  */
 export function resolveAgentDistrict(
-  agent: AgentConfig,
+  agent: Pick<AgentConfig, "folder" | "git_worktree_source">,
   context: AgentDistrictContext = {},
 ): DistrictKey {
   const teamIds = [...(context.teamIds ?? [])].sort();

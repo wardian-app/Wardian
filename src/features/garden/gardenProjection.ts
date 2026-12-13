@@ -1,4 +1,4 @@
-import type { AgentGraphProjection, CommEdgeState } from "../graph/graphProjection";
+import type { AgentGraphNode, CommunicationEdge, CommEdgeState } from "../graph/graphProjection";
 import type { AgentConfig, AgentReachEntry } from "../../types";
 import type { AgentTeam } from "../../layout/watchlist/types";
 import type {
@@ -8,7 +8,7 @@ import type {
   GardenAutomationUnit,
 } from "./garden.types";
 import { agentRef, entityKey, normalizeEntityPath, automationRef } from "./entityRef";
-import { emitAgentFacets, emitAutomationFacets } from "./facets";
+import { emitAgentFacets, emitAutomationFacets, type GardenAgentFacets } from "./facets";
 import {
   buildDistrictAffinity,
   districtId,
@@ -68,13 +68,19 @@ function agentFootprint(crownLength: number): { width: number; height: number } 
   };
 }
 
+export interface GardenLayoutProjection {
+  nodes: readonly { id: string; agent: GardenAgentFacets }[];
+  commEdges: readonly Pick<CommunicationEdge, "id" | "source" | "target" | "origin" | "state">[];
+}
+
 export interface GardenProjectionInput {
-  /** Display data — labels, status, colour — plus communication edges. */
-  projection: AgentGraphProjection;
+  projection: GardenLayoutProjection;
   teams: readonly AgentTeam[];
   automations: readonly GardenAutomationInput[];
   skills?: readonly GardenSkillInput[];
   scene: GardenScene;
+  /** Keep occupied district outlines available even when they have no workspace ground. */
+  includeRootlessDistricts?: boolean;
   /** Workspace roots each agent has written under; see `useGardenReach`. */
   reach?: readonly AgentReachEntry[];
   now?: number;
@@ -254,10 +260,10 @@ export function computeGardenLayout(input: GardenProjectionInput): GardenProject
     districtByAgentId.set(node.id, district);
     const root =
       normalizeEntityPath(node.agent.git_worktree_folder) ?? normalizeEntityPath(node.agent.folder);
+    let roots = rootsByDistrict.get(district);
+    if (!roots) rootsByDistrict.set(district, roots = new Set());
     if (root) {
-      const existing = rootsByDistrict.get(district);
-      if (existing) existing.add(root);
-      else rootsByDistrict.set(district, new Set([root]));
+      roots.add(root);
       rootByUnitKey.set(entityKey(ref), root);
     }
     const crown = crowns.get(node.id) ?? [];
@@ -363,6 +369,7 @@ export function computeGardenLayout(input: GardenProjectionInput): GardenProject
 
   const territory = new Map<string, TerrainDistrict>();
   for (const [district, roots] of rootsByDistrict) {
+    if (roots.size === 0 && !input.includeRootlessDistricts) continue;
     const origin = result.districtOrigins.get(district) ?? { x: 0, y: 0 };
     let nearest = Number.POSITIVE_INFINITY;
     for (const [other, point] of origins) {
@@ -427,7 +434,7 @@ const ACTIVITY_WEIGHT: Record<CommEdgeState, number> = {
  * continuous edge recency.
  */
 export function gardenLayoutSignature(
-  projection: AgentGraphProjection,
+  projection: GardenLayoutProjection,
   teams: readonly AgentTeam[],
   automations: readonly GardenAutomationInput[],
   skills: readonly GardenSkillInput[] = [],
@@ -509,7 +516,7 @@ export function gardenLayoutSignature(
 
 /** Attach live display fields to computed positions. */
 export function buildAgentUnits(
-  projection: AgentGraphProjection,
+  projection: { nodes: readonly Pick<AgentGraphNode, "id" | "label" | "status" | "color">[] },
   positions: ReadonlyMap<string, GardenPosition>,
   crowns: ReadonlyMap<string, GardenSkillGlyph[]> = new Map(),
 ): GardenAgentUnit[] {
