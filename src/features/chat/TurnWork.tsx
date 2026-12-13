@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { ChatTranscriptRow, LegacyWorkStep, type ChatTranscriptRowProps } from "./ChatTranscriptRows";
+import { LegacyWorkStep, MessageRow, type ChatTranscriptRowProps } from "./ChatTranscriptRows";
 import { chatEventDisplayKey } from "./chatEventIdentity";
 import type { TurnWorkRow } from "./chatTurns";
 import { turnWorkAnchorKeys, turnWorkItems } from "./turnWorkRows";
@@ -25,7 +25,7 @@ export function TurnWork({ row, ...props }: Omit<ChatTranscriptRowProps, "row"> 
         const key = chatEventDisplayKey(item.event);
         return item.event.kind === "message"
           ? <div key={key} data-chat-inner-row-key={key} data-chat-anchor-key={key} className="chat-turn-narration py-0.5 text-sm text-muted">
-              <ChatTranscriptRow {...props} row={{ kind: "event", event: item.event }} />
+              <MessageRow event={item.event} linkHandling={props.linkHandling} onLoadDetail={props.detailsDisabled ? undefined : props.onLoadDetail} />
             </div>
           : <LegacyWorkStep key={key} item={item} running={running} detailsDisabled={props.detailsDisabled} onLoadDetail={props.onLoadDetail} />;
       })}</div>

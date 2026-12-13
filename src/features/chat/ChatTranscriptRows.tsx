@@ -131,7 +131,7 @@ export function ChatTranscriptRow({
   return row.kind === "work_group" ? <WorkGroupRow agentIsWorking={agentIsWorking} onLoadDetail={onLoadDetail} row={row} workExpansion={workExpansion} />
     : row.event.kind === "memory" ? <MemoryRow event={row.event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />
     : row.event.kind === "message" ? (
-    <MessageRow event={row.event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />
+    <MessageRow answer event={row.event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />
   ) : (
     <ActivityEvent
       agentIsWorking={agentIsWorking}
@@ -286,10 +286,12 @@ function MemoryRow({
 
 export function MessageRow({
   event,
+  answer = false,
   linkHandling,
   onLoadDetail,
 }: {
   event: AgentChatEvent;
+  answer?: boolean;
   linkHandling?: ChatMarkdownLinkHandling;
   onLoadDetail?: ChatDetailLoader;
 }) {
@@ -297,21 +299,24 @@ export function MessageRow({
   // A clipped preview with saved detail can still be a delivery; its full text decides.
   const inbound = role === "user" ? inboundMessage(event.text, hasChatBodyDetails(event)) : null;
   if (inbound) return <InboundMessageRow event={event} message={inbound} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
-  return <PlainMessageRow event={event} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
+  return <PlainMessageRow event={event} answer={answer && role === "assistant"} linkHandling={linkHandling} onLoadDetail={onLoadDetail} />;
 }
 
 /** A message as the operator or agent wrote it, shown in full once its clipped preview's saved text loads. */
 function PlainMessageRow({
   event,
+  answer,
   linkHandling,
   onLoadDetail,
 }: {
   event: AgentChatEvent;
+  answer: boolean;
   linkHandling?: ChatMarkdownLinkHandling;
   onLoadDetail?: ChatDetailLoader;
 }) {
   const role = event.role ?? "assistant";
-  const body = useFullMessageText(event, onLoadDetail);
+  const article = useRef<HTMLElement>(null);
+  const body = useFullMessageText(event, onLoadDetail, answer ? article : undefined);
   const preview = body.limited || (body.text === null && hasChatBodyDetails(event));
   const raw = body.text ?? event.text;
   // A paste that is the whole message shows as its own text, not Claude Code's tags.
@@ -357,6 +362,7 @@ function PlainMessageRow({
 
   return (
     <article
+      ref={article}
       aria-label={`${role} message`}
       className={`chat-row group/chat-message flex w-full flex-col ${
         isAssistant ? "min-w-0 items-start px-1 py-0.5" : "items-end"

@@ -1,11 +1,11 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type RefObject } from "react";
 import type { AgentChatDetail, AgentChatEvent } from "../../types";
 import type { ChatCopyAction } from "../grid/chatCopy";
 
 export type ChatDetailLoader = (reference: string, signal?: AbortSignal) => Promise<AgentChatDetail>;
 
-/** Remote requests message bodies explicitly. Desktop loads visible rows automatically. */
-export const ChatBodyLoading = createContext<"full" | "on-demand">("full");
+/** Desktop reads mounted messages. Remote automatically reads only answers in view. */
+export const ChatBodyLoading = createContext<"full" | "visible-answers" | "on-demand">("full");
 
 /** Upper bound on one message's text fetched to replace its clipped preview. */
 const FULL_TEXT_BYTES = 256 * 1024;
@@ -49,8 +49,9 @@ async function loadFullText(event: AgentChatEvent, load: ChatDetailLoader, signa
 type BodyRead = { text: string; limited: boolean };
 
 /** Read a clipped message in place, keeping its preview visible until the read succeeds. */
-export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoader) {
-  const automatic = useContext(ChatBodyLoading) === "full";
+export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoader, answer?: RefObject<HTMLElement | null>) {
+  const mode = useContext(ChatBodyLoading);
+  const automatic = mode === "full";
   const reference = detailReference(event);
   const { chat_source_ref: source, chat_display_physical_id: physical, chat_body_binding: binding } = event.metadata;
   // An owned binding survives reference renewal. An unbound preview only
@@ -66,6 +67,19 @@ export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoade
   const [result, setResult] = useState<{ key: string; reference: string; attempt: number; body: BodyRead | null } | null>(null);
   const current = result?.key === key ? result : null;
   const body = current?.body ?? null;
+  // A mounted transcript can contain several pages. Admit a visible answer once
+  // through the same request path as a tap, leaving failures for explicit retry.
+  const observe = mode === "visible-answers" && answer && typeof IntersectionObserver !== "undefined"
+    && key && reference && !body && !attempt;
+  useEffect(() => {
+    const element = answer?.current;
+    if (!observe || !element || !key) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setRequest({ key, attempt: 1 });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [answer, key, observe]);
   const shouldLoad = Boolean(key && reference && !body && (automatic || attempt));
   const failed = Boolean(shouldLoad && current?.reference === reference && current.attempt === attempt);
   useEffect(() => {
@@ -85,7 +99,7 @@ export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoade
     loading: shouldLoad && !failed,
     allowPreviewCopy: !automatic,
     failed,
-    canLoad: Boolean(reference && key && !body && (!shouldLoad || failed)),
+    canLoad: Boolean(reference && key && !body && !observe && (!shouldLoad || failed)),
     request: () => { if (key) setRequest({ key, attempt: attempt + 1 }); },
   };
 }

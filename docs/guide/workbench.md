@@ -210,8 +210,9 @@ visible with the existing **Retry Chat** action.
 
 Long messages replace their preview with formatted text in the same bubble.
 Desktop Chat loads the message automatically, including narration when you
-expand a turn's work. In Remote Chat, select **Load full message** to expand a
-message. A failed read keeps the preview and offers **Retry loading message**.
+expand a turn's work. Remote Chat loads assistant answers as they come into
+view. Select **Load full message** for a clipped prompt or work narration.
+A failed read keeps the preview and offers **Retry loading message**.
 Chat displays up to 256 KiB of a saved message body.
 
 Tool output retains its existing detail controls. **Show full details** opens
