@@ -1,6 +1,7 @@
 //! Ordinary telemetry collection with an injectable OS sampling boundary.
 
 use super::*;
+use crate::manager::claude::{claude_project_dirs, claude_session_log};
 
 #[cfg(test)]
 mod resource_tests;
