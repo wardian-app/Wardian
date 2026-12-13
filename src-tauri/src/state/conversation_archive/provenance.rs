@@ -502,7 +502,11 @@ fn enrich(old: &mut AgentChatEvent, current: &AgentChatEvent) -> io::Result<()> 
         {
             old.metadata["provider_phase"] = phase.clone();
         }
-        retain_provider_observation_ids(old, current);
+        // The primary event ID is already implicit. Replaying that observation
+        // alone must not add a singleton alias list to an immutable neighbour.
+        if old.id != current.id || current.metadata.get("provider_observation_ids").is_some() {
+            retain_provider_observation_ids(old, current);
+        }
     }
     let aliases: BTreeSet<String> = event_identity_ids(old)
         .into_iter()

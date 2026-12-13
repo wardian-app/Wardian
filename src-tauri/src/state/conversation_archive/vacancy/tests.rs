@@ -296,6 +296,10 @@ fn real_record_after_vacancy_fails_all_canonical_readers_and_persists_terminal_s
         .unwrap();
     assert!(stop.vacancy_rule.is_some());
     assert!(stop.reason().contains("vacancy conflict"));
+    assert!(f
+        .state
+        .authorize_vacancy(&f.context.agent_id, approved.clone())
+        .is_err());
     assert_eq!(canonical(&f), before);
     assert!(ConversationArchiveState::default()
         .archive_sequence_gap(&f.context)
@@ -388,6 +392,34 @@ fn vacancy_keeps_native_event_first_publication_recoverable() {
         7
     );
     assert!(f.state.archive_sequence_gap(&f.context).unwrap().is_none());
+
+    // An intact archive permits an exact operator retry. A loadable
+    // event-first tail alone is insufficient to clear the same stop.
+    let status = conversations::archive_capture_status_path(&f.context.agent_id).unwrap();
+    let stop = conversations::ArchiveSequenceGap {
+        conversation_id: approved.conversation_id.clone(),
+        sequence: approved.sequence,
+        provider_source_key: f.context.provider_source_key.clone(),
+        vacancy_rule: Some("committed_head".into()),
+    };
+    conversations::write_json_atomic(&status, &stop).unwrap();
+    assert!(
+        !f.state
+            .authorize_vacancy(&f.context.agent_id, approved.clone())
+            .unwrap()
+            .created
+    );
+    assert!(!status.exists());
+    let mut pending = event;
+    pending.id = "another-native".into();
+    conversations::append_jsonl_record(&f.directory.join("events.jsonl"), &pending).unwrap();
+    validate_vacancies(&f.directory, &approved.conversation_id).unwrap();
+    conversations::write_json_atomic(&status, &stop).unwrap();
+    assert!(f
+        .state
+        .authorize_vacancy(&f.context.agent_id, approved)
+        .is_err());
+    assert!(status.exists());
 }
 
 #[test]

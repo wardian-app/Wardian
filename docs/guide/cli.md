@@ -392,6 +392,35 @@ changed neighbour produces a fail-closed conflict. Preserve the files and run
 the dry run for operator review. Never truncate, renumber or repair a malformed
 ledger by hand.
 
+#### When adoption stops after a vacancy was recorded
+
+Use the updated CLI and desktop. Preserve the original approval, archive and
+job evidence. Repeat step 1 for the same conversation and sequence.
+
+- If `committed_head` fails, stop. The highest physical narrative sequence
+  must still reach the head recorded by every approval. A retired mirror
+  sequence cannot supply that proof. Older CLI builds reported zero on any
+  failed scan. The updated report shows the observed head when the ledger
+  check fails on a stable, readable snapshot. Zero can still mean unavailable.
+  Preserve the files for operator review against a known intact backup.
+  There is no supported command to lower the recorded head or recreate a
+  missing physical row. Do not append filler or repeat the import.
+- If `neighbour_hashes_match` fails, stop and preserve both neighbours and
+  their referenced events, sources and bodies. A rejected proposed rewrite
+  can also leave a stop even though the files on disk remain intact.
+- If the new dry run is eligible and every rule passes, repeat step 3 with
+  the **original vacancy authorization UUID, approval reference and exact
+  wording**. For either of these stops the desktop checks the original
+  ledger and source again under the archive lock. An exact retry returns
+  `created: false`. Verify the stop has cleared before proceeding. If any
+  check still fails, preserve the evidence and stop.
+
+A retired import stays retired. When `adoption_regrant_required` is true,
+obtain recorded approval for the same fixed provider interval and use a
+**new adoption authorization UUID** with `wardian agent adopt-archive`.
+Keep the destination, session, locator, native identity and offsets unchanged.
+Check the new job for completion. An empty pending queue can also mean retirement.
+
 ## Communication Topology & Scope
 
 Wardian maintains a communication topology that shapes which agents you see and interact with by default. Your **neighbors** are determined by the graph topology: manual edges (including team-seeded edges) or your workspace-mates (if you have no manual edges).

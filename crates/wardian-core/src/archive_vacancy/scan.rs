@@ -371,7 +371,7 @@ pub(super) enum Purpose {
 pub(super) struct Snapshot {
     root: Root,
     id: String,
-    head: u64,
+    pub(super) head: u64,
     records: BTreeMap<u64, Row>,
     pending_records: BTreeMap<u64, Row>,
     events: BTreeMap<String, Row>,

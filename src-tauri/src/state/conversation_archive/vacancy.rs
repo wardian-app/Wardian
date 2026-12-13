@@ -2,7 +2,7 @@
 use super::{agent_lock_for, conversation_dir, lock_agent_archive, ConversationArchiveState};
 use std::{fs, io};
 use wardian_core::archive_vacancy::{
-    inspect_vacancy, read_vacancies, validate_vacancies, SequenceVacancy, MAX_VACANCIES,
+    inspect_vacancy, validate_vacancies, validated_ledger, SequenceVacancy, MAX_VACANCIES,
     MAX_VACANCY_LINE_BYTES,
 };
 use wardian_core::control::{ArchiveVacancyRequest, ArchiveVacancyResponse, CONTROL_SCHEMA};
@@ -42,12 +42,31 @@ impl ConversationArchiveState {
                 "conversation_identity rule rejected the requested archive",
             ));
         }
-        validate_vacancies(&directory, &request.conversation_id)?;
-        let existing = read_vacancies(&directory, &request.conversation_id)?;
+        let existing = validated_ledger(&directory, &request.conversation_id)?;
         let prior = existing.iter().find(|record| {
             record.authorization_id == request.authorization_id
                 || record.sequence == request.sequence
         });
+        let stop =
+            wardian_core::conversations::read_archive_sequence_gap(agent_id)?.filter(|stop| {
+                stop.conversation_id == request.conversation_id && stop.sequence == request.sequence
+            });
+        // A rejected preflight can leave a terminal stop with an intact
+        // ledger. Only the identical approval (checked below) and a fresh,
+        // strict scan can clear it. Load-only tail tolerance is insufficient.
+        if let Some(stop) = stop.as_ref().filter(|stop| stop.vacancy_rule.is_some()) {
+            if prior.is_none()
+                || !matches!(
+                    stop.vacancy_rule.as_deref(),
+                    Some("committed_head" | "neighbour_hashes_match")
+                )
+                || stop.provider_source_key != manifest.provider_source_key
+                || !inspect_vacancy(&directory, &request.conversation_id, request.sequence)?
+                    .eligible
+            {
+                return Err(invalid("vacancy conflict remains unresolved; preserve the archive and run archive-vacancy --dry-run"));
+            }
+        }
         let created = if let Some(prior) = prior {
             if prior.authorization_id != request.authorization_id
                 || prior.sequence != request.sequence
@@ -124,15 +143,10 @@ impl ConversationArchiveState {
         }
         // A retired adoption stays retired. Clearing this diagnostic permits
         // the ordinary authorization path to re-grant the exact native range.
-        if let Some(stop) = wardian_core::conversations::read_archive_sequence_gap(agent_id)? {
-            if stop.conversation_id == request.conversation_id
-                && stop.sequence == request.sequence
-                && stop.vacancy_rule.is_none()
-            {
-                fs::remove_file(wardian_core::conversations::archive_capture_status_path(
-                    agent_id,
-                )?)?;
-            }
+        if stop.is_some() {
+            fs::remove_file(wardian_core::conversations::archive_capture_status_path(
+                agent_id,
+            )?)?;
         }
         self.invalidate_archive_positions(agent_id)?;
         let adoption_regrant_required = !self.has_pending_adoption(agent_id)?;

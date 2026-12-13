@@ -586,6 +586,25 @@ fn future_append_changes_audit_digest_but_keeps_existing_neighbour_proof_valid()
     assert_eq!(now.prev_record_hash, row.evidence.prev_record_hash);
     assert_eq!(now.next_record_hash, row.evidence.next_record_hash);
     assert_ne!(now.scan_digest, row.evidence.scan_digest);
+
+    // A lost physical head remains a conflict even with intact neighbours.
+    let mut later = row;
+    later.evidence = now;
+    fixture.ledger(&[later]);
+    fixture.records.pop();
+    fixture.events.pop();
+    fixture.manifest["record_count"] = json!(4);
+    fixture.turns[0]["seq_end"] = json!(5);
+    fixture.turns[0]["record_refs"]["seq_end"] = json!(5);
+    fixture.flush();
+    let report = fixture.inspect();
+    assert_eq!(report.committed_head_sequence, 5);
+    rejected(report, "committed_head");
+    error_rule(
+        validate_vacancies(fixture.path(), ID).unwrap_err(),
+        3,
+        "committed_head",
+    );
 }
 
 #[test]
