@@ -146,6 +146,38 @@ impl TranscriptNormalizationState {
         &mut self.pending_events
     }
 
+    /// A native final answer ends the wait for preceding host context. Release
+    /// it as system context without assigning a request or certifying a turn.
+    /// Old continuations can also contain the start of another pending turn.
+    pub(crate) fn release_pending_codex_finals(&mut self) -> Vec<AgentChatEvent> {
+        let Some(last_final) = self.pending_events.iter().rposition(is_codex_final_answer) else {
+            return Vec::new();
+        };
+        let end = self
+            .pending_context_indices
+            .iter()
+            .copied()
+            .find(|index| *index > last_final)
+            .unwrap_or(self.pending_events.len())
+            .min(self.pending_events.len());
+        let mut released = self.pending_events.drain(..end).collect::<Vec<_>>();
+        self.pending_context_indices.retain_mut(|index| {
+            if *index < end {
+                released[*index].role = Some(AgentChatRole::System);
+                false
+            } else {
+                *index -= end;
+                true
+            }
+        });
+        for event in &mut released {
+            if let Some(metadata) = event.metadata.as_object_mut() {
+                metadata.remove(PROVIDER_RAW_LINE_METADATA_KEY);
+            }
+        }
+        released
+    }
+
     pub(crate) fn attach_pending_row_offsets(&mut self, row_offsets: &[u64], first_sequence: u64) {
         for event in &mut self.pending_events {
             if event.metadata[PROVIDER_LOG_ROW_OFFSET_METADATA_KEY].is_number() {
@@ -161,6 +193,17 @@ impl TranscriptNormalizationState {
             }
         }
     }
+}
+
+fn is_codex_final_answer(event: &AgentChatEvent) -> bool {
+    event.provider == "codex"
+        && event.kind == AgentChatEventKind::Message
+        && event.role == Some(AgentChatRole::Assistant)
+        && matches!(
+            event.source.as_deref(),
+            Some("response_item" | "event_msg" | "item.completed")
+        )
+        && event.metadata["provider_phase"] == "final_answer"
 }
 
 fn pending_codex_context_turn_id(state: &TranscriptNormalizationState) -> Option<String> {
@@ -299,6 +342,9 @@ pub(crate) fn normalize_chat_lines_with_state(
         state.tool_request_roots.clear();
     }
     let mut events: Vec<AgentChatEvent> = Vec::new();
+    if normalized_provider == "codex" {
+        events.extend(state.release_pending_codex_finals());
+    }
 
     for line in lines {
         let sequence = state.next_sequence;
@@ -677,6 +723,13 @@ pub(crate) fn normalize_chat_lines_with_state(
             state.pending_events.push(event);
             if pending_context {
                 state.pending_context_indices.push(event_index);
+            }
+            if state
+                .pending_events
+                .last()
+                .is_some_and(is_codex_final_answer)
+            {
+                events.extend(state.release_pending_codex_finals());
             }
         } else {
             events.push(event);

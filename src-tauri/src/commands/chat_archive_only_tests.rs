@@ -575,16 +575,21 @@ async fn archive_only_chat_entry_captures_framed_codex_rows_and_receipt_without_
     );
     let root = wardian_core::paths::agent_conversations_dir(ID).unwrap();
     let agent_dir = root.parent().unwrap();
+    let turn = json!({"type":"turn_context","payload":{"turn_id":"unrooted"}});
+    let host = json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":"Host context"}],
+        "internal_chat_message_metadata_passthrough":{"turn_id":"unrooted"}
+    }});
     let response = json!({
         "type":"event_msg", "timestamp":"2026-10-04T12:00:01Z",
-        "payload":{"type":"agent_message","message":"framed native response"}
+        "payload":{"type":"agent_message","message":"framed native response","phase":"final_answer"}
     });
     writeln!(
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap(),
-        "{response}"
+        "{turn}\n{host}\n{response}"
     )
     .unwrap();
     observe_and_capture().await;
@@ -605,10 +610,12 @@ async fn archive_only_chat_entry_captures_framed_codex_rows_and_receipt_without_
     std::fs::rename(&path, saved_log).unwrap();
     let recent = read(&state, None, None, true).await;
     assert_eq!(recent.events.last().unwrap().id, receipt.chat_event_id);
-    assert!(recent
+    let answer = recent
         .events
         .iter()
-        .any(|row| row.text.as_deref() == Some("framed native response")));
+        .find(|row| row.text.as_deref() == Some("framed native response"))
+        .expect("unrooted final answer persisted by background capture");
+    assert!(answer.metadata.get("request_root_id").is_none());
     state.agents.lock().await[ID]
         .config
         .lock()
