@@ -110,6 +110,36 @@ impl ProviderLogBatch {
 }
 
 impl ProviderLogSourceProof {
+    /// Only rows decoded or physically revalidated in this pass can prove
+    /// historical ownership. Persisted coordinates alone are insufficient.
+    fn for_batch(
+        previous: Option<&ProviderLogCaptureState>,
+        next: &ProviderLogCaptureState,
+        provider: &str,
+        events: &[AgentChatEvent],
+        verified: impl Fn(u64) -> bool,
+    ) -> io::Result<Option<Self>> {
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
+        let rows = events
+            .iter()
+            .filter(|event| {
+                event.sequence.is_some_and(&verified)
+                    && event.metadata["chat_source_ref"].is_string()
+                    && (provider != "codex"
+                        || super::chat::archive_identity::requires_provider_log_row_identity(event))
+            })
+            .cloned()
+            .collect();
+        Ok(Some(Self {
+            previous: capture_fingerprint(previous)?,
+            next: capture_fingerprint(next)?,
+            rows,
+            mock_provider_session: next.normalizer.mock_provider_session().map(str::to_owned),
+        }))
+    }
+
     pub(crate) fn mock_provider_session(&self) -> Option<&str> {
         self.mock_provider_session.as_deref()
     }
@@ -382,12 +412,20 @@ fn acquire_provider_log_batch_bounded(
     }
 
     let recovered_pending_rows = match if recover_legacy_rows {
+        let floor = state
+            .disabled_spans
+            .iter()
+            .map(|span| span.end)
+            .chain(state.unknown_before_offset)
+            .filter(|end| *end <= state.committed_offset)
+            .max()
+            .unwrap_or(0);
         recover_legacy_pending_rows(
             &mut file,
             state.committed_offset,
             state.normalizer.next_sequence(),
             state.normalizer.pending_events(),
-            MAX_LEGACY_PENDING_ROW_RECOVERY_BYTES,
+            MAX_LEGACY_PENDING_ROW_RECOVERY_BYTES.min(state.committed_offset - floor),
         )?
     } else {
         Some(HashMap::new())
@@ -426,6 +464,11 @@ fn acquire_provider_log_batch_bounded(
     }
 
     if state.committed_offset == readable_extent {
+        let events = if provider == "codex" {
+            state.normalizer.release_pending_codex_finals()
+        } else {
+            Vec::new()
+        };
         state.status = if state.normalizer_has_pending_events() {
             "pending".to_string()
         } else {
@@ -436,13 +479,25 @@ fn acquire_provider_log_batch_bounded(
         } else if state.unknown_before_offset.is_none() {
             state.reason = None;
         }
+        let source_proof =
+            if emit_source_proof && !events.is_empty() && !recovered_pending_rows.is_empty() {
+                ProviderLogSourceProof::for_batch(
+                    previous.as_ref(),
+                    &state,
+                    provider,
+                    &events,
+                    |seq| recovered_pending_rows.contains_key(&seq),
+                )?
+            } else {
+                None
+            };
         return Ok(ProviderLogBatch {
-            events: Vec::new(),
+            events,
             previous,
             next: state,
             consumed_bytes: 0,
             continue_immediately: false,
-            source_proof: None,
+            source_proof,
         });
     }
 
@@ -706,31 +761,9 @@ fn acquire_provider_log_batch_bounded(
     let policy_boundary_pending = next_disabled_start(&state, readable_extent)
         .is_some_and(|start| start == state.committed_offset);
     let source_proof = if emit_source_proof && matches!(provider, "codex" | "claude" | "mock") {
-        previous
-            .as_ref()
-            .map(|previous| {
-                let rows = events
-                    .iter()
-                    .filter(|event| {
-                        event.sequence.is_some_and(|sequence| {
-                            positions.contains_key(&sequence)
-                                || recovered_pending_rows.contains_key(&sequence)
-                        }) && event.metadata["chat_source_ref"].is_string()
-                            && (provider != "codex"
-                                || super::chat::archive_identity::requires_provider_log_row_identity(
-                                    event,
-                                ))
-                    })
-                    .cloned()
-                    .collect();
-                Ok::<_, io::Error>(ProviderLogSourceProof {
-                    previous: capture_fingerprint(previous)?,
-                    next: capture_fingerprint(&state)?,
-                    rows,
-                    mock_provider_session: state.normalizer.mock_provider_session().map(str::to_owned),
-                })
-            })
-            .transpose()?
+        ProviderLogSourceProof::for_batch(previous.as_ref(), &state, provider, &events, |seq| {
+            positions.contains_key(&seq) || recovered_pending_rows.contains_key(&seq)
+        })?
     } else {
         None
     };
@@ -1050,6 +1083,7 @@ fn recover_legacy_pending_rows(
     let mut sequence = next_sequence - 1;
     let mut cursor = bytes.len();
     let mut recovered = HashMap::with_capacity(pending_rows.len());
+    let mut replay = HashMap::new();
     loop {
         if cursor == 0 || bytes[cursor - 1] != b'\n' {
             return Ok(None);
@@ -1073,9 +1107,22 @@ fn recover_legacy_pending_rows(
             if expected_raw_line
                 .as_deref()
                 .is_some_and(|expected| row != expected.as_bytes())
-                || !codex_pending_event_matches_row(expected_event, raw_line, sequence)
             {
                 return Ok(None);
+            }
+            let Some(candidate) =
+                normalize_chat_line(&expected_event.session_id, "codex", raw_line, sequence)
+            else {
+                return Ok(None);
+            };
+            if !codex_pending_event_matches_row(expected_event, &candidate) {
+                if candidate.source.as_deref() != Some("event_msg")
+                    || candidate.metadata.get("provider_turn_id").is_some()
+                    || !expected_event.metadata["provider_turn_id"].is_string()
+                {
+                    return Ok(None);
+                }
+                replay.insert(sequence, expected_event);
             }
             recovered.insert(
                 sequence,
@@ -1093,22 +1140,48 @@ fn recover_legacy_pending_rows(
         cursor = row_start;
     }
 
-    Ok((recovered.len() == pending_rows.len()).then_some(recovered))
+    // An identity-less assistant mirror inherits its turn from earlier records.
+    // Replay only a complete, bounded normalization epoch, never seed a turn
+    // from the saved event itself. Keep the single-row path for long histories.
+    if let Some(expected) = replay.values().next().copied() {
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            return Ok(None);
+        };
+        if !scan_start_is_boundary || source.lines().count() as u64 != next_sequence - 1 {
+            return Ok(None);
+        }
+        let mut state = TranscriptNormalizationState::default();
+        let mut lines = source.lines();
+        while state.next_sequence() < next_sequence && !replay.is_empty() {
+            let Ok(events) = normalize_chat_lines_with_state(
+                &expected.session_id,
+                "codex",
+                lines.by_ref().take(128),
+                &mut state,
+                false,
+                true,
+            ) else {
+                return Ok(None);
+            };
+            for candidate in events.iter().chain(state.pending_events()) {
+                if candidate
+                    .sequence
+                    .and_then(|seq| replay.remove(&seq))
+                    .is_some_and(|saved| !codex_pending_event_matches_row(saved, candidate))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok((replay.is_empty() && recovered.len() == pending_rows.len()).then_some(recovered))
 }
 
 /// Reconstruct a legacy Codex row binding from the normalized event that was
 /// persisted in continuation state. Codex deliberately drops raw JSON lines
 /// from that state, so the source row must independently reproduce its stable
 /// narrative and provider identity fields at the saved sequence.
-fn codex_pending_event_matches_row(
-    expected: &AgentChatEvent,
-    raw_line: &str,
-    sequence: u64,
-) -> bool {
-    let Some(candidate) = normalize_chat_line(&expected.session_id, "codex", raw_line, sequence)
-    else {
-        return false;
-    };
+fn codex_pending_event_matches_row(expected: &AgentChatEvent, candidate: &AgentChatEvent) -> bool {
     candidate.provider == expected.provider
         && candidate.session_id == expected.session_id
         && candidate.sequence == expected.sequence
@@ -1117,6 +1190,8 @@ fn codex_pending_event_matches_row(
         && candidate.role == expected.role
         && candidate.text == expected.text
         && candidate.turn_id == expected.turn_id
+        && (expected.metadata["provider_phase"] != "final_answer"
+            || candidate.metadata["provider_phase"] == "final_answer")
         && ["input_origin", "provider_turn_id", "provider_event_id"]
             .iter()
             .all(|key| candidate.metadata.get(*key) == expected.metadata.get(*key))
@@ -1473,6 +1548,97 @@ mod tests {
             request_event.metadata["provider_log_row_offset"].as_u64(),
             Some(context.len() as u64 + 1)
         );
+    }
+
+    #[test]
+    fn codex_pending_final_survives_restart_with_and_without_legacy_coordinates() {
+        use wardian_core::models::chat::AgentChatRole;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("provider.jsonl");
+        let lines = [
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-a"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","id":"context","content":[{"type":"input_text","text":"Host context"}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-a"}}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"inspect","call_id":"call-1","arguments":"{}"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Working","phase":"commentary"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Result"}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-a"}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Result","phase":"final_answer"}}"#,
+        ];
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let acquire = |previous| {
+            acquire_provider_log_batch(
+                "agent-1",
+                "codex",
+                &path,
+                "codex:session:one",
+                previous,
+                true,
+            )
+            .unwrap()
+        };
+        let fresh = acquire(None);
+        // Recreate the pre-fix continuation, including its original context role.
+        let mut saved = serde_json::to_value(&fresh.next).unwrap();
+        assert_eq!(fresh.events.len(), 5);
+        saved["normalizer"]["pending_events"] = serde_json::json!(fresh.events);
+        saved["normalizer"]["pending_context_indices"] = serde_json::json!([0]);
+        saved["normalizer"]["pending_events"][0]["role"] = serde_json::json!("user");
+        saved["status"] = serde_json::json!("pending");
+        saved["reason"] = serde_json::json!("provider_log_waiting_for_request_root");
+        let positioned = saved.clone();
+        let pending = saved["normalizer"]["pending_events"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(pending.len(), 5);
+        assert_eq!(pending[2]["metadata"]["provider_turn_id"], "turn-a");
+        for (event, line) in pending.iter_mut().zip(&lines[1..]) {
+            let metadata = event["metadata"].as_object_mut().unwrap();
+            metadata.retain(|key, _| {
+                !key.starts_with("chat_source_") && key != "provider_log_row_offset"
+            });
+            metadata.insert(
+                PROVIDER_RAW_LINE_METADATA_KEY.into(),
+                serde_json::json!(line),
+            );
+        }
+        for (key, value) in [
+            ("provider_turn_id", "turn-b"),
+            (PROVIDER_RAW_LINE_METADATA_KEY, "different bytes"),
+        ] {
+            let mut conflict = saved.clone();
+            conflict["normalizer"]["pending_events"][2]["metadata"][key] = serde_json::json!(value);
+            let refused = acquire(Some(serde_json::from_value(conflict).unwrap()));
+            assert_eq!(
+                refused.next.reason.as_deref(),
+                Some("provider_log_legacy_pending_row_offset_unavailable")
+            );
+            assert!(refused.events.is_empty());
+        }
+        for (state, recovered) in [(saved, true), (positioned, false)] {
+            let restored = acquire(Some(serde_json::from_value(state).unwrap()));
+            assert_eq!(
+                restored.next.status, "complete",
+                "{:?}",
+                restored.next.reason
+            );
+            assert_eq!(restored.consumed_bytes, 0);
+            assert_eq!(restored.events.len(), 5);
+            assert_eq!(restored.events[0].role, Some(AgentChatRole::System));
+            assert_eq!(restored.events[3].text.as_deref(), Some("Result"));
+            assert_eq!(restored.events, fresh.events);
+            assert_eq!(
+                restored
+                    .source_proof()
+                    .is_some_and(|proof| proof.proves(&restored.events[3])),
+                recovered
+            );
+            assert!(restored.events.iter().all(|event| {
+                event.metadata.get("request_root_id").is_none()
+                    && event.metadata.get(PROVIDER_RAW_LINE_METADATA_KEY).is_none()
+                    && event.metadata["chat_source_ref"].is_string()
+            }));
+            assert!(acquire(Some(restored.next)).events.is_empty());
+        }
     }
 
     #[test]

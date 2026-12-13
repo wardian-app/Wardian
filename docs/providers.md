@@ -168,6 +168,11 @@ or over-limit input remains uncommitted so the source is never silently
 skipped. Logging policy boundaries still exclude bytes written while capture
 is disabled.
 
+When Codex emits a final answer without a matching request, Wardian saves the
+answer and records preceding unbound host context as system context. Capture
+can also publish a queued final answer after a restart without waiting for
+another prompt.
+
 ### Plugin Pass-Through
 
 Wardian does not class-filter, install, enable, disable, or globally suppress
