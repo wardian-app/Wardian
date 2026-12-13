@@ -1097,7 +1097,11 @@ impl ConversationArchiveState {
                 &native_ids,
             );
         }
-        reconcile_codex_user_mirror_records(&mut existing_records, &mut existing_events)?;
+        reconcile_codex_user_mirror_records(
+            &mut existing_records,
+            &mut existing_events,
+            &vacancy_publication,
+        )?;
         events_refreshed = events_refreshed || before_refresh_events != existing_events;
         for record in &mut existing_records {
             reconcile_codex_request_root_from_archived_mirror(record, &existing_events);

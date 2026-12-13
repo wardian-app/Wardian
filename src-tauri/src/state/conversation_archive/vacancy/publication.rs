@@ -8,7 +8,7 @@ use std::{
     io,
     path::Path,
 };
-use wardian_core::archive_vacancy::{validate_vacancies, VacancyConflict};
+use wardian_core::archive_vacancy::{validated_ledger, VacancyConflict};
 use wardian_core::conversations::{
     write_jsonl_atomic, ConversationNarrativeRecord, ConversationSourceRecord,
 };
@@ -18,17 +18,24 @@ type Physical<K, T> = HashMap<K, (T, Vec<u8>)>;
 
 /// Construct under the agent archive lock, before any body or canonical write.
 /// This holds the already validated prefix while normal publication owns its tail.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Publication {
     sequences: BTreeSet<u64>,
+    // The vacancy imposing the highest lower bound and its physical head.
+    head_requirement: Option<(u64, u64)>,
     records: Physical<u64, ConversationNarrativeRecord>,
     events: Physical<String, AgentChatEvent>,
 }
 
 impl Publication {
     pub(crate) fn load(directory: &Path, conversation_id: &str) -> io::Result<Self> {
-        let sequences = validate_vacancies(directory, conversation_id)?;
+        let ledger = validated_ledger(directory, conversation_id)?;
         let mut result = Self {
-            sequences,
+            sequences: ledger.iter().map(|row| row.sequence).collect(),
+            head_requirement: ledger
+                .iter()
+                .map(|row| (row.sequence, row.evidence.committed_head_sequence))
+                .max_by_key(|&(_, head)| head),
             records: HashMap::new(),
             events: HashMap::new(),
         };
@@ -73,6 +80,9 @@ impl Publication {
     }
     pub(crate) fn protects(&self, sequence: u64) -> bool {
         self.records.contains_key(&sequence)
+    }
+    pub(crate) fn minimum_head(&self) -> Option<u64> {
+        self.head_requirement.map(|(_, head)| head)
     }
     pub(crate) fn conflict(&self) -> io::Error {
         io::Error::new(
@@ -133,6 +143,17 @@ impl Publication {
     }
 
     pub(crate) fn check_records(&self, records: &[ConversationNarrativeRecord]) -> io::Result<()> {
+        if let Some((sequence, head)) = self.head_requirement {
+            if !records.iter().any(|record| record.seq >= head) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    VacancyConflict {
+                        sequence,
+                        rule: "committed_head".into(),
+                    },
+                ));
+            }
+        }
         check_protected(records, &self.records, |r| r.seq).map_err(|_| {
             let sequence = self
                 .records

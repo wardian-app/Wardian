@@ -183,7 +183,7 @@ fn archived_codex_mirror_narratives_reconcile_without_crossing_turns() {
         mirror_record_b,
     ];
     provenance::refresh_records(&mut records, &events);
-    reconcile_codex_user_mirror_records(&mut records, &mut events)
+    reconcile_codex_user_mirror_records(&mut records, &mut events, &Default::default())
         .expect("coalesce verified request mirrors");
 
     assert_eq!(
@@ -228,7 +228,8 @@ fn archived_codex_mirror_narratives_reconcile_without_crossing_turns() {
     }
 
     let canonical_records = records.clone();
-    reconcile_codex_user_mirror_records(&mut records, &mut events).expect("repeat coalescing");
+    reconcile_codex_user_mirror_records(&mut records, &mut events, &Default::default())
+        .expect("repeat coalescing");
     assert_eq!(records, canonical_records, "reconciliation is idempotent");
 }
 
@@ -1006,6 +1007,7 @@ fn retained_codex_logs_replay_to_one_canonical_archive_after_restart() {
                     reconcile_codex_user_mirror_records(
                         &mut reconciled_retained,
                         &mut reconciliation_events,
+                        &Default::default(),
                     )
                     .expect("reconcile retained split request"),
                     1,

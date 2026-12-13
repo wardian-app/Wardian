@@ -100,6 +100,7 @@ pub fn inspect_vacancy(
     conversation_id: &str,
     sequence: u64,
 ) -> io::Result<VacancyReport> {
+    let mut observed_head = 0;
     let result: io::Result<VacancyReport> = (|| {
         scan::check_identity(conversation_id, sequence)?;
         let ledger = read_vacancies(directory, conversation_id)?;
@@ -108,7 +109,13 @@ pub fn inspect_vacancy(
         } else {
             let prior = existing_snapshot(directory, conversation_id, sequence, &ledger)?;
             for vacancy in &ledger {
-                prior.validate(vacancy)?;
+                if let Err(error) = prior.validate(vacancy) {
+                    // A failed ledger check grants no evidence. The stable
+                    // physical head is still useful for diagnosing regression.
+                    prior.stable(sequence)?;
+                    observed_head = prior.head;
+                    return Err(error);
+                }
             }
             Some(prior)
         };
@@ -143,7 +150,7 @@ pub fn inspect_vacancy(
                 } else {
                     String::new()
                 },
-                committed_head_sequence: 0,
+                committed_head_sequence: observed_head,
                 eligible: false,
                 rules: vec![RuleOutcome {
                     rule: rule.to_owned(),
@@ -178,9 +185,21 @@ pub fn body_matches_text(directory: &Path, reference: &str, text: &str) -> io::R
 /// direct-neighbour hashes and absence are rechecked; scan_digest is never an
 /// equality requirement after future archive appends.
 pub fn validate_vacancies(directory: &Path, conversation_id: &str) -> io::Result<BTreeSet<u64>> {
+    Ok(validated_ledger(directory, conversation_id)?
+        .into_iter()
+        .map(|row| row.sequence)
+        .collect())
+}
+
+/// Validate the same ledger once for writers that must also enforce its
+/// committed physical head before replacing the narrative.
+pub fn validated_ledger(
+    directory: &Path,
+    conversation_id: &str,
+) -> io::Result<Vec<SequenceVacancy>> {
     let ledger = read_vacancies(directory, conversation_id)?;
     if ledger.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(ledger);
     }
     let first = ledger[0].sequence;
     let snapshot = existing_snapshot(directory, conversation_id, first, &ledger)?;
@@ -188,7 +207,7 @@ pub fn validate_vacancies(directory: &Path, conversation_id: &str) -> io::Result
         snapshot.validate(vacancy)?;
     }
     snapshot.stable(first)?;
-    Ok(ledger.into_iter().map(|row| row.sequence).collect())
+    Ok(ledger)
 }
 
 fn existing_snapshot(

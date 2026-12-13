@@ -64,6 +64,7 @@ pub(super) fn matching_event_index(
 pub(super) fn reconcile_codex_user_mirror_records(
     records: &mut Vec<ConversationNarrativeRecord>,
     events: &mut [AgentChatEvent],
+    publication: &super::vacancy::publication::Publication,
 ) -> io::Result<u64> {
     let unique_sequences = records
         .iter()
@@ -168,13 +169,38 @@ pub(super) fn reconcile_codex_user_mirror_records(
         *owner_pair_counts.entry(request_owner).or_default() += 1;
         *owner_pair_counts.entry(mirror_owner).or_default() += 1;
     }
-    let merges = candidate_merges
+    let mut merges = candidate_merges
         .into_iter()
         .filter(|(request_owner, mirror_owner, _)| {
             owner_pair_counts.get(request_owner) == Some(&1)
                 && owner_pair_counts.get(mirror_owner) == Some(&1)
+                && !publication.protects(records[*request_owner].seq)
+                && !publication.protects(records[*mirror_owner].seq)
         })
         .collect::<Vec<_>>();
+
+    // A retirement reserves a slot but cannot replace a committed physical
+    // head. Defer the last such merge until a later row is already durable.
+    if let Some(floor) = publication.minimum_head() {
+        let retiring = merges
+            .iter()
+            .map(|&(_, mirror, _)| mirror)
+            .collect::<HashSet<_>>();
+        if !records
+            .iter()
+            .enumerate()
+            .any(|(i, row)| row.seq >= floor && !retiring.contains(&i))
+        {
+            if let Some(index) = merges
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (_, mirror, _))| records[*mirror].seq)
+                .map(|(index, _)| index)
+            {
+                merges.remove(index);
+            }
+        }
+    }
 
     let mut removed = Vec::with_capacity(merges.len());
     for (request_owner, mirror_owner, mirror_event_index) in merges {

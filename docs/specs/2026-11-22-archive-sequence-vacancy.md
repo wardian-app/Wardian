@@ -106,6 +106,14 @@ SHA-256 binding retains that already published representation; other event field
 still have to match. New aliases, sources or changed protected fields reject before
 their publication. No persisted marker or new operator authority is introduced.
 
+Before replacing a narrative, publication must retain a physical sequence at
+least as high as every recorded committed head. A coalesced slot cannot meet
+this requirement. Historical Codex user-mirror reconciliation leaves protected
+neighbours alone and defers a merge that would remove the last qualifying
+physical member. A later append can supply that member once it is durable.
+Replaying the same assistant observation does not require persisting its own
+primary ID as an additional alias.
+
 ## Hash framing
 
 All hashes are SHA-256, encoded as lowercase hexadecimal. `U64(x)` is an
@@ -165,6 +173,13 @@ After a validated append, the matching missing-slot diagnostic can be cleared
 and derived Chat state invalidated. A retired adoption remains retired. The
 response states whether normal `adopt-archive` approval must be re-granted;
 the vacancy itself grants no native capture or provider interval.
+
+An exact retry of an existing approval can also clear a matching
+`committed_head` or `neighbour_hashes_match` stop. The agent, conversation,
+sequence and provider source must match. The desktop repeats strict inspection
+under the archive lock before clearing the diagnostic. Tolerance for a pending
+event-first tail during ordinary loading does not qualify as operator proof.
+No retry changes the ledger, substitutes a lower head or revives a retired job.
 
 ## Presentation and compatibility
 
