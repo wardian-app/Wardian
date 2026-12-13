@@ -514,6 +514,24 @@ pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::R
     crate::atomic_file::write_json_atomic(path, value)
 }
 
+/// Write compact JSON durably, refusing to replace the previous checkpoint
+/// when its reader would reject the serialized bytes (including the newline).
+pub fn write_bounded_json_atomic<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+    limit: u64,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JSON checkpoint exceeds limit",
+        ));
+    }
+    crate::atomic_file::write_bytes_atomic_durable(path, &bytes)
+}
+
 pub fn materialize_text_payload(
     artifacts_dir: &Path,
     stem: &str,

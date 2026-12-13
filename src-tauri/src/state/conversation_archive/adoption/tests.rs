@@ -667,6 +667,80 @@ fn adoption_recovers_audit_artifact_event_and_checkpoint_faults_once() {
 }
 
 #[test]
+fn adoption_large_chunk_manifest_round_trips_through_audit_and_checkpoint() {
+    let (_guard, temp) = super::super::tests::isolated_home();
+    let fixture = fixture(temp.path());
+    let agent = &fixture.admission.context.agent_id;
+    fixture
+        .archive
+        .authorize_adoption(
+            &fixture.admission,
+            fixture.request.clone(),
+            None,
+            "test-operator".into(),
+        )
+        .unwrap();
+    let path = job_path(agent, &fixture.request.authorization_id).unwrap();
+    let mut work: AdoptionWork = bounded_json(&path, JOB_BYTES).unwrap();
+    // Exercise real serialized chunk witnesses without writing hundreds of MiB
+    // of source data. This synthetic manifest is never submitted for import.
+    let mut selection = serde_json::to_value(&work.grant.selection).unwrap();
+    let chunk = selection["chunks"][0].clone();
+    selection["chunks"] = serde_json::json!(vec![chunk; 1024]);
+    work.grant.selection = serde_json::from_value(selection).unwrap();
+    assert!(serde_json::to_vec(&work.grant).unwrap().len() > 64 * 1024);
+    append_audit(&work.grant).unwrap();
+    let context = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Context"}],"internal_chat_message_metadata_passthrough":{"turn_id":"one"}}}"#;
+    let tool = serde_json::json!({"type":"response_item","payload":{
+        "type":"function_call","name":"inspect","arguments":{"values":vec![0; 120_000]}
+    }})
+    .to_string();
+    crate::providers::chat_transcript::normalize_chat_lines_with_state(
+        agent,
+        "codex",
+        [context, &tool],
+        &mut work.normalizer,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(work.normalizer.pending_events().len(), 2);
+    assert!(serde_json::to_vec_pretty(&work).unwrap().len() as u64 > JOB_BYTES);
+    work.save(&path).unwrap();
+    let restored: AdoptionWork = bounded_json(&path, JOB_BYTES).unwrap();
+    assert_eq!(restored.normalizer, work.normalizer);
+    assert_eq!(pending_grant(agent).unwrap().unwrap(), restored.grant);
+    work.reason = Some("x".repeat(JOB_BYTES as usize));
+    assert!(work.save(&path).is_err());
+    assert!(bounded_json::<AdoptionWork>(&path, JOB_BYTES)
+        .unwrap()
+        .reason
+        .is_none());
+
+    let history = history_path(agent).unwrap();
+    let before = std::fs::read(&history).unwrap();
+    work.grant.request.approval_text = "x".repeat(AUDIT_RECORD_BYTES as usize);
+    assert!(append_audit(&work.grant).is_err());
+    assert_eq!(std::fs::read(&history).unwrap(), before);
+
+    // Pad a valid sole record with legal JSON whitespace. Exactly one byte
+    // over the limit must fail even when the read starts at offset zero.
+    let mut record = before
+        .split_inclusive(|byte| *byte == b'\n')
+        .next_back()
+        .unwrap()
+        .to_vec();
+    record.pop();
+    record.resize(AUDIT_RECORD_BYTES as usize - 1, b' ');
+    record.push(b'\n');
+    std::fs::write(&history, &record).unwrap();
+    assert_eq!(latest_grant(agent).unwrap().unwrap(), restored.grant);
+    record.insert(0, b' ');
+    std::fs::write(history, record).unwrap();
+    assert!(latest_grant(agent).is_err());
+}
+
+#[test]
 fn adoption_audit_failure_never_creates_job_or_archive_rows() {
     let (_guard, temp) = super::super::tests::isolated_home();
     let fixture = fixture(temp.path());

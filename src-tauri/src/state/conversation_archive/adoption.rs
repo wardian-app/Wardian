@@ -10,7 +10,10 @@ use wardian_core::durability::Durable;
 use serde::{Deserialize, Serialize};
 use wardian_core::{
     control::{ArchiveAdoptionRequest, ArchiveAdoptionResponse, MessageOrigin, CONTROL_SCHEMA},
-    conversations::{write_json_atomic, ConversationLoggingSetting, ConversationStatus},
+    conversations::{
+        write_bounded_json_atomic, write_json_atomic, ConversationLoggingSetting,
+        ConversationStatus,
+    },
 };
 
 use super::{
@@ -27,8 +30,10 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-const AUDIT_RECORD_BYTES: u64 = 64 * 1024;
 const JOB_BYTES: u64 = 2 * 1024 * 1024;
+// A grant includes one digest and position witness per source chunk. Reserve
+// room in the compact checkpoint for the 1 MiB normalizer and job fields.
+const AUDIT_RECORD_BYTES: u64 = JOB_BYTES / 4;
 
 /// Captured only while holding the global capture-policy gate. Source and
 /// destination checks additionally run under the archive's per-agent gate.
@@ -62,6 +67,12 @@ struct AdoptionWork {
     status: String,
     reason: Option<String>,
     completed_at: Option<String>,
+}
+
+impl AdoptionWork {
+    fn save(&self, path: &Path) -> io::Result<()> {
+        write_bounded_json_atomic(path, self, JOB_BYTES)
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -260,7 +271,8 @@ fn latest_grant(agent: &str) -> io::Result<Option<Grant>> {
     bytes.pop();
     let start = match bytes.iter().rposition(|byte| *byte == b'\n') {
         Some(index) => index + 1,
-        None if offset == 0 => 0,
+        // The extra byte is only for the preceding record's delimiter.
+        None if offset == 0 && bytes.len() < AUDIT_RECORD_BYTES as usize => 0,
         None => return Err(invalid("archive adoption audit record exceeds limit")),
     };
     let record: Audit = serde_json::from_slice(&bytes[start..]).map_err(io::Error::other)?;
@@ -419,7 +431,7 @@ impl ConversationArchiveState {
         if work.status == "pending" {
             work.status = "retired".into();
             work.reason = Some(reason.into());
-            write_json_atomic(&path, &work)?;
+            work.save(&path)?;
         }
         schedule(&grant, false)
     }
@@ -520,7 +532,7 @@ impl ConversationArchiveState {
                     reason: None,
                     completed_at: None,
                 };
-                write_json_atomic(&path, &work)?;
+                work.save(&path)?;
                 work
             }
             Err(error) => return Err(error),
@@ -670,7 +682,7 @@ impl ConversationArchiveState {
             work.status = "complete".into();
             work.completed_at = Some(chrono::Utc::now().to_rfc3339());
         }
-        write_json_atomic(&path, &work)?;
+        work.save(&path)?;
         schedule(&grant, work.status == "pending")?;
         #[cfg(all(test, feature = "adoption-throughput"))]
         profile::mark(&grant.agent_id, "adoption_checkpoint", work.cursor);
@@ -682,7 +694,7 @@ impl ConversationArchiveState {
 fn retire_work(path: &Path, work: &mut AdoptionWork, error: io::Error) -> io::Result<bool> {
     work.status = "retired".into();
     work.reason = Some(error.to_string());
-    write_json_atomic(path, work)?;
+    work.save(path)?;
     schedule(&work.grant, false)?;
     Ok(false)
 }
