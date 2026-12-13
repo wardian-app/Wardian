@@ -764,8 +764,11 @@ final record, ignores later appends, and retires pending work if source or polic
 changes. Re-enabling logging does not revive a retired grant. The command requires
 a supporting desktop app and has no offline fallback.
 
-The synced authorization lives in the agent's `archive-adoption-history.jsonl`;
-the independent job and completion/retirement result live under
+The synced authorization lives in the agent's `archive-adoption-history.jsonl`.
+Each record can hold up to 512 KiB, including the digest and position of each
+source chunk and the final newline. The limit applies to the authorization
+record, so the supported source size varies with chunk boundaries.
+The independent job and completion/retirement result live under
 `archive-adoptions/`. Authorization is distinct from completion. Imported bodies
 belong to the saved archive and support ordinary history/detail reads. Native
 capture retains its replacement reason, original cursor and privacy boundaries.
