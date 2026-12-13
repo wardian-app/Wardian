@@ -47,6 +47,11 @@ for (const surface of ["desktop", "mobile"] as const) {
         };
       }, fixture);
     } else {
+      const answer = fixture.events.find((event) => event.id === "answer")!;
+      const text = answer.text!;
+      answer.text = "The sample configuration…";
+      answer.metadata.chat_detail_ref = "answer:0";
+      fixture.events.find((event) => event.id === "note")!.metadata.chat_detail_ref = "note:0";
       const agent = { session_id: fixture.page.session_id, session_name: "Synthetic configuration check", agent_class: "Coder",
         provider: "codex", workspace: "Sample", status: "Idle", latest_text: null };
       await page.addInitScript(() => localStorage.setItem("wardian.remote.agentDefaultViewMode", "chat"));
@@ -55,6 +60,13 @@ for (const surface of ["desktop", "mobile"] as const) {
         if (url.pathname.endsWith("/chat")) {
           const ref = url.searchParams.get("detail");
           if (ref) detailRequests.push(ref);
+          if (ref === "answer:0" || ref === "answer:1") {
+            const first = ref === "answer:0";
+            await route.fulfill({ json: { ...fixture.page, events: [], detail: {
+              event_id: "answer", text: first ? text.slice(0, 40) : text.slice(40), next: first ? "answer:1" : null, complete: !first,
+            } } });
+            return;
+          }
           await route.fulfill({ json: ref ? { ...fixture.page, events: [], presentation: { version: 1, payload: { ...fixture.presentation, detail: fixture.detail } } } : fixture.page });
           return;
         }
@@ -93,12 +105,13 @@ for (const surface of ["desktop", "mobile"] as const) {
     const answerColor = await turn.getByText("All 42 tests passed.").evaluate((element) => getComputedStyle(element).color);
     expect(narrationColor).not.toBe(answerColor);
     await expect(read).toHaveAttribute("aria-expanded", "false");
-    expect(await requests()).toEqual([]);
+    const answerReads = surface === "mobile" ? ["answer:0", "answer:1"] : [];
+    expect(await requests()).toEqual(answerReads);
     await read.click();
     await expect(read).toHaveAttribute("aria-expanded", "true");
     await expect(turn.getByText(/"valid": true/)).toBeVisible();
     await expect(turn.getByText("3 checks")).toBeVisible();
-    expect(await requests()).toEqual(["step:read"]);
+    expect(await requests()).toEqual([...answerReads, "step:read"]);
     expect(await turn.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     await capture("detail");
 

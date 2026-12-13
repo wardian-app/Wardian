@@ -35,6 +35,8 @@ test("Chat opens saved history and owned detail while logging is disabled", asyn
   };
   initial.events[0].role = "user";
   const traffic: URL[] = [];
+  let releaseBody!: () => void;
+  const pendingBody = new Promise<void>((resolve) => { releaseBody = resolve; });
   await page.addInitScript(() => localStorage.setItem("wardian.remote.agentDefaultViewMode", "chat"));
   await page.route("**/remote/api/**", async (route) => {
     const url = new URL(route.request().url());
@@ -49,6 +51,7 @@ test("Chat opens saved history and owned detail while logging is disabled", asyn
           events: [], aliases: [], next_before: null };
       } else if (url.searchParams.has("detail")) {
         expect(url.searchParams.get("detail")).toBe("owned-answer:0");
+        await pendingBody;
         response = { ...initial, events: [], aliases: [], next_before: null,
           detail: { event_id: answer.id, text: "**Owned archive body**\n\nNo native source read is needed.", next: null, complete: true } };
       } else if (url.searchParams.has("before")) {
@@ -80,9 +83,9 @@ test("Chat opens saved history and owned detail while logging is disabled", asyn
   await expect(page.getByText(answer.text!, { exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText("Conversation logging is disabled. Only archived messages are shown.")).toBeVisible();
   await expect(page.getByText(answer.text!, { exact: true })).toHaveCount(1);
-  expect(traffic.some((url) => url.searchParams.has("detail"))).toBe(false);
-  const bubble = page.getByRole("article", { name: "assistant message" }).filter({ hasText: answer.text! });
-  await bubble.getByRole("button", { name: "Load full message", exact: true }).click();
+  await expect(page.getByText("Loading message…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Load full message", exact: true })).toHaveCount(0);
+  releaseBody();
   await expect(page.locator(".chat-message-content strong").filter({ hasText: "Owned archive body" })).toBeVisible();
   await expect(page.getByText(answer.text!, { exact: true })).toHaveCount(0);
   await page.locator(".chat-transcript-scroll").evaluate((element) => {

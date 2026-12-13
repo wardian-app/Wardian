@@ -1094,8 +1094,7 @@ function ChatPane({
         if (readingPresentation.retainVisible(rows, scroll)) { prepend.current = snapshot; setSettledPrepend(snapshot); }
       }
     }}>
-      {/* Remote reads are bandwidth-budgeted: a clipped body loads only when asked for. */}
-      <ChatBodyLoading.Provider value="on-demand"><div className="chat-transcript-list space-y-3">
+      <ChatBodyLoading.Provider value="visible-answers"><div className="chat-transcript-list space-y-3">
         {error && <div role="alert" className="rounded-md border border-wardian-error px-3 py-2 text-xs text-wardian-error">
           <p>{error}</p>
           <button type="button" onClick={onRetryChat} disabled={loading || loadingOlder}

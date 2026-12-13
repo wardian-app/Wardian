@@ -85,10 +85,11 @@ const technicalText = [
 function declaredHeader(index: number): AgentChatEvent {
   return {
     id: `bounded-${index}`, session_id: boundedAgent.session_id, provider: "mock",
-    kind: "message", role: "assistant", text: index === 79 ? technicalText : `Declared header ${index}`,
+    kind: "message", role: index === 79 ? "user" : "assistant", text: index === 79 ? technicalText : `Declared header ${index}`,
     title: null, status: null, turn_id: `turn-${index}`, source: "watch", command: null,
     exit_code: null, path: null, language: null, created_at: "2026-01-01T00:00:00Z", sequence: index,
-    metadata: index === 79 ? { chat_detail_ref: "owned-detail-reference", chat_body_binding: "body-79" } : {},
+    metadata: index === 79 ? { chat_detail_ref: "owned-detail-reference", chat_body_binding: "body-79" }
+      : index === 30 || index === 50 ? { chat_detail_ref: `answer-${index}` } : {},
   };
 }
 
@@ -104,7 +105,9 @@ async function installBoundedChat(page: Page, retryableFirst = false, status: "O
     if (url.pathname.endsWith("/chat")) {
       const detail = url.searchParams.has("detail");
       const older = url.searchParams.has("before");
-      if (detail) expect(url.searchParams.get("detail")).toBe("owned-detail-reference");
+      const ref = url.searchParams.get("detail");
+      const olderAnswer = ref === "answer-30" || ref === "answer-50";
+      if (detail && !olderAnswer) expect(ref).toBe("owned-detail-reference");
       if (older) expect(url.searchParams.get("before")).toBe("owned-older-frontier");
       const unchanged = !detail && !older && url.searchParams.get("revision") === "bounded-revision";
       const limit = Number(url.searchParams.get("limit") ?? "80");
@@ -113,7 +116,8 @@ async function installBoundedChat(page: Page, retryableFirst = false, status: "O
         session_id: boundedAgent.session_id, conversation_id: "bounded-conversation", generation: "bounded-generation",
         source_epoch: null, revision: "bounded-revision", unchanged, reset: false, progress,
         aliases: [], removed_ids: [],
-        detail: detail ? { event_id: "bounded-79", text: "x".repeat(60_000), next: null, complete: true } : null,
+        detail: olderAnswer ? { event_id: ref.replace("answer-", "bounded-"), text: "The full earlier answer.", next: null, complete: true }
+          : detail ? { event_id: "bounded-79", text: "x".repeat(60_000), next: null, complete: true } : null,
         bytes_read: 0, records_decoded: 0,
         events: unchanged || detail ? [] : older
           ? Array.from({ length: 72 }, (_, index) => declaredHeader(index))
@@ -121,7 +125,8 @@ async function installBoundedChat(page: Page, retryableFirst = false, status: "O
         next_before: !older && !detail && limit < 80 ? "owned-older-frontier" : null,
         older_page: older,
       };
-      const status = retryableFirst && traffic.length === 0 ? 503 : 200;
+      const failAnswerOnce = ref === "answer-50" && !traffic.some((request) => request.url.includes("detail=answer-50"));
+      const status = (retryableFirst && traffic.length === 0) || failAnswerOnce ? 503 : 200;
       const body = status === 503 ? JSON.stringify({ code: "agent_chat_read_retryable" }) : JSON.stringify(dto);
       traffic.push({ url: url.pathname + url.search,
         request_bytes: Buffer.byteLength(url.pathname + url.search) + Buffer.byteLength(request.postData() ?? ""),
@@ -250,7 +255,7 @@ test("technical Chat uses the pane width while prose and local overflow remain b
   await testInfo.attach("pane-geometry", { body: JSON.stringify(geometry, null, 2), contentType: "application/json" });
 });
 
-test("small recent Chat keeps Older and full body demand lazy and complete", async ({ page }, testInfo) => {
+test("small recent Chat keeps prompts manual and reads older answers only in view", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => {
     let clipboard = "";
@@ -298,6 +303,24 @@ test("small recent Chat keeps Older and full body demand lazy and complete", asy
   expect(older.length).toBe(1);
   expect(new URL(older[0].url, "http://fixture.test").searchParams.has("limit")).toBe(false);
   await expect(page.locator("[data-chat-row-key]")).toHaveCount(80);
+
+  const earlier = page.locator('[data-chat-row-key="bounded-30"]');
+  await expect(earlier).not.toBeInViewport();
+  const answerReads = () => traffic.filter((request) => request.url.includes("detail=answer-"));
+  expect(answerReads()).toHaveLength(0);
+  await earlier.scrollIntoViewIfNeeded();
+  await expect(earlier).toHaveText("The full earlier answer.");
+  expect(answerReads()).toHaveLength(1);
+
+  const failed = page.locator('[data-chat-row-key="bounded-50"]');
+  await failed.scrollIntoViewIfNeeded();
+  const retry = failed.getByRole("button", { name: "Retry loading message" });
+  await expect(retry).toBeVisible();
+  await expect(failed).toContainText("Declared header 50");
+  expect(answerReads()).toHaveLength(2);
+  await retry.click();
+  await expect(failed).toHaveText("The full earlier answer.");
+  expect(answerReads()).toHaveLength(3);
 });
 
 test("phone Chat holds the message bubble to open a touch-sized copy menu", async ({ browser }, testInfo) => {
