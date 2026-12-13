@@ -199,6 +199,10 @@ Chat waits for its first usable history page.
 Desktop Chat keeps the latest answer visible when the transcript viewport
 shrinks while you are at the end of the conversation.
 
+Saved Chat shows a Codex commentary message once when the provider records it
+in both transcript formats. Repeated commentary in separate turns appears in
+each turn.
+
 Explicit full-history inspection returns the recorded conversation. Background
 turn completion follows capture progress independently of opening Chat.
 
