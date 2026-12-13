@@ -88,6 +88,7 @@ fn empty(
         source_epoch: None,
         recent_admission: None,
         archive_read_ready: false,
+        latest_answer: None,
         revision: format!("recent:{retired_admission}:retired"),
         presentation: None,
         events: Vec::new(),

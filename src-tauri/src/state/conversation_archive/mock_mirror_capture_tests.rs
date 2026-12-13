@@ -171,6 +171,7 @@ impl Fixture {
                     revision: None,
                     detail: None,
                     limit,
+                    include_latest_answer: false,
                     logging_enabled: true,
                 },
             )

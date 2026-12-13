@@ -11,7 +11,7 @@ use serde_json::json;
 use wardian_core::conversations::{
     ConversationIndexEntry, ConversationLoggingSetting, ConversationManifest,
     ConversationNarrativeRecord, ConversationRecordKind, ConversationTurnRecord,
-    CONVERSATION_SCHEMA, CONVERSATION_TURNS_SCHEMA,
+    ConversationTurnStatus, CONVERSATION_SCHEMA, CONVERSATION_TURNS_SCHEMA,
 };
 use wardian_core::models::chat::{
     AgentChatAlias, AgentChatDetail, AgentChatEvent, AgentChatEventKind, AgentChatPage,
@@ -310,6 +310,7 @@ struct NarrativePosition {
 
 #[derive(Debug)]
 struct EventPosition {
+    answer: Option<AnswerEvidence>,
     identity: String,
     coalesced: Vec<(u64, String)>,
     body: Result<Option<String>, ()>,
@@ -397,8 +398,31 @@ impl CommentaryPosition {
 
 #[derive(Debug)]
 struct TurnPosition {
+    result: Option<u64>,
     start: u64,
     end: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AnswerEvidence {
+    Final,
+    NeedsResult,
+}
+
+impl AnswerEvidence {
+    fn of(event: &AgentChatEvent) -> Option<Self> {
+        if event.kind != AgentChatEventKind::Message
+            || event.role != Some(AgentChatRole::Assistant)
+            || event.metadata["generated"] == true
+        {
+            return None;
+        }
+        match &event.metadata["provider_phase"] {
+            phase if phase == "final_answer" => Some(Self::Final),
+            serde_json::Value::Null => Some(Self::NeedsResult),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +440,7 @@ struct ConversationPositions {
     turn_ranges: Vec<(usize, u64)>,
     artifacts: Vec<String>,
     rows: Vec<RowPosition>,
+    latest_answer: Option<usize>,
     commentary: HashMap<usize, usize>,
     unique_mock_pairs: HashSet<String>,
     incomplete: bool,
@@ -509,6 +534,7 @@ impl ConversationPositions {
                     }
                 }
                 Ok(EventPosition {
+                    answer: AnswerEvidence::of(&event),
                     identity: digest(event.id.as_bytes()),
                     coalesced,
                     body: body_reference(&event)
@@ -553,6 +579,17 @@ impl ConversationPositions {
                     return Err(invalid("unowned chat archive turn"));
                 }
                 Ok(TurnPosition {
+                    // A mechanical result may just be commentary before another tool.
+                    // Only accept an unphased result that closes a request.
+                    result: turn
+                        .assistant_result
+                        .as_ref()
+                        .filter(|result| {
+                            turn.status == ConversationTurnStatus::Responded
+                                && turn.request.seq < result.seq
+                                && result.seq == turn.seq_end
+                        })
+                        .map(|result| result.seq),
                     start: turn.seq_start,
                     end: turn.seq_end,
                 })
@@ -680,7 +717,53 @@ impl ConversationPositions {
                     .iter()
                     .any(|(_, record)| record.missing_event);
         }
+        if events_changed || narrative_changed || turns_changed {
+            self.latest_answer = self.rows.iter().rposition(|row| self.is_answer(row));
+        }
         Ok(())
+    }
+
+    /// The position is only a hint. Reopen and admit the original frames
+    /// under the current scope, including provider log exclusions and epochs.
+    fn answer_before(
+        &self,
+        start: usize,
+        owned: &Owned,
+        context: &ConversationArchiveContext,
+        source: Option<&SourceAdmission>,
+        epoch: Option<&str>,
+        page: &mut AgentChatPage,
+    ) -> io::Result<Option<(AgentChatEvent, String)>> {
+        let Some(position) = self.latest_answer.filter(|&i| i < start) else {
+            return Ok(None);
+        };
+        let row = &self.rows[position];
+        let cost = self.events.frames[row.event].0.len
+            + self.narrative.frames[row.narrative].0.len
+            + self.turn_frame(row.seq).map_or(0, |(frame, _)| frame.len);
+        if page.bytes_read as u64 + cost > PAGE_READ_LIMIT {
+            return Ok(None);
+        }
+        let mut reader = RowReader::open(owned, self)?;
+        let (event, record, _) = match reader.read(row, context, source, epoch, page) {
+            Ok(data) => data,
+            // An excluded historical frame must not invalidate Recent.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        reader
+            .positioned_header(row, &event, &record, page)
+            .map(Some)
+    }
+
+    fn is_answer(&self, row: &RowPosition) -> bool {
+        match self.events.frames[row.event].1.answer {
+            Some(AnswerEvidence::Final) => true,
+            Some(AnswerEvidence::NeedsResult) => self
+                .turn_frame(row.seq)
+                .is_some_and(|(_, turn)| turn.result == Some(row.seq)),
+            None => false,
+        }
     }
 
     fn current(&self, directory: &Path) -> io::Result<bool> {
@@ -701,7 +784,7 @@ impl ConversationPositions {
         )
     }
 
-    fn turn_frame(&self, seq: u64) -> Option<&Frame> {
+    fn turn_frame(&self, seq: u64) -> Option<&(Frame, TurnPosition)> {
         let first = self
             .turn_ranges
             .partition_point(|(_, prior_end)| *prior_end < seq);
@@ -710,10 +793,7 @@ impl ConversationPositions {
             .map(|(index, _)| &self.turns.frames[*index])
             .take_while(|(_, turn)| turn.start <= seq)
             .filter(|(_, turn)| seq <= turn.end);
-        turns
-            .next()
-            .filter(|_| turns.next().is_none())
-            .map(|(frame, _)| frame)
+        turns.next().filter(|_| turns.next().is_none())
     }
 }
 
@@ -728,6 +808,7 @@ pub(crate) struct Request {
     pub(crate) revision: Option<String>,
     pub(crate) detail: Option<String>,
     pub(crate) limit: usize,
+    pub(crate) include_latest_answer: bool,
     pub(crate) logging_enabled: bool,
 }
 
@@ -853,6 +934,7 @@ fn empty_page(agent_id: &str, progress: &str) -> AgentChatPage {
         source_epoch: None,
         recent_admission: None,
         archive_read_ready: false,
+        latest_answer: None,
         revision: format!("{TOKEN}:{progress}"),
         presentation: None,
         events: Vec::new(),
@@ -1054,6 +1136,7 @@ impl Positions {
             revision: None,
             detail: None,
             limit: 0,
+            include_latest_answer: false,
             logging_enabled,
         };
         let mut events = Vec::new();
@@ -1379,6 +1462,7 @@ impl Positions {
         let mut displayed = HashSet::new();
         let mut body_evidence = Vec::new();
         let mut turn_rows = Vec::new();
+        let mut newest_start = 0;
         'cohort: for owner in (0..=last).rev() {
             let owned = &cohort[owner];
             let index = &self.conversations[&owned.manifest.conversation_id];
@@ -1454,22 +1538,7 @@ impl Positions {
                 if !displayed.insert(event.id.clone()) {
                     return Err(invalid("ambiguous event identity across chat archives"));
                 }
-                let mut visible = header(&event);
-                for key in [
-                    "chat_source_ref",
-                    "chat_source_epoch",
-                    "chat_source_start",
-                    "chat_source_end",
-                    "chat_source_admission",
-                    "chat_provisional",
-                    "chat_display_physical_id",
-                    "chat_display_member_ids",
-                ] {
-                    if let Some(metadata) = visible.metadata.as_object_mut() {
-                        metadata.remove(key);
-                    }
-                }
-                visible.metadata["chat_archive_positioned"] = json!(true);
+                let (mut visible, key) = reader.positioned_header(row, &event, &record, page)?;
                 let (alias, covered_sequence) = if let Some(alias) = mirror_alias {
                     (Some(alias), None)
                 } else if let Some(other) = partner {
@@ -1492,37 +1561,7 @@ impl Positions {
                         json!([alias.canonical_id, alias.observation_id]);
                     visible.metadata["chat_display_physical_id"] = json!(alias.canonical_id);
                 }
-                if visible.text.is_none() {
-                    visible.text = event.metadata["text_excerpt"]
-                        .as_str()
-                        .or_else(|| {
-                            (record.event_refs.len() == 1)
-                                .then_some(record.excerpt.as_deref())
-                                .flatten()
-                        })
-                        .map(|text| clip(text, PREVIEW_BYTES));
-                }
-                let key = token(owned, index, row);
-                match open_body(owned, &event, &record) {
-                    Ok(Some(body)) => {
-                        let binding = body.binding()?;
-                        visible.metadata["chat_body_unavailable"] = json!(false);
-                        visible.metadata["chat_body_binding"] = json!(binding);
-                        visible.metadata["chat_detail_ref"] = json!(format!("{key}:{binding}:0"));
-                    }
-                    Ok(None) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                        ) =>
-                    {
-                        visible.metadata["chat_body_unavailable"] = json!(true);
-                        page.progress = "archive_payload_missing".into();
-                        page.archive_read_ready = false;
-                    }
-                    Err(error) => return Err(error),
-                }
+
                 let size = serde_json::to_vec(&(&visible, &alias))
                     .map_err(io::Error::other)?
                     .len()
@@ -1564,7 +1603,37 @@ impl Positions {
                 } else {
                     token(owned, index, frontier_row)
                 });
+                if owner == cohort.len() - 1 {
+                    newest_start = position;
+                }
                 page.events.push(visible);
+            }
+        }
+        // Seek at most one extra row in the current archive. It never advances
+        // the cursor, contributes to a turn, or changes the contiguous page.
+        if request.include_latest_answer
+            && request.before.is_none()
+            && more
+            && !(page.archive_read_ready && request.revision.as_deref() == Some(&page.revision))
+        {
+            let owned = &cohort[last];
+            let index = &self.conversations[&owned.manifest.conversation_id];
+            if let Some((visible, key)) =
+                index.answer_before(newest_start, owned, context, source, epoch, page)?
+            {
+                let size = serde_json::to_vec(&visible)
+                    .map_err(io::Error::other)?
+                    .len();
+                if !displayed.contains(&visible.id) && encoded + size <= IPC_BYTES {
+                    body_evidence.push((
+                        key,
+                        visible.metadata["chat_body_binding"]
+                            .as_str()
+                            .map(str::to_owned),
+                        visible.metadata["chat_body_unavailable"] == true,
+                    ));
+                    page.latest_answer = Some(visible);
+                }
             }
         }
         page.events.reverse();
@@ -1588,9 +1657,14 @@ impl Positions {
             &mut positioned_headers,
         )?;
         if let Some(extra) = extra {
-            if serde_json::to_vec(&(&positioned_headers, &page.aliases, &extra))
-                .map_err(io::Error::other)?
-                .len()
+            if serde_json::to_vec(&(
+                &positioned_headers,
+                &page.aliases,
+                &page.latest_answer,
+                &extra,
+            ))
+            .map_err(io::Error::other)?
+            .len()
                 <= IPC_BYTES - 2048
             {
                 page.events = positioned_headers;
@@ -1896,6 +1970,66 @@ impl<'a> RowReader<'a> {
         })
     }
 
+    fn positioned_header(
+        &self,
+        row: &RowPosition,
+        event: &AgentChatEvent,
+        record: &ConversationNarrativeRecord,
+        page: &mut AgentChatPage,
+    ) -> io::Result<(AgentChatEvent, String)> {
+        let mut visible = header(event);
+        for key in [
+            "chat_source_ref",
+            "chat_source_epoch",
+            "chat_source_start",
+            "chat_source_end",
+            "chat_source_admission",
+            "chat_provisional",
+            "chat_display_physical_id",
+            "chat_display_member_ids",
+        ] {
+            if let Some(metadata) = visible.metadata.as_object_mut() {
+                metadata.remove(key);
+            }
+        }
+        visible.metadata["chat_archive_positioned"] = json!(true);
+        if visible.text.is_none() {
+            visible.text = event.metadata["text_excerpt"]
+                .as_str()
+                .or_else(|| {
+                    (record.event_refs.len() == 1)
+                        .then_some(record.excerpt.as_deref())
+                        .flatten()
+                })
+                .map(|text| clip(text, PREVIEW_BYTES));
+        }
+        let key = token(self.owned, self.index, row);
+        match open_body(self.owned, event, record) {
+            Ok(Some(body)) => {
+                let binding = body.binding()?;
+                visible.metadata["chat_body_unavailable"] = json!(false);
+                visible.metadata["chat_body_binding"] = json!(binding);
+                visible.metadata["chat_detail_ref"] = json!(format!("{key}:{binding}:0"));
+            }
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                visible.metadata["chat_body_unavailable"] = json!(true);
+                page.progress = "archive_payload_missing".into();
+                page.archive_read_ready = false;
+            }
+            Err(error) => return Err(error),
+        }
+        if self.index.is_answer(row) {
+            visible.metadata["chat_archive_answer"] = json!(true);
+        }
+        Ok((visible, key))
+    }
+
     fn read(
         &mut self,
         row: &RowPosition,
@@ -1973,19 +2107,20 @@ impl<'a> RowReader<'a> {
         }
         page.bytes_read += (event.len + narrative.len) as usize;
         page.records_decoded += 2;
-        let turn =
-            if let (Some(file), Some(frame)) = (&mut self.turns, self.index.turn_frame(row.seq)) {
-                let turn: ConversationTurnRecord =
-                    serde_json::from_slice(&frame.load(file)?).map_err(io::Error::other)?;
-                page.bytes_read += frame.len as usize;
-                page.records_decoded += 1;
-                if payload.turn_id.is_none() {
-                    payload.turn_id = Some(turn.turn_key.clone());
-                }
-                Some(turn)
-            } else {
-                None
-            };
+        let turn = if let (Some(file), Some((frame, _))) =
+            (&mut self.turns, self.index.turn_frame(row.seq))
+        {
+            let turn: ConversationTurnRecord =
+                serde_json::from_slice(&frame.load(file)?).map_err(io::Error::other)?;
+            page.bytes_read += frame.len as usize;
+            page.records_decoded += 1;
+            if payload.turn_id.is_none() {
+                payload.turn_id = Some(turn.turn_key.clone());
+            }
+            Some(turn)
+        } else {
+            None
+        };
         Ok((payload, record, turn))
     }
 }

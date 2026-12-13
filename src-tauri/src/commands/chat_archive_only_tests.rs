@@ -663,6 +663,107 @@ fn archived_event(
 }
 
 #[tokio::test]
+async fn archive_only_chat_entry_seeks_one_prior_answer_without_paging_the_tail() {
+    use serde_json::json;
+    let _root = TestWardianHome::new_async().await;
+    let state = registered(AgentConversationLoggingSetting::Enabled).await;
+    state.agents.lock().await[ID]
+        .config
+        .lock()
+        .unwrap()
+        .provider = "codex".into();
+    let context = ConversationArchiveContext::for_agent_id(ID, "codex");
+    let mut events = vec![archived_event(
+        "codex",
+        "answer",
+        AgentChatEventKind::Message,
+        Some(AgentChatRole::Assistant),
+        Some("completed report".repeat(4000)),
+        json!({"provider_phase":"final_answer"}),
+    )];
+    events.extend((0..283).map(|i| {
+        if i % 5 == 1 {
+            archived_event(
+                "codex",
+                &format!("note-{i}"),
+                AgentChatEventKind::Message,
+                Some(AgentChatRole::Assistant),
+                Some(format!("working {i}")),
+                json!({"provider_phase":"commentary"}),
+            )
+        } else {
+            archived_event(
+                "codex",
+                &format!("tool-{i}"),
+                AgentChatEventKind::ToolCall,
+                Some(AgentChatRole::Assistant),
+                None,
+                json!({"tool_name":"sample","tool_call_id":format!("call-{i}")}),
+            )
+        }
+    }));
+    state
+        .conversation_archive
+        .append_chat_events_with_context(context, &events)
+        .unwrap();
+    let root = wardian_core::paths::agent_conversations_dir(ID).unwrap();
+    let expected = archive_snapshot(&root);
+    let load = |cursor, revision, desktop| {
+        load_agent_chat_page_with_preview_for_state(
+            &state,
+            ID.into(),
+            cursor,
+            revision,
+            None,
+            None,
+            PreviewChatRead {
+                recent: RecentChatRead {
+                    limit: None,
+                    preview: desktop,
+                },
+                include_latest_answer: desktop,
+                ..Default::default()
+            },
+        )
+    };
+    let plain = load(None, None, false).await.unwrap();
+    assert!(plain.latest_answer.is_none());
+    let page = load(None, None, true).await.unwrap();
+    assert_eq!(page.events.len(), 80);
+    assert_eq!(page.events, plain.events);
+    assert_eq!(page.next_before, plain.next_before);
+    assert!(page.records_decoded <= 3 * 81);
+    let answer = page.latest_answer.unwrap();
+    assert_eq!(answer.id, "answer");
+    assert_eq!(answer.metadata["chat_archive_positioned"], true);
+    let detail = answer.metadata["chat_detail_ref"].as_str().unwrap();
+    let body = read(&state, None, Some(detail.into()), false)
+        .await
+        .detail
+        .unwrap();
+    assert!(body.text.contains("completed report"));
+    let unchanged = load(None, Some(page.revision), true).await.unwrap();
+    assert!(unchanged.unchanged && unchanged.latest_answer.is_none());
+    let mut cursor = page.next_before;
+    let mut ids = page
+        .events
+        .into_iter()
+        .map(|event| event.id)
+        .collect::<Vec<_>>();
+    while let Some(before) = cursor {
+        let older = load(Some(before), None, false).await.unwrap();
+        assert!(older.older_page && older.latest_answer.is_none());
+        ids.splice(0..0, older.events.into_iter().map(|event| event.id));
+        cursor = older.next_before;
+    }
+    assert_eq!(
+        ids,
+        events.into_iter().map(|event| event.id).collect::<Vec<_>>()
+    );
+    assert_eq!(archive_snapshot(&root), expected);
+}
+
+#[tokio::test]
 async fn archive_only_chat_entry_uses_exact_writer_coalescence_receipt() {
     use serde_json::json;
     use wardian_core::conversations::{read_jsonl_records, ConversationNarrativeRecord};

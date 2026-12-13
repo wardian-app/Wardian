@@ -72,6 +72,9 @@ pub struct AgentChatPage {
     /// Grants archive paging/detail only, never native admission or renewal.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archive_read_ready: bool,
+    /// Desktop Recent context outside the contiguous window. Never a paging anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_answer: Option<AgentChatEvent>,
     pub revision: String,
     /// Additive producer presentation from this same committed page. Previews
     /// without canonical scope keep their existing representation.

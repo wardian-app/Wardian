@@ -62,6 +62,11 @@ screen, including short histories that fit within one viewport. This history is
 bounded runtime state; restarting the provider does not restore a terminated
 terminal's screen.
 
+If tool activity pushes a completed answer beyond the recent page, Desktop Chat
+shows the latest verified answer from the agent’s current archive above **Load
+older transcript**. Use that button to browse the intervening work in order.
+**Jump to latest** returns to the recent view. This leaves the archive unchanged.
+
 Chat keeps loaded messages visible if a history read fails. Use **Retry** to
 repeat the failed read; retrying older history keeps your current scroll position.
 If the first read takes longer, the waiting message stays visible until it settles.
