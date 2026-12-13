@@ -314,7 +314,14 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                         // Observe LIVE sources independently of the parser's
                         // mtime. The coordinator owns first/change admission,
                         // settled no-ops and later-tick retries after failure.
-                        if path.extension().is_some_and(|extension| extension == "jsonl") {
+                        // A status path can outlive its conversation binding. Only
+                        // the selected Antigravity session owns this database.
+                        let bound_database = snap.provider == "antigravity"
+                            && path.extension().is_some_and(|extension| extension == "db")
+                            && snap.capture_conversation.as_deref().is_some_and(|id| {
+                                !id.is_empty() && path.file_stem().is_some_and(|stem| stem == id)
+                            });
+                        if bound_database || path.extension().is_some_and(|extension| extension == "jsonl") {
                             if let Ok(source) = crate::commands::provider_log_acquisition::observe_provider_log_source(path) {
                                 background_captures.push(crate::state::background_capture::CaptureRequest {
                                     session_id: snap.session_id.clone(),

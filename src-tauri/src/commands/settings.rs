@@ -747,6 +747,15 @@ pub(crate) async fn save_shell_settings_for_state(
     // arrive in the tiny interval are conservatively excluded, never leaked.
     if requested_logging == ConversationLoggingSetting::Disabled {
         record_provider_log_policy_for_snapshots(state, &snapshots, false)?;
+    } else {
+        // Mark the whole affected roster before any cutoff query can fail.
+        for snapshot in &snapshots {
+            if snapshot.agent_conversation_logging
+                == wardian_core::conversations::AgentConversationLoggingSetting::Default
+            {
+                crate::commands::chat::mark_antigravity_disabled_window(state, snapshot)?;
+            }
+        }
     }
 
     let saved = crate::utils::save_shell_settings_document(&settings)?;
@@ -793,6 +802,13 @@ fn record_provider_log_policy_for_snapshots(
     logging_enabled: bool,
 ) -> Result<(), String> {
     for snapshot in snapshots {
+        // A global toggle does not change an explicit agent override.
+        if snapshot.provider == "antigravity"
+            && snapshot.agent_conversation_logging
+                != wardian_core::conversations::AgentConversationLoggingSetting::Default
+        {
+            continue;
+        }
         crate::commands::chat::record_provider_log_policy_for_snapshot(
             state,
             snapshot,

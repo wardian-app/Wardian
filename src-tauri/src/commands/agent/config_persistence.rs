@@ -76,6 +76,10 @@ pub(super) async fn persist_agent_config_with_roster_barrier(
             &capture_snapshot,
             false,
         )?;
+    } else if previous_logging == ConversationLoggingSetting::Disabled
+        && next_logging == ConversationLoggingSetting::Enabled
+    {
+        crate::commands::chat::mark_antigravity_disabled_window(state, &capture_snapshot)?;
     }
 
     let (agents, order) = (state.agents.lock().await, state.agent_order.lock().await);

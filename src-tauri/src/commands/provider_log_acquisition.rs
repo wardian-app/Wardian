@@ -952,11 +952,23 @@ pub(crate) fn observe_provider_log_source(
 ) -> io::Result<crate::state::background_capture::SourceObservation> {
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
+    let wal = if path.extension().is_some_and(|ext| ext == "db") {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push("-wal");
+        match std::fs::metadata(sidecar) {
+            Ok(meta) => Some((meta.len(), meta.modified().ok())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     Ok(crate::state::background_capture::SourceObservation {
         path: std::fs::canonicalize(path)?,
         native_identity: native_file_identity(&file)?,
         length: metadata.len(),
         modified: metadata.modified().ok(),
+        wal,
     })
 }
 

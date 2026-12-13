@@ -1461,6 +1461,323 @@ fn capture_state(
         .expect("ordinary capture published cursor")
 }
 
+async fn antigravity_capture_fixture(
+    home: &crate::control::test_support::TestWardianHome,
+) -> (
+    Arc<AppState>,
+    &'static str,
+    std::path::PathBuf,
+    rusqlite::Connection,
+) {
+    let state = Arc::new(AppState::new());
+    let session = "antigravity-capture";
+    let (path, writer) = register_antigravity_database(home, &state, session).await;
+    (state, session, path, writer)
+}
+
+async fn register_antigravity_database(
+    home: &crate::control::test_support::TestWardianHome,
+    state: &AppState,
+    session: &str,
+) -> (std::path::PathBuf, rusqlite::Connection) {
+    let native = format!("fixture-{session}");
+    let path = home.path().join(format!("{native}.db"));
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);
+         INSERT INTO steps VALUES (0, 14, X'2A0218049A01051203686921');
+         INSERT INTO steps VALUES (1, 15, X'A201050A036F6C64');",
+        )
+        .unwrap();
+    let agent = super::tests::test_active_agent(session, "antigravity", "Idle", None);
+    let config = {
+        let mut config = agent.config.lock().unwrap();
+        config.session_name = session.into();
+        config.fresh_provider_session_id = Some(native);
+        config.conversation_logging =
+            wardian_core::conversations::AgentConversationLoggingSetting::Default;
+        config.clone()
+    };
+    *agent.log_path.lock().unwrap() = Some(path.clone());
+    crate::commands::agent::provider_log_tests::register_capture_test_agent(state, &config, agent)
+        .await
+        .unwrap();
+    (path, writer)
+}
+
+#[tokio::test]
+async fn antigravity_enable_covers_database_discovered_after_jsonl_fallback() {
+    use wardian_core::conversations::ConversationLoggingSetting;
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let mut settings = crate::utils::load_shell_settings_document().unwrap();
+    settings.settings.conversation_logging = ConversationLoggingSetting::Disabled;
+    settings.overrides.conversation_logging = Some(ConversationLoggingSetting::Disabled);
+    crate::utils::save_shell_settings_document(&settings).unwrap();
+    let (state, session, path, writer) = antigravity_capture_fixture(&home).await;
+    let cached = state.agents.lock().await[session].log_path.clone();
+    let fallback = home.path().join("transcript.jsonl");
+    std::fs::write(&fallback, b"").unwrap();
+    *cached.lock().unwrap() = Some(fallback);
+    settings.settings.conversation_logging = ConversationLoggingSetting::Enabled;
+    settings.overrides.conversation_logging = Some(ConversationLoggingSetting::Enabled);
+    crate::commands::settings::save_shell_settings_for_state(&state, settings)
+        .await
+        .unwrap();
+    *cached.lock().unwrap() = Some(path);
+    assert_antigravity_capture_resumes(&state, session, &writer).await;
+}
+
+async fn assert_antigravity_capture_resumes(
+    state: &AppState,
+    id: &str,
+    writer: &rusqlite::Connection,
+) {
+    crate::commands::background_capture::capture_background_for_state(state, id)
+        .await
+        .unwrap();
+    writer
+        .execute_batch("INSERT INTO steps VALUES (2, 15, X'A201050A036E6577')")
+        .unwrap();
+    crate::commands::background_capture::capture_background_for_state(state, id)
+        .await
+        .unwrap();
+    let events = state
+        .conversation_archive
+        .chat_events_for_agent(id)
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("new")));
+    assert!(!events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("old")));
+}
+
+#[tokio::test]
+async fn antigravity_enable_marks_all_databases_before_any_cutoff_read() {
+    use wardian_core::conversations::ConversationLoggingSetting;
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let mut settings = crate::utils::load_shell_settings_document().unwrap();
+    settings.settings.conversation_logging = ConversationLoggingSetting::Disabled;
+    settings.overrides.conversation_logging = Some(ConversationLoggingSetting::Disabled);
+    crate::utils::save_shell_settings_document(&settings).unwrap();
+    let (state, session, _, first) = antigravity_capture_fixture(&home).await;
+    let (_, second) = register_antigravity_database(&home, &state, "second").await;
+    // No disabled tick has run. Whichever query runs first will interrupt
+    // re-enable before the other database can be visited.
+    for writer in [&first, &second] {
+        writer
+            .execute_batch("ALTER TABLE steps RENAME TO unavailable")
+            .unwrap();
+    }
+    settings.settings.conversation_logging = ConversationLoggingSetting::Enabled;
+    settings.overrides.conversation_logging = Some(ConversationLoggingSetting::Enabled);
+    assert!(
+        crate::commands::settings::save_shell_settings_for_state(&state, settings)
+            .await
+            .is_err()
+    );
+    for (id, writer) in [(session, first), ("second", second)] {
+        writer
+            .execute_batch("ALTER TABLE unavailable RENAME TO steps")
+            .unwrap();
+        assert_antigravity_capture_resumes(&state, id, &writer).await;
+    }
+}
+
+#[tokio::test]
+async fn ordinary_antigravity_capture_retries_failed_reads_without_another_change() {
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (state, session, _, writer) = antigravity_capture_fixture(&home).await;
+    writer
+        .execute_batch("ALTER TABLE steps RENAME TO unavailable")
+        .unwrap();
+    let request = crate::commands::chat::background_capture_request(&state, session)
+        .await
+        .unwrap()
+        .unwrap();
+    let admit = || {
+        crate::commands::background_capture::admit_background_capture(
+            &state,
+            request.clone(),
+            false,
+        )
+    };
+    crate::commands::background_capture::run_background_capture(&state, admit().await.unwrap())
+        .await;
+    let retry = admit()
+        .await
+        .expect("failed projection must not settle the observation");
+    writer
+        .execute_batch("ALTER TABLE unavailable RENAME TO steps")
+        .unwrap();
+    crate::commands::background_capture::run_background_capture(&state, retry).await;
+    assert!(state
+        .conversation_archive
+        .chat_events_for_agent(session)
+        .unwrap()
+        .iter()
+        .any(|event| event.text.as_deref() == Some("old")));
+}
+
+#[tokio::test]
+async fn ordinary_antigravity_capture_excludes_unobserved_disabled_wal_rows() {
+    use wardian_core::conversations::ConversationLoggingSetting;
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (state, session, _, writer) = antigravity_capture_fixture(&home).await;
+    let set_logging = |setting| {
+        let mut settings = crate::utils::load_shell_settings_document().unwrap();
+        settings.settings.conversation_logging = setting;
+        settings.overrides.conversation_logging = Some(setting);
+        crate::commands::settings::save_shell_settings_for_state(&state, settings)
+    };
+    set_logging(ConversationLoggingSetting::Disabled)
+        .await
+        .unwrap();
+    writer
+        .execute_batch("INSERT INTO steps VALUES (2, 15, X'A201050A036F6666')")
+        .unwrap();
+    set_logging(ConversationLoggingSetting::Enabled)
+        .await
+        .unwrap();
+    writer
+        .execute_batch("INSERT INTO steps VALUES (3, 15, X'A201050A036E6577')")
+        .unwrap();
+    crate::commands::background_capture::capture_background_for_state(&state, session)
+        .await
+        .unwrap();
+    let events = state
+        .conversation_archive
+        .chat_events_for_agent(session)
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("new")));
+    assert!(!events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("off")));
+
+    // An interrupted re-enable must not reuse the previous interval's floor.
+    set_logging(ConversationLoggingSetting::Disabled)
+        .await
+        .unwrap();
+    writer
+        .execute_batch(
+            "INSERT INTO steps VALUES (4, 15, X'A201050A036F6666');
+         ALTER TABLE steps RENAME TO unavailable",
+        )
+        .unwrap();
+    assert!(set_logging(ConversationLoggingSetting::Enabled)
+        .await
+        .is_err());
+    writer
+        .execute_batch("ALTER TABLE unavailable RENAME TO steps")
+        .unwrap();
+    crate::commands::background_capture::capture_background_for_state(&state, session)
+        .await
+        .unwrap();
+    writer
+        .execute_batch("INSERT INTO steps VALUES (5, 15, X'A201050A03656E64')")
+        .unwrap();
+    crate::commands::background_capture::capture_background_for_state(&state, session)
+        .await
+        .unwrap();
+    let events = state
+        .conversation_archive
+        .chat_events_for_agent(session)
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("end")));
+    assert!(!events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("off")));
+}
+
+#[tokio::test]
+async fn ordinary_antigravity_capture_refreshes_saved_chat_on_wal_only_commit() {
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (state, session, path, writer) = antigravity_capture_fixture(&home).await;
+    // A previous lifecycle pass populated the open archive. No further
+    // explicit capture or status change should be needed for later commits.
+    crate::commands::background_capture::capture_background_for_state(&state, session)
+        .await
+        .unwrap();
+    let read = || {
+        crate::commands::chat::load_agent_chat_page_with_revalidation_for_state(
+            &state,
+            session.into(),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let initial = read().await.unwrap();
+    assert!(initial
+        .events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("old")));
+    let before = std::fs::metadata(&path).unwrap();
+    writer
+        .execute_batch("INSERT INTO steps VALUES (3, 15, X'A201050A036E6577');")
+        .unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    let (_, mut tick) = collect_agent_metrics_with_sampler(&state, stopped_sample).await;
+    let request = tick
+        .background_captures
+        .pop()
+        .expect("database capture observation");
+    let mut stale = request.clone();
+    stale.source.as_mut().unwrap().native_identity.primary ^= 1;
+    assert!(
+        crate::commands::chat::archive_background_capture_pass(&state, &stale)
+            .await
+            .is_err()
+    );
+    assert!(!read()
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("new")));
+    let claim =
+        crate::commands::background_capture::admit_background_capture(&state, request, false)
+            .await
+            .expect("WAL commit must invalidate the settled observation");
+    crate::commands::background_capture::run_background_capture(&state, claim).await;
+    let updated = read().await.unwrap();
+    assert_eq!(updated.conversation_id, initial.conversation_id);
+    assert_eq!(
+        updated
+            .events
+            .iter()
+            .filter(|event| event.text.as_deref() == Some("new"))
+            .count(),
+        1
+    );
+    let (_, quiet) = collect_agent_metrics_with_sampler(&state, stopped_sample).await;
+    status::dispatch_capture_follow_up(&state, quiet.background_captures, |_| {
+        panic!("unchanged database must stay quiet")
+    })
+    .await;
+    state.agents.lock().await[session]
+        .config
+        .lock()
+        .unwrap()
+        .fresh_provider_session_id = Some("another-conversation".into());
+    let (_, changed) = collect_agent_metrics_with_sampler(&state, stopped_sample).await;
+    assert!(
+        changed.background_captures.is_empty(),
+        "stale database path"
+    );
+}
+
 #[tokio::test]
 async fn ordinary_off_registration_lookup_and_follow_up_capture_without_chat_read() {
     let home = crate::control::test_support::TestWardianHome::new_async().await;

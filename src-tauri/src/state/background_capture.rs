@@ -28,6 +28,9 @@ pub(crate) struct SourceObservation {
     pub(crate) native_identity: ProviderLogNativeIdentity,
     pub(crate) length: u64,
     pub(crate) modified: Option<SystemTime>,
+    /// SQLite commits can leave the main database entirely unchanged.
+    /// The WAL affects observation equality, never source identity.
+    pub(crate) wal: Option<(u64, Option<SystemTime>)>,
 }
 
 impl CaptureRequest {
@@ -258,6 +261,7 @@ mod tests {
                 },
                 length: 10,
                 modified: None,
+                wal: None,
             }),
             logging_enabled: true,
         }
