@@ -48,7 +48,11 @@ impl Fixture {
             resume_session: (provider != "mock").then(|| native_id.clone()),
             fresh_provider_session_id: (provider == "mock").then(|| native_id.clone()),
             is_off: true,
-            folder: root.join("workspace").to_string_lossy().into_owned(),
+            folder: if provider == "claude" {
+                "/workspace/Project Name".into()
+            } else {
+                root.join("workspace").to_string_lossy().into_owned()
+            },
             conversation_logging: AgentConversationLoggingSetting::Enabled,
             ..Default::default()
         };
@@ -68,9 +72,7 @@ impl Fixture {
                 .unwrap()
                 .to_path_buf()
         } else {
-            user_home.join(".claude/projects").join(
-                crate::manager::claude::claude_project_dir_name(&config.folder),
-            )
+            user_home.join(".claude/projects/-workspace-Project-Name")
         };
         std::fs::create_dir_all(&directory).unwrap();
         let filename = if provider == "codex" {
@@ -251,6 +253,15 @@ async fn background_binding_binds_off_claude_with_exact_project_and_persisted_po
     let root = tempfile::tempdir().unwrap();
     let _home = TestHome::set(root.path());
     let fixture = Fixture::new(root.path(), "claude", false).await;
+    let legacy = fixture
+        .user_home
+        .join(".claude/projects/-workspace-Project Name");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let duplicate = legacy.join(fixture.path.file_name().unwrap());
+    std::fs::copy(&fixture.path, &duplicate).unwrap();
+    fixture.bind().await;
+    assert!(fixture.cached().await.is_none());
+    std::fs::remove_file(duplicate).unwrap();
     fixture.bind().await;
     assert_eq!(
         fixture.cached().await,

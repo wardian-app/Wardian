@@ -35,7 +35,7 @@ use super::conpty_startup::ConptyStartupProbeResponder;
 
 use super::claude::{
     claude_accepted_sessions, claude_log_paths, claude_permission_hook_matches_session,
-    claude_project_dir_name, discover_claude_log_for_session_name,
+    claude_project_dirs, claude_session_log, discover_claude_log_for_session_name,
 };
 use super::codex::{codex_provider_session_is_excluded, codex_session_file_path};
 use super::opencode::{
@@ -3079,21 +3079,18 @@ async fn spawn_agent_inner(
     } else {
         None
     };
-    let fresh_claude_log_paths =
-        if config.provider == "claude" && config.fresh_provider_session_id.is_some() {
-            dirs::home_dir()
-                .map(|home| {
-                    claude_log_paths(
-                        &home
-                            .join(".claude")
-                            .join("projects")
-                            .join(claude_project_dir_name(&expected_folder)),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            std::collections::HashSet::new()
-        };
+    let claude_roots = if config.provider == "claude" {
+        dirs::home_dir()
+            .map(|home| claude_project_dirs(&home, &expected_folder))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let fresh_claude_log_paths = if config.fresh_provider_session_id.is_some() {
+        claude_log_paths(&claude_roots)
+    } else {
+        std::collections::HashSet::new()
+    };
 
     // A Claude launch records Stop rounds only when Claude supplies a
     // supported turn verdict and Wardian may own its telemetry export. Claude
@@ -5154,15 +5151,14 @@ async fn spawn_agent_inner(
         let watcher_app = app.clone();
         let watcher_provider = provider.clone();
         let watcher_session = config.session_id.clone();
-        let watcher_log_session = claude_status_log_session(&config);
-        let watcher_can_capture_fresh_identity = config.fresh_provider_session_id.is_some();
+        let launch_session = claude_status_log_session(&config);
+        let mut watcher_can_capture_fresh_identity = config.fresh_provider_session_id.is_some();
         let watcher_session_name = config.session_name.clone();
         let watcher_config = config_lock.clone();
         let watcher_query_count = query_count.clone();
         let watcher_init_timestamp = init_timestamp.clone();
         let watcher_current_status = current_status.clone();
         let watcher_log_path = log_path.clone();
-        let watcher_folder = expected_folder.clone();
         let watcher_fresh_claude_log_paths = fresh_claude_log_paths;
         let watcher_watch_state = watch_state.clone();
         let watcher_skip_existing_log = is_restored;
@@ -5174,6 +5170,7 @@ async fn spawn_agent_inner(
             let mut offset: u64 = 0;
             let mut positioned_initial_log = !watcher_skip_existing_log;
             let mut pending_provider_line = String::new();
+            let mut previous_path = None;
             loop {
                 let current = watcher_current_status
                     .lock()
@@ -5186,48 +5183,41 @@ async fn spawn_agent_inner(
                     crate::utils::runtime_profile::RuntimeMetric::ClaudeWatcherPoll,
                 );
 
-                let (path, captured_identity) = {
-                    let mut lock = watcher_log_path.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut captured_identity = false;
-                    if lock.is_none() {
-                        if let Some(home) = dirs::home_dir() {
-                            let project_dir = home
-                                .join(".claude")
-                                .join("projects")
-                                .join(claude_project_dir_name(&watcher_folder));
-                            let candidate =
-                                project_dir.join(format!("{}.jsonl", watcher_log_session));
-                            if candidate.exists()
-                                && !watcher_fresh_claude_log_paths.contains(&candidate)
+                let session = claude_status_log_session(
+                    &watcher_config.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                let path = match claude_session_log(&claude_roots, &session) {
+                    Ok(Some(path)) if !watcher_fresh_claude_log_paths.contains(&path) => Some(path),
+                    Ok(None) if watcher_can_capture_fresh_identity && session == launch_session => {
+                        discover_claude_log_for_session_name(
+                            &claude_roots,
+                            &watcher_session_name,
+                            &watcher_fresh_claude_log_paths,
+                        )
+                        .and_then(|(path, provider_session_id)| {
                             {
-                                *lock = Some(candidate);
-                            } else if watcher_can_capture_fresh_identity {
-                                if let Some((path, provider_session_id)) =
-                                    discover_claude_log_for_session_name(
-                                        &project_dir,
-                                        &watcher_session_name,
-                                        &watcher_fresh_claude_log_paths,
-                                    )
-                                {
-                                    if let Ok(mut cfg) = watcher_config.lock() {
-                                        cfg.resume_session = Some(provider_session_id);
-                                        cfg.fresh_provider_session_id = None;
-                                        captured_identity = true;
-                                    }
-                                    *lock = Some(path);
+                                let mut cfg = watcher_config.lock().ok()?;
+                                if claude_status_log_session(&cfg) != launch_session {
+                                    return None;
                                 }
+                                cfg.resume_session = Some(provider_session_id);
+                                cfg.fresh_provider_session_id = None;
                             }
-                        }
+                            persist_runtime_agent_configs(&watcher_app);
+                            Some(path)
+                        })
                     }
-                    (lock.clone(), captured_identity)
+                    _ => None,
                 };
-                if captured_identity {
-                    persist_runtime_agent_configs(&watcher_app);
+                if path.is_some() {
+                    watcher_can_capture_fresh_identity = false;
                 }
-
+                *watcher_log_path.lock().unwrap_or_else(|e| e.into_inner()) = path.clone();
                 if let Some(path) = path {
-                    if let Ok(mut out) = watcher_log_path.lock() {
-                        *out = Some(path.clone());
+                    if previous_path.as_ref() != Some(&path) {
+                        offset = 0;
+                        pending_provider_line.clear();
+                        previous_path = Some(path.clone());
                     }
                     if let Ok(mut file) = std::fs::File::open(&path) {
                         if let Ok(metadata) = file.metadata() {

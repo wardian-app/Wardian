@@ -1,40 +1,63 @@
 use crate::providers::claude::{classify_claude_user_event, ClaudeUserEventKind};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use wardian_core::models::AgentConfig;
 
-/// Converts a workspace absolute path into Claude Code's project directory name.
-/// Claude replaces each of `:`, `\`, `/`, `.` with `-`.
-/// e.g. `D:\Development\Wardian` → `D--Development-Wardian`
+/// Claude maps each path separator, colon, dot and ASCII space to a hyphen.
 pub(crate) fn claude_project_dir_name(workspace: &str) -> String {
-    workspace
-        .chars()
-        .map(|c| match c {
-            ':' | '\\' | '/' | '.' => '-',
-            _ => c,
-        })
-        .collect()
+    workspace.replace([':', '\\', '/', '.', ' '], "-")
 }
 
-/// Finds the new Claude transcript whose provider-owned title identifies this
-/// Wardian runtime. Claude Code may allocate a different session UUID than the
-/// one requested at interactive launch, so filename-only lookup is not enough.
+/// Only the workspace's current spelling and Wardian's literal-space spelling
+/// can own a transcript. No search of other projects is needed.
+pub(crate) fn claude_project_dirs(home: &Path, workspace: &str) -> Vec<PathBuf> {
+    let projects = home.join(".claude").join("projects");
+    let mut roots = vec![projects.join(claude_project_dir_name(workspace))];
+    if workspace.contains(' ') {
+        roots.push(projects.join(workspace.replace([':', '\\', '/', '.'], "-")));
+    }
+    roots
+}
+
+/// Missing permits fresh-title discovery. Ambiguous or unreadable candidates
+/// do not, even if one file is newer or has the expected title.
+pub(crate) fn claude_session_log(
+    roots: &[PathBuf],
+    session: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    if session.is_empty()
+        || !session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err(std::io::Error::other("invalid Claude session filename"));
+    }
+    let mut found = None;
+    for root in roots {
+        let candidate = root.join(format!("{session}.jsonl"));
+        match candidate.symlink_metadata() {
+            Ok(meta) if meta.is_file() && found.is_none() => found = Some(candidate),
+            Ok(_) => return Err(std::io::Error::other("ambiguous Claude transcript")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+/// Fresh Claude launches may receive a different UUID. Only a unique new
+/// transcript with this runtime's provider-owned title may supply it.
 pub(crate) fn discover_claude_log_for_session_name(
-    project_dir: &std::path::Path,
+    roots: &[PathBuf],
     session_name: &str,
-    ignored_paths: &std::collections::HashSet<std::path::PathBuf>,
-) -> Option<(std::path::PathBuf, String)> {
-    let mut candidates = std::fs::read_dir(project_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension().and_then(|value| value.to_str()) == Some("jsonl")
-                && !ignored_paths.contains(&path))
-            .then_some(path)
-        })
+    ignored_paths: &HashSet<PathBuf>,
+) -> Option<(PathBuf, String)> {
+    let mut candidates = claude_log_paths(roots)
+        .into_iter()
+        .filter(|path| !ignored_paths.contains(path))
         .filter_map(|path| {
             let file = std::fs::File::open(&path).ok()?;
             let reader = std::io::BufReader::new(file);
-            let mut session_id = None;
             for line in std::io::BufRead::lines(reader).take(32) {
                 let parsed: serde_json::Value = serde_json::from_str(&line.ok()?).ok()?;
                 let matches_name = parsed
@@ -43,41 +66,31 @@ pub(crate) fn discover_claude_log_for_session_name(
                     .and_then(|value| value.as_str())
                     == Some(session_name);
                 if matches_name {
-                    session_id = parsed
+                    let session = path.file_stem()?.to_str()?;
+                    if parsed
                         .get("sessionId")
-                        .and_then(|value| value.as_str())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            path.file_stem()
-                                .and_then(|value| value.to_str())
-                                .map(str::to_string)
-                        });
-                    break;
+                        .is_some_and(|id| id.as_str() != Some(session))
+                    {
+                        return None;
+                    }
+                    return Some(session.to_string());
                 }
             }
-            session_id.map(|session_id| {
-                let modified = std::fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                (path, session_id, modified)
-            })
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|(_, _, modified)| *modified);
-    candidates
-        .pop()
-        .map(|(path, session_id, _)| (path, session_id))
+            None
+        });
+    let session = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let path = claude_session_log(roots, &session).ok()??;
+    Some((path, session))
 }
 
-/// Records the Claude logs that existed before a fresh launch. A fresh
-/// conversation must never adopt a paused conversation solely because the
-/// provider has not written its new transcript yet.
-pub(crate) fn claude_log_paths(
-    project_dir: &std::path::Path,
-) -> std::collections::HashSet<std::path::PathBuf> {
-    std::fs::read_dir(project_dir)
-        .ok()
-        .into_iter()
+/// Snapshot both spellings so a fresh launch cannot adopt an older conversation.
+pub(crate) fn claude_log_paths(roots: &[PathBuf]) -> HashSet<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
         .flatten()
         .filter_map(|entry| {
             let path = entry.ok()?.path();
@@ -296,6 +309,35 @@ mod tests {
     }
 
     #[test]
+    fn claude_session_log_requires_one_exact_match_across_project_spellings() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = claude_project_dirs(home.path(), "/workspace/Project Name");
+        let projects = home.path().join(".claude/projects");
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = format!("{id}.jsonl");
+        let write = |project: &str| {
+            let dir = projects.join(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(&name);
+            std::fs::write(&path, "{}\n").unwrap();
+            path
+        };
+        write("-workspace-Other");
+        assert_eq!(claude_session_log(&roots, &id).unwrap(), None);
+        let legacy = write("-workspace-Project Name");
+        assert_eq!(
+            claude_session_log(&roots, &id).unwrap(),
+            Some(legacy.clone())
+        );
+        let current = write("-workspace-Project-Name");
+        assert!(claude_session_log(&roots, &id).is_err());
+        std::fs::remove_file(legacy).unwrap();
+        assert_eq!(claude_session_log(&roots, &id).unwrap(), Some(current));
+        assert_eq!(claude_session_log(&roots, "rotated").unwrap(), None);
+        assert!(claude_session_log(&roots, "../other").is_err());
+    }
+
+    #[test]
     fn discovers_new_log_by_provider_owned_agent_name() {
         let root = tempfile::tempdir().expect("temp dir");
         let path = root.path().join("provider-session.jsonl");
@@ -307,7 +349,7 @@ mod tests {
 
         assert_eq!(
             discover_claude_log_for_session_name(
-                root.path(),
+                &[root.path().to_path_buf()],
                 "Wardian test",
                 &std::collections::HashSet::new(),
             ),
@@ -318,15 +360,19 @@ mod tests {
     #[test]
     fn fresh_discovery_ignores_logs_that_existed_before_launch() {
         let root = tempfile::tempdir().expect("temp dir");
-        let stale_path = root.path().join("paused-provider-session.jsonl");
+        let roots = claude_project_dirs(root.path(), "/workspace/Project Name");
+        for dir in &roots {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let stale_path = roots[1].join("paused-provider-session.jsonl");
         std::fs::write(
             &stale_path,
             "{\"type\":\"custom-title\",\"customTitle\":\"Wardian test\",\"sessionId\":\"paused-provider-session\"}\n",
         )
         .expect("stale log");
-        let ignored = claude_log_paths(root.path());
+        let ignored = claude_log_paths(&roots);
 
-        let fresh_path = root.path().join("fresh-provider-session.jsonl");
+        let fresh_path = roots[0].join("fresh-provider-session.jsonl");
         std::fs::write(
             &fresh_path,
             "{\"type\":\"custom-title\",\"customTitle\":\"Wardian test\",\"sessionId\":\"fresh-provider-session\"}\n",
@@ -334,9 +380,15 @@ mod tests {
         .expect("fresh log");
 
         assert_eq!(
-            discover_claude_log_for_session_name(root.path(), "Wardian test", &ignored),
+            discover_claude_log_for_session_name(&roots, "Wardian test", &ignored),
             Some((fresh_path, "fresh-provider-session".to_string()))
         );
+        std::fs::write(
+            roots[1].join("other.jsonl"),
+            r#"{"agentName":"Wardian test"}"#,
+        )
+        .unwrap();
+        assert!(discover_claude_log_for_session_name(&roots, "Wardian test", &ignored).is_none());
     }
 
     #[test]
