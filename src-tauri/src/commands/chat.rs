@@ -729,12 +729,7 @@ fn collect_agent_chat_events_for_archive_bound(
 pub(crate) fn collect_agent_chat_events_for_boundary(
     snapshot: &AgentArchiveCaptureSnapshot,
 ) -> Result<ArchiveCaptureResult, String> {
-    let mut provider_events = if snapshot.provider == "antigravity"
-        && snapshot
-            .log_path
-            .as_deref()
-            .is_some_and(|path| path.extension().is_some_and(|extension| extension == "db"))
-    {
+    let mut provider_events = if antigravity_database_path(snapshot).is_some() {
         load_provider_log_chat_events(
             &snapshot.session_id,
             &snapshot.provider,
@@ -856,6 +851,16 @@ async fn archive_agent_chat_events_bound(
                 .or(snapshot.fresh_provider_session_id.as_ref())
                 != expected.conversation.as_ref()
             || snapshot.log_path != expected.source_path
+            || antigravity_database_path(&snapshot).is_some_and(|path| {
+                !expected.conversation.as_deref().is_some_and(|id| {
+                    !id.is_empty()
+                        && path.file_stem().is_some_and(|stem| stem == id)
+                        && snapshot
+                            .fresh_provider_session_id
+                            .as_deref()
+                            .is_none_or(|fresh| fresh == id)
+                })
+            })
         {
             return Err(AgentChatTranscriptFailure {
                 stage: ChatTranscriptFailureStage::AgentSnapshot,
@@ -1117,19 +1122,62 @@ async fn archive_agent_chat_events_bound(
         }
     }
 
+    // Unlike JSONL acquisition, the database projector reopens its path.
+    // Fence the read with the identity admitted before waiting for the gate.
+    let verify_database = || -> Result<(), AgentChatTranscriptFailure> {
+        if let Some((path, observed)) = antigravity_database_path(&snapshot)
+            .zip(expected.and_then(|request| request.source.as_ref()))
+        {
+            let current = super::provider_log_acquisition::observe_provider_log_source(path);
+            if !current.is_ok_and(|source| {
+                source.path == observed.path && source.native_identity == observed.native_identity
+            }) {
+                return Err(AgentChatTranscriptFailure {
+                    stage: ChatTranscriptFailureStage::ProviderLogCapture,
+                    message: "Antigravity capture database unavailable or replaced".into(),
+                });
+            }
+        }
+        Ok(())
+    };
+    verify_database()?;
+    if let Some(path) = antigravity_database_path(&snapshot).filter(|_| logging_enabled) {
+        state
+            .conversation_archive
+            .seal_antigravity_disabled_window(&context, path)
+            .map_err(|error| AgentChatTranscriptFailure {
+                stage: ChatTranscriptFailureStage::ProviderLogCapture,
+                message: format!("Antigravity capture cutoff unavailable: {error}"),
+            })?;
+    }
     let native_capture = logging_enabled
         .then(|| load_opencode_db_capture_for_snapshot(&snapshot))
         .flatten();
-    let mut result = collect_agent_chat_events_for_archive_bound(
-        &snapshot,
-        native_capture
-            .as_ref()
-            .map(|capture| capture.events.as_slice()),
-    )
+    let mut result = if let Some(path) =
+        antigravity_database_path(&snapshot).filter(|_| expected.is_some())
+    {
+        // A failed read must release the claim for retry, even if the next
+        // observation has identical main-file and WAL metadata.
+        try_load_antigravity_database_chat_events(
+            &snapshot.session_id,
+            &snapshot.provider,
+            path,
+            true,
+        )
+        .and_then(|events| collect_agent_chat_events_with_provider_events(&snapshot, events, false))
+    } else {
+        collect_agent_chat_events_for_archive_bound(
+            &snapshot,
+            native_capture
+                .as_ref()
+                .map(|capture| capture.events.as_slice()),
+        )
+    }
     .map_err(|message| AgentChatTranscriptFailure {
         stage: ChatTranscriptFailureStage::ProviderProjection,
         message,
     })?;
+    verify_database()?;
     result.background_stop = if logging_enabled {
         CaptureStop::Observed {
             status: "projection".to_string(),
@@ -1218,14 +1266,19 @@ pub(crate) async fn archive_agent_chat_events_until_stable_for_lifecycle(
     }
 }
 
+fn antigravity_database_path(snapshot: &AgentArchiveCaptureSnapshot) -> Option<&Path> {
+    snapshot.log_path.as_deref().filter(|path| {
+        snapshot.provider == "antigravity" && path.extension().is_some_and(|ext| ext == "db")
+    })
+}
+
 fn append_only_provider_log_path(snapshot: &AgentArchiveCaptureSnapshot) -> Option<&Path> {
     let path = snapshot.log_path.as_deref()?;
     if provider_log_path_is_cleared(
         &snapshot.provider,
         path,
         &snapshot.cleared_provider_sessions,
-    ) || (snapshot.provider == "antigravity"
-        && path.extension().is_some_and(|extension| extension == "db"))
+    ) || antigravity_database_path(snapshot).is_some()
     {
         None
     } else {
@@ -1341,6 +1394,28 @@ pub(crate) async fn archive_background_capture_pass(
     }
 }
 
+/// A session may have started with logging off and never run a capture.
+/// Mark it before publishing an enabled policy so even a crash before the
+/// first SQLite query leaves a durable, fail-closed boundary.
+pub(crate) fn mark_antigravity_disabled_window(
+    state: &AppState,
+    snapshot: &AgentArchiveCaptureSnapshot,
+) -> Result<(), String> {
+    // The cached source can still be JSONL when the same conversation
+    // already has SQLite steps. The marker follows the conversation ID.
+    if snapshot.provider != "antigravity" {
+        return Ok(());
+    }
+    let context = conversation_archive_context_from_snapshot(snapshot);
+    if context.provider_source_key.is_some() {
+        state
+            .conversation_archive
+            .discard_agent_with_context(context, &[])
+            .map_err(|error| format!("Antigravity capture cutoff failed: {error}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn record_provider_log_policy_for_snapshot(
     state: &AppState,
     snapshot: &AgentArchiveCaptureSnapshot,
@@ -1356,6 +1431,17 @@ pub(crate) fn record_provider_log_policy_for_snapshot(
     let Some(provider_source_key) = context.provider_source_key.as_deref() else {
         return Ok(());
     };
+    if let Some(path) = antigravity_database_path(snapshot) {
+        if logging_enabled {
+            state
+                .conversation_archive
+                .seal_antigravity_disabled_window(&context, path)
+                .map_err(|error| format!("Antigravity capture cutoff unavailable: {error}"))?;
+        } else {
+            mark_antigravity_disabled_window(state, snapshot)?;
+        }
+        return Ok(());
+    }
     let Some(path) = append_only_provider_log_path(snapshot) else {
         if logging_enabled {
             state
@@ -1872,11 +1958,17 @@ fn load_antigravity_database_chat_events(
     provider: &str,
     path: &Path,
 ) -> Vec<AgentChatEvent> {
-    let Ok(messages) =
-        AntigravityProvider::conversation_native_messages_from_database_since(path, None)
-    else {
-        return Vec::new();
-    };
+    try_load_antigravity_database_chat_events(session_id, provider, path, false).unwrap_or_default()
+}
+
+fn try_load_antigravity_database_chat_events(
+    session_id: &str,
+    provider: &str,
+    path: &Path,
+    require_tools: bool,
+) -> Result<Vec<AgentChatEvent>, String> {
+    let messages =
+        AntigravityProvider::conversation_native_messages_from_database_since(path, None)?;
     let native_source = super::chat_recent_database::Source::open(path).ok();
     let native_session = path.file_stem().and_then(|stem| stem.to_str());
 
@@ -1902,10 +1994,12 @@ fn load_antigravity_database_chat_events(
             Some(event)
         })
         .collect();
-    if let Ok(tools) =
-        crate::providers::antigravity::chat_tools::load_tools(session_id, provider, path)
-    {
-        events.extend(tools);
+    match crate::providers::antigravity::chat_tools::load_tools(session_id, provider, path) {
+        Ok(tools) => events.extend(tools),
+        Err(error) if require_tools => {
+            return Err(format!("failed to read Antigravity tools: {error}"))
+        }
+        Err(_) => {}
     }
     // Stable sort keeps a planner's existing message before its wire-ordered
     // calls. Message IDs were assigned before this projection and stay intact.
@@ -1913,7 +2007,7 @@ fn load_antigravity_database_chat_events(
     for (index, event) in events.iter_mut().enumerate() {
         event.sequence = Some(index as u64 + 1);
     }
-    events
+    Ok(events)
 }
 
 fn antigravity_database_event(

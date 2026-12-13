@@ -246,6 +246,8 @@ struct ConversationCaptureEventScope {
     disabled_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disabled_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_next_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     event_ids: Vec<String>,
 }
@@ -260,6 +262,19 @@ impl ConversationCaptureState {
         let scoped_match = self.skip_event_scopes.iter().any(|scope| {
             if scope.provider_source_key.as_deref() != provider_source_key {
                 return false;
+            }
+            // Database steps have no creation time, and edits can change an
+            // event ID. A missing cutoff after a disable cannot authorize them.
+            if event.provider == "antigravity"
+                && event.source.as_deref() == Some("conversation_database")
+                && scope.disabled_from.is_some()
+                && (scope.disabled_until.is_none()
+                    || scope
+                        .antigravity_next_step
+                        .zip(event.metadata["step_index"].as_u64())
+                        .is_none_or(|(floor, index)| index < floor))
+            {
+                return true;
             }
             if event_ids
                 .iter()
@@ -2336,6 +2351,7 @@ impl ConversationArchiveState {
                             skip_events_at_or_before: None,
                             disabled_from: None,
                             disabled_until: None,
+                            antigravity_next_step: None,
                             event_ids: Vec::new(),
                         });
                     capture_state.skip_event_scopes.len() - 1
@@ -2345,6 +2361,8 @@ impl ConversationArchiveState {
             if scope.disabled_from.is_none() || scope.disabled_until.is_some() {
                 scope.disabled_from = scope.skip_events_at_or_before.clone();
                 scope.disabled_until = None;
+                // A generic close without a database cannot certify this new interval.
+                scope.antigravity_next_step = None;
             }
             let mut seen = scope.event_ids.iter().cloned().collect::<HashSet<_>>();
             for event in events {
@@ -2380,6 +2398,41 @@ impl ConversationArchiveState {
         drop(active);
         self.invalidate_archive_positions(agent_id)?;
         Ok(removed)
+    }
+
+    /// Under the capture policy gate, close an Antigravity interval only after
+    /// observing the selected database. An interrupted enable retries here on
+    /// the next capture, before projecting any rows.
+    pub(crate) fn seal_antigravity_disabled_window(
+        &self,
+        context: &ConversationArchiveContext,
+        path: &std::path::Path,
+    ) -> io::Result<()> {
+        let agent_lock = agent_lock_for(&self.agent_locks, &context.agent_id)?;
+        let _agent_guard = lock_agent_archive(&agent_lock)?;
+        let mut state = read_capture_state(&context.agent_id)?;
+        let Some(scope) = state.skip_event_scopes.iter_mut().find(|scope| {
+            scope.provider_source_key == context.provider_source_key
+                && scope.disabled_from.is_some()
+                && (scope.disabled_until.is_none() || scope.antigravity_next_step.is_none())
+        }) else {
+            return Ok(());
+        };
+        if !context.provider_session_ids.first().is_some_and(|id| {
+            !id.is_empty() && path.file_stem().is_some_and(|stem| stem == id.as_str())
+        }) {
+            return Err(io::Error::other(
+                "Antigravity database does not match the selected conversation",
+            ));
+        }
+        let next = crate::providers::antigravity::AntigravityProvider::next_capture_step(path)
+            .map_err(io::Error::other)?;
+        scope.antigravity_next_step = Some(next.max(scope.antigravity_next_step.unwrap_or(0)));
+        // Discovery can follow an already closed JSONL interval. Keep its time boundary.
+        scope
+            .disabled_until
+            .get_or_insert_with(current_rfc3339_millis);
+        write_capture_state(&context.agent_id, &state)
     }
 
     pub(crate) fn close_agent_capture_disabled_window(

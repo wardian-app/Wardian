@@ -73,7 +73,13 @@ Antigravity stores runtime state under `~/.gemini/antigravity-cli`. Wardian disc
 
 ### Debug First
 
-If Antigravity starts but Wardian does not show assistant text, inspect the conversation cache and transcript path above. If `agy --print` returns empty stdout, check the transcript before treating the run as failed.
+For sessions backed by `conversations/<conversation-id>.db`, Wardian also watches
+the SQLite write-ahead log. With conversation logging enabled, background
+capture saves new answers to the archive that Chat reads. Opening Chat does
+not trigger a database import. When logging resumes, Wardian starts with
+new database steps. Steps already present at that boundary stay excluded.
+
+If Antigravity starts but Wardian does not show assistant text, check which conversation and database or transcript Wardian selected. If `agy --print` returns empty stdout, check the transcript before treating the run as failed.
 
 ## Claude Code (`@anthropic-ai/claude-code`)
 

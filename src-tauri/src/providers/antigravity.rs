@@ -447,6 +447,18 @@ impl AntigravityProvider {
         Ok(metrics)
     }
 
+    /// The first possible new step after the current committed SQLite snapshot.
+    /// Include tools and unfinished steps, whose payloads can still change.
+    pub(crate) fn next_capture_step(path: &Path) -> Result<u64, rusqlite::Error> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let last: Option<u64> =
+            connection.query_row("SELECT MAX(idx) FROM steps", [], |row| row.get(0))?;
+        Ok(last.map_or(0, |step| step.saturating_add(1)))
+    }
+
     /// Returns the newest durable user-message step in an Antigravity
     /// conversation. The step index is the provider-owned receipt cursor used
     /// by the live watcher to acknowledge a submitted turn.
