@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use wardian_core::models::{AgentTelemetry, AppTelemetry};
 
-use super::claude::{claude_is_real_user_query, claude_project_dir_name, claude_status_from_log};
+use super::claude::{claude_is_real_user_query, claude_status_from_log};
 use super::codex::{codex_log_lookup_session_id, codex_session_file_path, codex_status_from_log};
 use super::display_log_path;
 use super::opencode::{

@@ -1,6 +1,7 @@
 //! Ordinary telemetry collection with an injectable OS sampling boundary.
 
 use super::*;
+use crate::manager::claude::{claude_project_dirs, claude_session_log};
 
 #[cfg(test)]
 mod resource_tests;
@@ -244,19 +245,15 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                             }
                         }
                     } else if snap.provider == "claude" && snap.resume_session.is_some() {
-                        // For Claude, if we have a resume_session (Conversation ID), always re-verify
-                        // the path so it updates immediately after a Clear rotation.
-                        if let Some(home) = dirs::home_dir() {
-                            let project_dir = claude_project_dir_name(&snap.folder);
-                            let session_id_to_find = snap.resume_session.as_deref().unwrap();
-                            let candidate = home
-                                .join(".claude")
-                                .join("projects")
-                                .join(&project_dir)
-                                .join(format!("{}.jsonl", session_id_to_find));
-                            if candidate.exists() {
-                                *log_path_lock = Some(candidate);
-                            }
+                        // Clear can rotate the session before the new file exists.
+                        // Never keep capturing the previous or an ambiguous path.
+                        let candidate = dirs::home_dir().and_then(|home| {
+                            let roots = claude_project_dirs(&home, &snap.folder);
+                            claude_session_log(&roots, snap.resume_session.as_deref()?).ok().flatten()
+                        });
+                        if *log_path_lock != candidate {
+                            *log_path_lock = candidate;
+                            *snap.log_last_modified.lock().unwrap() = None;
                         }
                     } else if snap.provider == "pi" {
                         if let Some(provider_session_id) = snap.resume_session.as_deref() {

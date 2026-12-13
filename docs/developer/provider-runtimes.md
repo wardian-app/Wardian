@@ -208,6 +208,19 @@ Claude also runs directly in the real target workspace. Wardian does not use a p
 - Headless runs resume only an identity whose transcript Claude has written. An agent whose first input is headless starts its reserved identity with `--session-id`, as native delivery does.
 - Fresh resume of an existing Wardian agent uses a new transient Claude provider session ID while keeping the Wardian agent ID stable. After launch, Wardian stores the transient Claude ID as the next `resume_session`.
 
+### Transcript discovery
+
+For a resumed session, the watcher and telemetry look for the exact
+`<session-id>.jsonl` in the workspace’s Claude project directory. Each ASCII
+space becomes a hyphen, so `Project Name` becomes `Project-Name`. Wardian also
+checks the older literal-space spelling. If both contain the same session,
+discovery stops until the match is unique. A saved Off agent still needs its
+recorded source, native file identity and archive continuity proof.
+
+Only a fresh launch can adopt a different session by title. It must match a
+single new transcript. Files already present under either spelling before
+launch are excluded, including after Clear.
+
 ### Chat observation identity
 
 Claude assistant narration can arrive through live `stream_json` and its

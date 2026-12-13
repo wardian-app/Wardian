@@ -80,11 +80,7 @@ fn source_roots(config: &AgentConfig, user_home: Option<&Path>) -> Vec<PathBuf> 
             .as_deref()
             .unwrap_or(&config.folder);
         if let Some(home) = user_home {
-            roots.push(
-                home.join(".claude")
-                    .join("projects")
-                    .join(crate::manager::claude::claude_project_dir_name(workspace)),
-            );
+            roots = crate::manager::claude::claude_project_dirs(home, workspace);
         }
     }
     roots
@@ -124,6 +120,12 @@ fn validated_source(
         return None;
     }
     let path = std::fs::canonicalize(&captured.path).ok()?;
+    if config.provider == "claude" {
+        let exact = crate::manager::claude::claude_session_log(roots, session).ok()??;
+        if exact.canonicalize().ok()? != path {
+            return None;
+        }
+    }
     if !roots
         .iter()
         .filter_map(|root| root.canonicalize().ok())
