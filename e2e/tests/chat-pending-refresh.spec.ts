@@ -4,6 +4,63 @@ import { expect, test } from "@playwright/test";
 import { committedChatFixture } from "../../src/test/committedChatFixture";
 import { installWorkbenchIpcMock, makeWorkbenchDocument, makeWorkbenchSurface } from "../fixtures/workbenchIpcMock";
 
+test("Desktop Chat shows the completed answer across a long work tail", async ({ page }) => {
+  const fixture = committedChatFixture();
+  const positioned = { chat_archive_positioned: true };
+  const answer = { ...fixture.events[4], metadata: { ...positioned, provider_phase: "final_answer" } };
+  const tail = Array.from({ length: 283 }, (_, index) => index % 5 === 1
+    ? { ...fixture.events[2], id: "note-" + index, metadata: { ...positioned, provider_phase: "commentary" } }
+    : { ...fixture.events[3], id: "tool-" + index, metadata: positioned });
+  const generation = "a".repeat(64);
+  const initial = { ...fixture.page, presentation: null, generation, revision: `archive1:${generation}:${"b".repeat(64)}`,
+    progress: "archive_history_unverified" as const, events: tail.slice(-80), next_before: "older", latest_answer: answer };
+  await page.addInitScript(() => localStorage.setItem("wardian-settings", JSON.stringify({ state: { gridCardDisplayMode: "chat" }, version: 2 })));
+  const document = makeWorkbenchDocument({ surfaces: [makeWorkbenchSurface("overview", "agents-overview")],
+    shell: { left_sidebar_collapsed: true, right_sidebar_collapsed: true } });
+  await installWorkbenchIpcMock(page, { agents: [{ session_id: initial.session_id, session_name: "Synthetic report review",
+    agent_class: "Coder", provider: "codex", folder: "/workspace/sample", is_off: false }], responses: {
+      load_agent_chat_page: initial,
+      list_provider_model_catalog: { provider: "codex", models: [], default_effort: null, refresh_error: null },
+    },
+    load_result: { source: "primary", document, notice: null, durable_revision: document.revision, durable_token: "synthetic-state" } });
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const scroll = page.getByTestId("agent-chat-scroll-region");
+  await expect(scroll.getByText("Earlier work", { exact: true })).toBeVisible();
+  await expect(scroll.getByText("Load older transcript")).toBeVisible();
+  const response = scroll.getByText("All 42 tests passed.", { exact: true });
+  await expect(response).toBeInViewport();
+  const directory = process.env.WARDIAN_ANSWER_SCREENSHOT_DIR;
+  if (directory) {
+    fs.mkdirSync(directory, { recursive: true });
+    await page.getByTestId("agent-chat-transcript").screenshot({ path: path.join(directory, "desktop-tail-2036.png"), animations: "disabled" });
+  }
+  await page.evaluate(({ initial, tail, answer }) => {
+    const { __TAURI_INTERNALS__: ipc } = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
+    };
+    const invoke = ipc.invoke;
+    ipc.invoke = (command, args) => {
+      if (command !== "load_agent_chat_page" || !args?.cursor) return invoke(command, args);
+      const end = args.cursor === "older" ? tail.length - 80 : Number(args.cursor);
+      const start = Math.max(0, end - 80);
+      return Promise.resolve({ ...initial, latest_answer: null, older_page: true,
+        events: start ? tail.slice(start, end) : [answer, ...tail.slice(0, end)], next_before: start ? String(start) : null });
+    };
+  }, { initial, tail, answer });
+  const older = scroll.getByRole("button", { name: "Load older transcript" });
+  await older.click();
+  await expect(scroll.getByText("Jump to latest")).toBeVisible();
+  await expect(response).toHaveCount(0);
+  await older.click();
+  await older.click();
+  await expect(older).toHaveCount(0);
+  await expect(response).toHaveCount(1);
+  await expect(scroll.getByText("Latest answer")).toHaveCount(0);
+  await scroll.getByText("Jump to latest").click();
+  await expect(scroll.getByText("Latest answer")).toBeVisible();
+  await expect(response).toBeInViewport();
+});
+
 test("Desktop pending Chat keeps its answer in view when earlier history arrives", async ({ page }) => {
   const fixture = committedChatFixture();
   const answer = fixture.events[fixture.events.length - 1];

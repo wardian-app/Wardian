@@ -83,6 +83,8 @@ export interface AgentChatPage {
     recent_admission?: string | null;
     /** Complete owned archive read under a native capture stop; no source renewal authority. */
     archive_read_ready?: boolean;
+    /** Owned answer outside Desktop Recent's contiguous page, independent of turn membership. */
+    latest_answer?: AgentChatEvent | null;
     revision: string;
     /** Optional producer presentation from this same committed view. */
     presentation?: ChatPresentation;

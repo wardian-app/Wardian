@@ -30,6 +30,25 @@ describe("committed turns", () => {
     expect(screen.getByRole("button", { name: "Output for Read sample.json" })).toHaveAttribute("aria-expanded", "true");
   });
 
+  it("keeps a positioned final outside clipped work without upgrading a prefix to a completed turn", () => {
+    const { events, presentation } = committedChatFixture();
+    const answer = { ...events[4], metadata: { chat_archive_positioned: true, provider_phase: "final_answer" } };
+    const note = { ...events[2], metadata: { chat_archive_positioned: true, provider_phase: "commentary" } };
+    const clipped = [events[1], answer, events[3], note];
+    const prefix = { ...presentation, items: presentation.items.slice(1),
+      turns: [{ ...presentation.turns[0], membership_complete: false, prefix_attributed: true, status: "incomplete" as const,
+        references_complete: false, counts_complete: false, answer_recorded: false, answer_item_keys: [], prompt_item_keys: [] }] };
+    for (const typed of [null, prefix]) {
+      const rows = deriveCommittedChatRows(clipped, typed, undefined, true);
+      expect(rows.map((row) => row.kind === "event" ? row.event.id : row.kind)).toEqual(["turn_work", "answer", "turn_work"]);
+    }
+    const unverified = deriveCommittedChatRows([events[1], events[4], events[3], note], prefix);
+    expect(unverified).toHaveLength(1);
+    const view = render(<ChatTranscriptRow {...props} row={unverified[0]} />);
+    expect(screen.queryByText("All 42 tests passed.")).toBeNull();
+    view.unmount();
+  });
+
   it("ticks from the prompt time and removes the live action when the turn closes", () => {
     vi.useFakeTimers();
     try {

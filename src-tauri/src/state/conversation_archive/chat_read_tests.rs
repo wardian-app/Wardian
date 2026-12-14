@@ -1310,6 +1310,7 @@ fn unknown_delivered_input_remains_unresolved_after_native_provider_adoption() {
                 revision: None,
                 detail: None,
                 limit: 8,
+                include_latest_answer: false,
                 logging_enabled: false,
             },
         )
@@ -5818,6 +5819,7 @@ fn normal_archive_capture_groups_qualified_pair_without_rewriting_archive() {
             revision: None,
             detail: None,
             limit: PAGE_ROWS,
+            include_latest_answer: false,
             logging_enabled: true,
         };
         let read_page = archive.archive_chat_reader(ctx.clone(), request).unwrap();

@@ -1319,6 +1319,7 @@ async fn load_client_agent_chat<R: Runtime>(
                 preview: query.recent_preview.unwrap_or(false),
             },
             backing_ids: preview_backing_ids,
+            include_latest_answer: false,
         },
     )
     .await
@@ -2291,6 +2292,7 @@ async fn load_remote_agent_chat<R: Runtime>(
                 preview: query.recent_preview.unwrap_or(false),
             },
             backing_ids: preview_backing_ids,
+            include_latest_answer: false,
         },
     )
     .await

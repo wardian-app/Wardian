@@ -16,7 +16,8 @@ import {
   submitInputToAgent,
   type ChatAttachment,
 } from "../../utils/terminalInput";
-import { ChatTranscriptRow } from "../chat/ChatTranscriptRows";
+import { ChatTranscriptRow, MessageRow } from "../chat/ChatTranscriptRows";
+import { isArchiveReadPage } from "../chat/chatRevalidation";
 import { useChatPages } from "../chat/useChatPages";
 import { loadChatPage } from "../chat/chatPageLoader";
 import { chatReadProgress } from "../chat/chatReadState";
@@ -32,7 +33,7 @@ import {
 } from "../chat/chatPresentation";
 import { chatTranscriptRowKey, type ChatTranscriptRowModel } from "../chat/chatTurns";
 import { deriveCommittedChatRows, useCommittedChatPresentation } from "../chat/committedChatPresentation";
-import { useStableTurnWorkIds } from "../chat/turnWorkRows";
+import { isArchiveAnswer, useStableTurnWorkIds } from "../chat/turnWorkRows";
 import { useChatPresentationScope } from "../chat/chatPreviewIdentity";
 import { useAppShellWorkbenchNavigation } from "../../layout/AppShell";
 import { openFileWithSettings } from "../files/fileOpenRouting";
@@ -188,6 +189,10 @@ export function AgentChatView({
   );
   const chatRows = useStableTurnWorkIds(derivedChatRows, presentationScope);
   const visibleChatRows = chatRows;
+  const answer = page?.latest_answer;
+  const showEarlierAnswer = answer && !chat.browsingOlder && !page.older_page && page.next_before
+    && page.session_id === sessionId && isArchiveReadPage(page) && isArchiveReadPage({ ...page, events: [answer] })
+    && isArchiveAnswer(answer) && shouldShowChatEvent(answer) && !events.some((event) => event.id === answer.id);
   const progressText = page ? chatReadProgress(page.progress, visibleChatRows.length > 0) : null;
   const scrollScope = {
     source: JSON.stringify([sessionId, provider ?? agent?.provider, page?.conversation_id, page?.source_epoch]),
@@ -424,6 +429,12 @@ export function AgentChatView({
                     chat.jumpToLatest();
                   }}
                 >Jump to latest</button>
+              </li>
+            ) : null}
+            {showEarlierAnswer ? (
+              <li key={answer.id} data-chat-row-key={chatEventDisplayKey(answer)}>
+                <p className="text-xs text-muted-neutral">Latest answer</p>
+                <MessageRow answer event={answer} linkHandling={markdownLinkHandling} onLoadDetail={loadDetail} />
               </li>
             ) : null}
             {page?.next_before ? (

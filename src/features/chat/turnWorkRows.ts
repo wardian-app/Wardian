@@ -11,7 +11,17 @@ type WorkGroup = Extract<PresentedChatRow, { kind: "work_group" }>;
 
 const isPrompt = (row: ChatTranscriptRowModel) => row.kind === "event" && row.event.kind === "message" && row.event.role === "user";
 const isAssistantMessage = (row: PresentedChatRow) =>
-  row.kind === "event" && row.event.kind === "message" && row.event.role === "assistant";
+  row.kind === "event" && row.event.kind === "message" && row.event.role === "assistant"
+  && row.event.metadata.provider_phase !== "commentary";
+
+/** Evidence for a standalone answer, independent of request or turn membership. */
+export function isArchiveAnswer(event: AgentChatEvent): boolean {
+  return event.kind === "message" && event.role === "assistant"
+    && event.metadata.chat_archive_positioned === true && event.metadata.chat_provisional !== true
+    && event.metadata.generated !== true && event.metadata.optimistic !== true
+    && (event.metadata.provider_phase === "final_answer"
+      || (event.metadata.provider_phase == null && event.metadata.chat_archive_answer === true));
+}
 const isEndingNotice = (event: AgentChatEvent) => event.kind === "status" && (event.status === "failed" || event.status === "cancelled");
 const isWorkContent = (row: ChatTranscriptRowModel): row is PresentedChatRow => row.kind === "work_group"
   || (row.kind === "event" && !isApprovalEvent(row.event) && !isEndingNotice(row.event) && !isThinkingIndicator(row.event));
@@ -109,7 +119,14 @@ export function withCollapsedTurnWork(rows: ChatTranscriptRowModel[], options: {
       flush();
       result.push(row);
       prompt = row.kind === "event" ? row.event : null;
-    } else segment.push(row);
+    } else {
+      segment.push(row);
+      // A clipped request can leave its final message between two sets of steps.
+      if (row.kind === "event" && isArchiveAnswer(row.event)) {
+        flush();
+        prompt = null;
+      }
+    }
   }
   flush();
   return result;

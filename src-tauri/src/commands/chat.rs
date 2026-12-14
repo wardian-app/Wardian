@@ -100,6 +100,7 @@ pub async fn load_agent_chat_page<R: tauri::Runtime>(
                 preview: recent_preview.unwrap_or(false),
             },
             backing_ids: preview_backing_ids,
+            include_latest_answer: recent_preview == Some(true),
         },
     )
     .await
@@ -116,6 +117,7 @@ pub(crate) struct RecentChatRead {
 pub(crate) struct PreviewChatRead {
     pub(crate) recent: RecentChatRead,
     pub(crate) backing_ids: Option<Vec<String>>,
+    pub(crate) include_latest_answer: bool,
 }
 
 impl From<RecentChatRead> for PreviewChatRead {
@@ -123,6 +125,7 @@ impl From<RecentChatRead> for PreviewChatRead {
         Self {
             recent,
             backing_ids: None,
+            include_latest_answer: false,
         }
     }
 }
@@ -186,6 +189,7 @@ pub(crate) async fn load_agent_chat_page_with_preview_for_state(
                 revision,
                 detail: detail_ref,
                 limit: recent.limit.unwrap_or(80),
+                include_latest_answer: preview.include_latest_answer,
                 logging_enabled,
             },
         )
@@ -3453,6 +3457,7 @@ mod tests {
             source_epoch: Some("epoch".into()),
             recent_admission: None,
             archive_read_ready: false,
+            latest_answer: None,
             revision: "published-revision".into(),
             presentation: None,
             events: Vec::new(),

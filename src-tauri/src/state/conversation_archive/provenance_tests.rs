@@ -1630,6 +1630,7 @@ fn real_pi_changed_ids_repair_one_row_and_existing_double_rows() {
                     revision: None,
                     detail: None,
                     limit: 8,
+                    include_latest_answer: false,
                     logging_enabled: false,
                 },
             )

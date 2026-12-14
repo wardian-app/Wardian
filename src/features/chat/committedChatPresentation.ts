@@ -4,7 +4,7 @@ import { derivePresentedChatRows, type ChatPresentationBoundary } from "../grid/
 import { withTurnChangeSummaries, type ChatTranscriptRowModel } from "./chatTurns";
 import { isThinkingIndicator, shouldShowChatEvent } from "./chatPresentation";
 import { chatPresentationPayload, qualifiedChatPreviewBridge } from "./chatPreviewIdentity";
-import { markTrailingTurnWork, withCollapsedTurnWork } from "./turnWorkRows";
+import { isArchiveAnswer, markTrailingTurnWork, withCollapsedTurnWork } from "./turnWorkRows";
 import { withoutCodexEchoes } from "./codexEchoes";
 import { withReadableCodexExec } from "./codexExec";
 import { withReadableAntigravitySteps } from "./antigravitySteps";
@@ -112,6 +112,10 @@ export function deriveCommittedChatRows(
     // of this same producer turn still lack metadata for that revision.
     if (events.some((event) => event.metadata.chat_turn_key === turn.turn_key && !refs.has(event.id))) continue;
     const members = events.filter((event) => refs.has(event.id));
+    // A prefix has no answer ownership. Keep a separately proven final in
+    // chronological order if the turn would otherwise bury it as narration.
+    if (members.some((event) => isArchiveAnswer(event) && (prefix || !items.some((item) =>
+      item.kind === "answer" && item.event_refs.includes(event.id))))) continue;
     if (!members.length || [...refs].some((ref) => !byId.has(ref)) || members.some((event) =>
       !["codex", "claude"].includes(event.provider) || (!bridge && event.metadata.chat_provisional === true) || event.metadata.optimistic === true)) continue;
     const row: CommittedTurnRow = { kind: "committed_turn", id: turn.turn_key, turn, items, events: members,
