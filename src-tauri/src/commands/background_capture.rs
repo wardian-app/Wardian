@@ -3,6 +3,33 @@
 use crate::state::background_capture::{CaptureClaim, CaptureRequest, CaptureStop};
 use crate::state::AppState;
 
+/// A watcher can only wake its own runtime's ordinary admission path. No row,
+/// source binding, or logging authority travels on the wake channel.
+pub(crate) async fn capture_watcher_change(
+    state: &AppState,
+    session_id: &str,
+    incarnation: &std::sync::Arc<std::sync::Mutex<String>>,
+) {
+    let Ok(Some(request)) =
+        super::chat::background_capture_request_for_runtime(state, session_id, incarnation).await
+    else {
+        return;
+    };
+    // Only incremental log readers can accelerate capture. OpenCode also
+    // projects its database, even when its event log is JSONL.
+    if request.provider == "opencode"
+        || !request
+            .source
+            .as_ref()
+            .is_some_and(|source| source.path.extension().is_some_and(|ext| ext == "jsonl"))
+    {
+        return;
+    }
+    if let Some(claim) = admit_background_capture(state, request, false).await {
+        run_background_capture(state, claim).await;
+    }
+}
+
 /// Admit before spawning. Both the app and state-only hosts use this dispatch
 /// core, so ordinary telemetry tests exercise the same ownership decision.
 pub(crate) async fn dispatch_background_capture(

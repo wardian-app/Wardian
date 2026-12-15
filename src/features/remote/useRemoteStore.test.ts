@@ -1741,6 +1741,34 @@ describe("useRemoteStore watchlists", () => {
     }
   });
 
+  it.each(["Idle", "Processing"])("wakes %s Chat on a scoped append even after unchanged reads", async (status) => {
+    vi.useFakeTimers();
+    const handlers: StatusStreamHandlers[] = [];
+    const agent = { session_id: "agent-1", session_name: "Coder", agent_class: "Coder", provider: "codex",
+      workspace: "<absolute-workspace-path>", status, latest_text: null };
+    vi.mocked(remoteClient.listAgents).mockResolvedValue([agent]);
+    vi.mocked(remoteClient.openStatusStream).mockImplementation(async (nextHandlers) => {
+      handlers.push(nextHandlers);
+      return { close: vi.fn() } as unknown as WebSocket;
+    });
+    const initial = { ...chatPageFields, events: [chatMessage("a", "First", 1)], next_before: null };
+    const read = vi.mocked(remoteClient.loadAgentChatPage).mockResolvedValueOnce(initial)
+      .mockResolvedValue({ ...initial, unchanged: true, events: [] });
+    useRemoteStore.setState({ activeAgentViewModesById: { "agent-1": "chat" } });
+    await useRemoteStore.getState().load();
+    await useRemoteStore.getState().openAgent("agent-1");
+    await vi.advanceTimersByTimeAsync(21_000);
+    const before = read.mock.calls.length;
+    read.mockResolvedValueOnce({ ...initial, revision: "second", events: [...initial.events, chatMessage("b", "Second", 2)] });
+    handlers[0].onChatChanged?.("other");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(read).toHaveBeenCalledTimes(before);
+    for (let i = 0; i < 8; i++) handlers[0].onChatChanged?.("agent-1");
+    await vi.advanceTimersByTimeAsync(650);
+    expect(useRemoteStore.getState().chatEvents.map((event) => event.text)).toEqual(["First", "Second"]);
+    expect(read).toHaveBeenCalledTimes(before + 1);
+  });
+
   it("lets a roster hint preempt the selected Chat poll deadline", async () => {
     vi.useFakeTimers();
     const handlers: StatusStreamHandlers[] = [];
@@ -2481,8 +2509,9 @@ describe("useRemoteStore watchlists", () => {
     for (let i = 0; i < 3; i += 1) {
       handlers[0]?.onAgents([{
         session_id: "agent-1", session_name: "Alpha", agent_class: "Coder", provider: "codex",
-        workspace: "<absolute-workspace-path>", status: "Processing", latest_text: null,
+        workspace: "<absolute-workspace-path>", status: i === 2 ? "Idle" : "Processing", latest_text: null,
       }]);
+      handlers[0]?.onChatChanged?.("agent-1");
       await vi.advanceTimersByTimeAsync(750);
     }
     expect(remoteClient.loadAgentChatPage).toHaveBeenCalledTimes(1);

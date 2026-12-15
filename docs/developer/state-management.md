@@ -105,6 +105,13 @@ An exact archived tool invocation and result can provide a typed step with
 separate bounded input and output. The ordinary body reference can page through
 both fields.
 
+Live incremental JSONL readers can wake ordinary background capture between
+telemetry passes. Sources requiring full database scans keep their normal
+cadence. A capacity-one channel per runtime coalesces bursts and keeps a pending
+observation during capture. The worker verifies the same runtime, provider,
+conversation, source and logging policy before publication. Telemetry still
+owns periodic discovery and retry, including saved agents without live readers.
+
 Chat reads do not capture, repair or write. Logging disabled preserves access
 to previously authorized archived records within the same scope. Missing or
 ambiguous proof is reported by the reader. Archive cursors rebind only when the

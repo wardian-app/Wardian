@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type { AgentChatEvent, AgentChatPage } from "../../types";
 import { chatPresentationV1 } from "./committedChatPresentation";
@@ -98,7 +99,8 @@ function patchLoadedChatMembers(current: AgentChatEvent[], next: AgentChatPage):
 }
 
 /** Share physical ownership across views using the same stable loader. */
-export function useChatPages(sessionId: string, loader: ChatPageLoader, intervalMs: number, reloadKey: number) {
+export function useChatPages(sessionId: string, loader: ChatPageLoader, intervalMs: number, reloadKey: number,
+  presentationVisible = true) {
   const readPool = chatReadPool(loader);
   const [page, setPage] = useState<AgentChatPage | null>(null);
   const [events, setRenderedEvents] = useState<AgentChatPage["events"]>([]);
@@ -125,6 +127,7 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
   const refresh = useRef<() => void>(() => {});
   const lastReload = useRef(reloadKey);
   const pollInterval = useRef(intervalMs);
+  const visible = useRef(presentationVisible);
   const openedAt = useRef(Date.now());
   const lastActivationVersion = useRef(activationVersion);
   const windowVersion = useRef(0);
@@ -147,6 +150,11 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
     demand?.resolve();
   }, []);
   useEffect(() => { pollInterval.current = intervalMs; }, [intervalMs]);
+  useEffect(() => {
+    const revealed = presentationVisible && !visible.current;
+    visible.current = presentationVisible;
+    if (revealed) refresh.current();
+  }, [presentationVisible]);
 
   useEffect(() => {
     settleOlderDemand();
@@ -175,6 +183,12 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
       if (timer) clearTimeout(timer);
       if (epoch === scope.current) timer = setTimeout(() => { timer = undefined; void poll(); }, delay);
     };
+    const scheduleAfterRead = (delay: number) => {
+      if (queuedRefresh.current && !olderDemand.current) {
+        queuedRefresh.current = false;
+        schedule(0);
+      } else schedule(delay);
+    };
     const poll = async () => {
       if (epoch !== scope.current) return;
       // Another mounted view may have acquired this conversation since our
@@ -182,7 +196,7 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
       const retained = readPool.reads.get(sessionId);
       inFlight.current = retained?.request ?? null;
       physicalReadDone.current = retained?.done ?? null;
-      if (!inFlight.current && document.visibilityState !== "hidden") {
+      if (!inFlight.current && visible.current && document.visibilityState !== "hidden") {
         if (readPool.reads.size >= MAX_PHYSICAL_CHAT_READS) {
           capacityBlocked.current = true;
           queuedRefresh.current = false;
@@ -255,11 +269,15 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
               ...(windowDirection.current === "older" ? { recentPreview: false }
                 : previewBackingIds === undefined ? {} : { previewBackingIds }) });
           if (readingOlder && next.session_id !== sessionId) throw new Error("Conversation changed during older read");
-          if (epoch !== scope.current || requestedWindow !== windowVersion.current || next.session_id !== sessionId) return;
+          if (epoch !== scope.current || requestedWindow !== windowVersion.current) return;
+          if (next.session_id !== sessionId) {
+            scheduleAfterRead(pollInterval.current);
+            return;
+          }
           const previous = latest.current;
           if (!readingOlder && holdsBoundChatWindow(previous, next, eventWindow.current)) {
             setError(null);
-            schedule(pollInterval.current);
+            scheduleAfterRead(pollInterval.current);
             return;
           }
           const browsingOlder = readingOlder || windowDirection.current === "older";
@@ -290,7 +308,7 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
               setBrowsingOlder(false); setLoadingOlder(false);
               // Replacement returns before the ordinary scheduler below. Keep
               // polling canonical capture too, while ending its preview burst.
-              schedule(chatRecentRefreshDelay(pollInterval.current, openedAt.current, Date.now(),
+              scheduleAfterRead(chatRecentRefreshDelay(pollInterval.current, openedAt.current, Date.now(),
                 fresh.length > 0, next.recent_admission != null));
             } else {
               latest.current = null; setPage(null); setEvents([]); setError(null);
@@ -422,9 +440,8 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
         : chatRecentRefreshDelay(pollInterval.current, openedAt.current, Date.now(), eventWindow.current.length > 0,
           // Only admitted state can extend empty-window eligibility to a preview.
           latest.current?.recent_admission != null && windowDirection.current === "recent");
-      const delay = !olderDemand.current && queuedRefresh.current && !inFlight.current ? 0 : ordinaryDelay;
-      if (!inFlight.current && !olderDemand.current) queuedRefresh.current = false;
-      schedule(delay);
+      if (inFlight.current) schedule(ordinaryDelay);
+      else scheduleAfterRead(ordinaryDelay);
     };
     refresh.current = () => {
       if (epoch !== scope.current) return;
@@ -448,8 +465,25 @@ export function useChatPages(sessionId: string, loader: ChatPageLoader, interval
     };
     readPool.settled.add(physicalSettled);
     runScheduledRead.current = poll;
+    // The hint contains no rows. Re-enter normal admission once per burst,
+    // retaining a trailing demand if an older snapshot is still in flight.
+    let hint: ReturnType<typeof setTimeout> | undefined;
+    const wake = () => {
+      if (epoch !== scope.current || !visible.current || document.visibilityState === "hidden" || hint) return;
+      hint = setTimeout(() => {
+        hint = undefined;
+        if (epoch === scope.current && visible.current && document.visibilityState !== "hidden") refresh.current();
+      }, 100);
+    };
+    const subscription = listen<string>("chat-archive-changed", ({ payload }) => {
+      if (payload === sessionId) wake();
+    }).catch(() => undefined); // Polling is independent of the event bridge.
+    document.addEventListener("visibilitychange", wake);
     void poll();
     return () => {
+      document.removeEventListener("visibilitychange", wake);
+      void subscription.then((dispose) => dispose?.());
+      if (hint) clearTimeout(hint);
       readPool.settled.delete(physicalSettled);
       settleOlderDemand(); clearWaiting();
       if (epoch === scope.current) scope.current += 1;

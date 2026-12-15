@@ -4,6 +4,42 @@ import { expect, test } from "@playwright/test";
 import { committedChatFixture } from "../../src/test/committedChatFixture";
 import { installWorkbenchIpcMock, makeWorkbenchDocument, makeWorkbenchSurface } from "../fixtures/workbenchIpcMock";
 
+test("Desktop Chat renders a committed reply between ordinary polls", async ({ page }) => {
+  const fixture = committedChatFixture();
+  const initial = { ...fixture.page, presentation: null, events: fixture.events.slice(0, 1) };
+  await page.addInitScript(() => localStorage.setItem("wardian-settings", JSON.stringify({ state: { gridCardDisplayMode: "chat" }, version: 2 })));
+  const document = makeWorkbenchDocument({ surfaces: [makeWorkbenchSurface("overview", "agents-overview")],
+    shell: { left_sidebar_collapsed: true, right_sidebar_collapsed: true } });
+  await installWorkbenchIpcMock(page, { agents: [{ session_id: initial.session_id, session_name: "Synthetic report review",
+    agent_class: "Coder", provider: "codex", folder: "/workspace/sample", is_off: false }], responses: {
+      load_agent_chat_page: initial,
+      list_provider_model_catalog: { provider: "codex", models: [], default_effort: null, refresh_error: null },
+    },
+    load_result: { source: "primary", document, notice: null, durable_revision: document.revision, durable_token: "synthetic-state" } });
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const scroll = page.getByTestId("agent-chat-scroll-region");
+  await expect(scroll.getByText(initial.events[0].text!, { exact: true })).toBeVisible({ timeout: 20_000 });
+  const answer = scroll.getByText("All 42 tests passed.", { exact: true });
+  await expect(answer).toHaveCount(0);
+  const started = Date.now();
+  await page.evaluate((reply) => {
+    const { __TAURI_INTERNALS__: ipc, __WARDIAN_WORKBENCH_IPC_MOCK__: runtime } = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
+      __WARDIAN_WORKBENCH_IPC_MOCK__: { emit: (event: string, payload: unknown) => void };
+    };
+    const invoke = ipc.invoke;
+    ipc.invoke = (command, args) => command === "load_agent_chat_page" ? Promise.resolve(reply) : invoke(command, args);
+    runtime.emit("chat-archive-changed", reply.session_id);
+  }, { ...initial, revision: "reply", events: fixture.events });
+  await answer.waitFor({ state: "visible", timeout: 2000 });
+  console.log("Desktop append to visible", Date.now() - started);
+  const directory = process.env.WARDIAN_ARRIVAL_SCREENSHOT_DIR;
+  if (directory) {
+    fs.mkdirSync(directory, { recursive: true });
+    await page.getByTestId("agent-chat-transcript").screenshot({ path: path.join(directory, "desktop-arrival.png"), animations: "disabled" });
+  }
+});
+
 test("Desktop Chat shows the completed answer across a long work tail", async ({ page }) => {
   const fixture = committedChatFixture();
   const positioned = { chat_archive_positioned: true };

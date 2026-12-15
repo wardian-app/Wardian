@@ -260,6 +260,14 @@ replay boundary also canonicalizes legacy archived roles from their persisted
 `input_origin` metadata; historical archive files do not need a destructive
 rewrite to display the corrected classification.
 
+After a successful archive append, Desktop receives `chat-archive-changed`
+with the session ID. Remote clients opt in with `chat_changes: true` on the
+status socket ticket frame. The server checks the session again and sends
+`{"type":"chat_changed","session_ids":[...]}` for IDs in the current roster.
+Older clients continue receiving roster frames alone. No message text, cursor
+or access grant travels with a hint. Visible readers coalesce hints for their
+own session and request a normal bounded page. Polling covers missed hints.
+
 ### Chat row revalidation
 
 `load_agent_chat_page` also supports bounded source-row renewal through its

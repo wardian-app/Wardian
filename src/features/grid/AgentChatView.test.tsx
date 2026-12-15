@@ -147,6 +147,72 @@ function olderReadPage(overrides: Partial<AgentChatPage> = {}): AgentChatPage {
 }
 
 describe("AgentChatView", () => {
+  it("leaves the fast read slot to visible cards and catches up on reveal", async () => {
+    vi.useFakeTimers();
+    const reads: string[] = [];
+    invokeMock.mockImplementation((command, args) => {
+      if (command !== "load_agent_chat_page") return Promise.resolve([]);
+      const session = (args as { sessionId: string }).sessionId;
+      reads.push(session);
+      return Promise.resolve(olderReadPage({ session_id: session, progress: "ready", next_before: null,
+        events: [event({ id: session, session_id: session, text: session })] }));
+    });
+    const cards = (visible: boolean) => <>
+      <AgentChatView sessionId="resident" presentationVisible={visible} readOnly deferModelDiscovery />
+      <AgentChatView sessionId="active" readOnly deferModelDiscovery />
+    </>;
+    const view = render(cards(true));
+    await act(async () => {});
+    reads.length = 0;
+    const announce = () => {
+      for (const [name, handle] of listenMock.mock.calls) {
+        if (name !== "chat-archive-changed") continue;
+        for (const id of ["resident", "active"]) handle({ event: name, id: 1, payload: id });
+      }
+    };
+    announce();
+    view.rerender(cards(false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    announce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(reads).toEqual(["active", "active"]);
+    view.rerender(cards(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(reads).toEqual(["active", "active", "resident"]);
+  });
+
+  it("renders scoped archive appends ahead of the next poll, including during an older snapshot", async () => {
+    vi.useFakeTimers();
+    const first = olderReadPage({ progress: "ready", next_before: null,
+      events: [event({ id: "first", text: "Initial report" })] });
+    const stale = deferred<AgentChatPage>();
+    let reads = 0;
+    const latest = { ...first, revision: "next", events: [...first.events, event({ id: "new", text: "Fresh reply" })] };
+    invokeMock.mockImplementation((command) => {
+      if (command !== "load_agent_chat_page") return Promise.resolve([]);
+      reads++;
+      return reads === 2 ? stale.promise : Promise.resolve(reads === 1 ? first : latest);
+    });
+    render(<AgentChatView sessionId="agent-1" readOnly deferModelDiscovery />);
+    await act(async () => {});
+    const appended = (id: string) => listenMock.mock.calls.find(([name]) => name === "chat-archive-changed")
+      ?.[1]({ event: "chat-archive-changed", id: 1, payload: id });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    appended("other");
+    await advance(500);
+    expect(reads).toBe(1);
+    appended("agent-1");
+    await advance(150);
+    expect(reads).toBe(2);
+    for (let i = 0; i < 8; i++) appended("agent-1");
+    await advance(150);
+    expect(reads).toBe(2);
+    stale.resolve({ ...first, unchanged: true, events: [] });
+    await advance(10);
+    expect(screen.getByText("Fresh reply")).toBeVisible();
+    expect(reads).toBe(3);
+  });
+
   it.each(["watch", "cold-native"])("switches a %s legacy preview once, preserving shared expansion through canonical closure", async (source) => {
     vi.useFakeTimers();
     const fixture = previewIdentityFixture("agent-1");

@@ -663,6 +663,11 @@ const ensureStatusStream = async (set: RemoteSet, get: RemoteGet) => {
 
   try {
     const socket = await remoteClient.openStatusStream({
+      onChatChanged: (id) => {
+        if (isCurrentStatusStreamAttempt(attempt) && id === get().activeAgentId) {
+          scheduleBackgroundActiveChatRefresh(set, get);
+        }
+      },
       onAgents: (agents) => {
         if (!isCurrentStatusStreamAttempt(attempt)) return;
         statusStreamReconnectAttempts = 0;

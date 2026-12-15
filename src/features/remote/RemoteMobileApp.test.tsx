@@ -1065,7 +1065,7 @@ describe("RemoteMobileApp", () => {
     });
     expect(MockWebSocket.instances[0]?.url).toContain("/remote/api/status-stream");
     MockWebSocket.instances[0]?.emit("open");
-    expect(JSON.parse(MockWebSocket.instances[0]?.sent[0] ?? "{}")).toEqual({ ticket: "ws-ticket-1" });
+    expect(JSON.parse(MockWebSocket.instances[0]?.sent[0] ?? "{}")).toEqual({ ticket: "ws-ticket-1", chat_changes: true });
 
     expect(screen.queryByLabelText("Prompt")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Broadcast" })).not.toBeInTheDocument();

@@ -1299,8 +1299,16 @@ pub(crate) async fn background_capture_request(
         Some(agent) => agent.current_status.clone(),
         None => return Ok(None),
     };
+    background_capture_request_for_runtime(state, session_id, &incarnation).await
+}
+
+pub(super) async fn background_capture_request_for_runtime(
+    state: &AppState,
+    session_id: &str,
+    incarnation: &Arc<Mutex<String>>,
+) -> Result<Option<CaptureRequest>, String> {
     let snapshot =
-        agent_archive_capture_snapshot_bound(state, session_id, Some(&incarnation)).await?;
+        agent_archive_capture_snapshot_bound(state, session_id, Some(incarnation)).await?;
     // An absent source is bound watch-only capture. Observation failure is a
     // bound retry request, never permission for unbound provider acquisition.
     let source = snapshot
@@ -1312,7 +1320,7 @@ pub(crate) async fn background_capture_request(
         .conversation_logging;
     Ok(Some(CaptureRequest {
         session_id: snapshot.session_id,
-        incarnation,
+        incarnation: incarnation.clone(),
         provider: snapshot.provider,
         conversation: snapshot
             .resume_session

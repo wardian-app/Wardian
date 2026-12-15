@@ -2545,7 +2545,7 @@ async fn handle_status_socket(ctx: RemoteGatewayContext, mut socket: WebSocket) 
                 return;
             }
         };
-    let ticket = match parse_status_socket_ticket_message(first_message) {
+    let (ticket, chat_changes) = match parse_status_socket_ticket_message(first_message) {
         Ok(ticket) => ticket,
         Err(code) => {
             send_status_socket_error(&mut socket, code).await;
@@ -2582,6 +2582,8 @@ async fn handle_status_socket(ctx: RemoteGatewayContext, mut socket: WebSocket) 
         }
     }
 
+    let mut changes = state.conversation_archive.subscribe_changes();
+    let mut next_hint = tokio::time::Instant::now();
     'stream: loop {
         let session_active = remote_session_is_active(&state, &ticket_record.session_id).await;
         if !session_active {
@@ -2607,6 +2609,30 @@ async fn handle_status_socket(ctx: RemoteGatewayContext, mut socket: WebSocket) 
         loop {
             tokio::select! {
                 _ = &mut next_tick => break,
+                // Bound session revalidation and socket traffic even during a
+                // multi-agent burst. Hints never restart the roster deadline.
+                first = async {
+                    tokio::time::sleep_until(next_hint).await;
+                    changes.recv().await
+                }, if chat_changes => {
+                    let Ok(first) = first else { continue };
+                    let mut ids = std::collections::BTreeSet::from([first]);
+                    for _ in 0..changes.len() {
+                        let Ok(id) = changes.try_recv() else { break };
+                        ids.insert(id);
+                    }
+                    ids.retain(|id| agents.iter().any(|agent| agent.session_id == *id));
+                    if ids.is_empty() { continue; }
+                    if !remote_session_is_active(&state, &ticket_record.session_id).await {
+                        send_status_socket_error(&mut socket, "session_expired").await;
+                        break 'stream;
+                    }
+                    let hint = serde_json::json!({ "type": "chat_changed", "session_ids": ids });
+                    if socket.send(Message::Text(hint.to_string().into())).await.is_err() {
+                        break 'stream;
+                    }
+                    next_hint = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+                }
                 message = socket.recv() => {
                     let action = match message {
                         Some(Ok(message)) => status_stream_client_message_action(Some(message)),
@@ -2639,7 +2665,7 @@ fn status_stream_client_message_action(
     }
 }
 
-fn parse_status_socket_ticket_message(message: Message) -> Result<String, &'static str> {
+fn parse_status_socket_ticket_message(message: Message) -> Result<(String, bool), &'static str> {
     let Message::Text(text) = message else {
         return Err("invalid_ticket_message");
     };
@@ -2651,7 +2677,7 @@ fn parse_status_socket_ticket_message(message: Message) -> Result<String, &'stat
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("invalid_ticket_message")?;
-    Ok(ticket.to_string())
+    Ok((ticket.to_string(), value["chat_changes"] == true))
 }
 
 #[cfg(test)]
@@ -5135,7 +5161,12 @@ mod tests {
         let message = axum::extract::ws::Message::Text(r#"{"ticket":"ticket-1"}"#.into());
         assert_eq!(
             parse_status_socket_ticket_message(message).expect("ticket message"),
-            "ticket-1"
+            ("ticket-1".into(), false)
+        );
+        let subscribed = Message::Text(r#"{"ticket":"ticket-2","chat_changes":true}"#.into());
+        assert_eq!(
+            parse_status_socket_ticket_message(subscribed).unwrap(),
+            ("ticket-2".into(), true)
         );
 
         let message = axum::extract::ws::Message::Text(r#"{"ticket":""}"#.into());

@@ -56,6 +56,7 @@ interface AgentChatViewBaseProps {
   className?: string;
   workspacePath?: string | null;
   refreshIntervalMs?: number;
+  presentationVisible?: boolean;
   /** Blocks chat mutations for explicitly read-only presentations; history still pages normally. */
   readOnly?: boolean;
   /** Discover provider models only after an explicit picker activation on history-first surfaces. */
@@ -89,6 +90,7 @@ export function AgentChatView({
   className = "",
   workspacePath,
   refreshIntervalMs = CHAT_REFRESH_INTERVAL_MS,
+  presentationVisible = true,
   readOnly = false,
   deferModelDiscovery = false,
   autoFocusComposer = false,
@@ -99,7 +101,7 @@ export function AgentChatView({
 }: AgentChatViewProps) {
   const [awaitingResponse, setAwaitingResponse] = useState<AwaitingResponseMarker | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const chat = useChatPages(sessionId, loadChatPage, refreshIntervalMs, reloadKey);
+  const chat = useChatPages(sessionId, loadChatPage, refreshIntervalMs, reloadKey, presentationVisible);
   const { events, page, loadingOlder, loadOlder, loadDetail, loadStepDetail, reset: resetChat, isCurrentScope: isCurrentChatScope } = chat;
   const error = chat.error;
   const loadState: LoadState = events.length === 0 && chat.waiting ? "waiting"
