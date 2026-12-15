@@ -48,7 +48,7 @@ import { useGardenTerrain } from "../features/garden/useGardenTerrain";
 import { useTerrainChanges } from "../features/garden/useTerrainChanges";
 import { useTerrainOpen } from "../features/garden/useTerrainOpen";
 import { basename as terrainCellName } from "../features/garden/terrain";
-import type { TerrainViewport } from "../features/garden/terrainFrontier";
+import { canvasWorldViewport } from "../features/garden/canvasVisibility";
 import { useGardenStore } from "../store/useGardenStore";
 import { gardenLiveKeys } from "../features/garden/gardenLiveEntities";
 import { useAgentRosterStore } from "../features/agents/useAgentRosterStore";
@@ -158,8 +158,14 @@ export const GardenView: React.FC<GardenViewProps> = ({
     missingAnchor < 0 ? initialSurfaceState?.selected_unit_key ?? null : restoredTrail.length ? unitKey(restoredTrail[restoredTrail.length - 1].ref) : null,
   );
   const handledRevealSequence = useRef<number | null>(null);
-  const [trail, setTrail] = useState<GardenNavigationFrame[]>(restoredTrail);
-  const [camera, setCamera] = useState<GardenCamera | undefined>(initialSurfaceState?.camera);
+  const [{ trail, camera, candidate }, setNavigation] = useState<{
+    trail: GardenNavigationFrame[];
+    camera?: GardenCamera;
+    candidate: GardenNavigationFrame | null;
+  }>({ trail: restoredTrail, camera: initialSurfaceState?.camera, candidate: null });
+  const setCamera = useCallback((camera: GardenCamera) => setNavigation((state) => ({ ...state, camera })), []);
+  const setTrail = useCallback((trail: GardenNavigationFrame[]) => setNavigation((state) => ({ ...state, trail })), []);
+  const setCandidate = (candidate: GardenNavigationFrame | null) => setNavigation((state) => ({ ...state, candidate }));
   const [contentsCache] = useState(createGardenContentsCache);
   const [draggingAgentId, setDraggingAgentId] = useState<string | null>(null);
   const viewRef = useRef<HTMLDivElement>(null);
@@ -167,7 +173,6 @@ export const GardenView: React.FC<GardenViewProps> = ({
   const motion = useGardenCameraMotion(camera, setCamera);
   const panStart = useRef<{ pointer: number; x: number; y: number; camera: GardenCamera } | null>(null);
   const panned = useRef(false);
-  const [candidate, setCandidate] = useState<GardenNavigationFrame | null>(null);
   const [timeLens, setTimeLens] = useState<GardenTimeLens>(initialSurfaceState?.time_lens ?? "recent");
   const currentFrame = trail[trail.length - 1];
   const {
@@ -351,11 +356,13 @@ export const GardenView: React.FC<GardenViewProps> = ({
     ? activeSelectionKey.slice("agent:".length)
     : null;
 
-  // Terrain is ingested against the visible world rectangle, so the canvas
-  // reports its viewport up. It arrives already coalesced to one value per
-  // animation frame; the expansion pass inside the hook debounces on top of
-  // that, so a pan produces listings once it settles rather than while it moves.
-  const [viewport, setViewport] = useState<TerrainViewport | null>(null);
+  // The camera already describes the visible world. Only resize needs to
+  // report back from the canvas, otherwise every zoom renders the map again.
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const viewport = useMemo(() => {
+    const world = camera && canvasWorldViewport(camera, size, 0);
+    return world && camera ? { scale: camera.scale, world } : null;
+  }, [camera, size]);
   const terrainEnabled = visibility === "visible" && rendererActive;
   const terrain = useGardenTerrain({
     enabled: terrainEnabled,
@@ -449,7 +456,7 @@ export const GardenView: React.FC<GardenViewProps> = ({
       setTrail(ancestors);
       setSelectedKey(ancestors.length ? unitKey(ancestors[ancestors.length - 1].ref) : null);
     }
-  }, [agentUnits, filteredAgents, rendererActive, trail]);
+  }, [agentUnits, filteredAgents, rendererActive, trail, setCamera, setTrail]);
   const boundsFor = (ref: GardenEntityRef): GardenWorldBounds | undefined => {
     // Relationship ports travel to another inhabitant; they do not nest that agent inside a label.
     if (ref.kind === "agent") {
@@ -544,7 +551,6 @@ export const GardenView: React.FC<GardenViewProps> = ({
     if (!length) onSelectionChange(new Set());
   };
   const selectionRef = activeSelectionKey ? { kind: activeSelectionKey.slice(0, activeSelectionKey.indexOf(":")), id: activeSelectionKey.slice(activeSelectionKey.indexOf(":") + 1) } as GardenEntityRef : null;
-  const interiorOpen = !!currentFrame && currentFrame.ref.kind !== "district";
 
   const wheelAction = useRef<(event: WheelEvent) => void>(() => undefined);
   wheelAction.current = (event) => {
@@ -553,35 +559,44 @@ export const GardenView: React.FC<GardenViewProps> = ({
     if (event.altKey) return;
     event.preventDefault(); event.stopPropagation(); motion.cancel();
     const rect = viewRef.current.getBoundingClientRect();
-    const next = zoomAt({ x: event.clientX - rect.left, y: event.clientY - rect.top }, camera,
-      wheelZoomFactor(
-        event.deltaY,
-        event.deltaMode,
-        selectionRef ? GARDEN_DETAIL_WHEEL_ZOOM_STEP : GARDEN_WHEEL_ZOOM_STEP,
-      ), { min: Math.min(.04, camera.scale), max: 100000 });
-    setCamera(next);
-    if (event.deltaY < 0 && !interiorOpen && !candidate) {
-      const unit = agentUnits.find((item) => {
-        const screen = projectBounds(agentCellBounds(item.position), next);
-        return screen.width >= 90 && event.clientX - rect.left >= screen.x && event.clientX - rect.left <= screen.x + screen.width
-          && event.clientY - rect.top >= screen.y && event.clientY - rect.top <= screen.y + screen.height;
-      });
-      if (unit) setCandidate({ ref: unit.ref, label: unit.label, bounds: agentCellBounds(unit.position), camera });
-    }
-    if (event.deltaY < 0 && candidate?.bounds && candidate.bounds.width * next.scale >= 540) {
-      const screen = projectBounds(candidate.bounds, next);
-      const x = event.clientX - rect.left, y = event.clientY - rect.top;
-      if (x >= screen.x && x <= screen.x + screen.width && y >= screen.y && y <= screen.y + screen.height) {
-        setTrail(enterGardenObject(trail, candidate)); setCandidate(null);
+    const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const { deltaY, deltaMode } = event;
+    const parent = trail[trail.length - 2];
+    const parentBounds = deltaY > 0 && parent && !parent.bounds ? boundsFor(parent.ref) : undefined;
+
+    // React can batch multiple inputs before a paint. Fold each pointer and
+    // delta into the previous result, including crossings in either direction.
+    setNavigation(({ trail, camera, candidate }) => {
+      if (!camera) return { trail, camera, candidate };
+      const current = trail[trail.length - 1];
+      const selected = selectedKey ?? (trail.length === 0 ? externalAgentKey : null);
+      const step = selected ? GARDEN_DETAIL_WHEEL_ZOOM_STEP : GARDEN_WHEEL_ZOOM_STEP;
+      const next = zoomAt(point, camera, wheelZoomFactor(deltaY, deltaMode, step), { min: Math.min(.04, camera.scale), max: 100000 });
+      const containsPointer = (bounds: GardenWorldBounds) => {
+        const screen = projectBounds(bounds, next);
+        return point.x >= screen.x && point.x <= screen.x + screen.width
+          && point.y >= screen.y && point.y <= screen.y + screen.height;
+      };
+      if (deltaY < 0 && (!current || current.ref.kind === "district") && !candidate) {
+        const unit = agentUnits.find((item) => {
+          const bounds = agentCellBounds(item.position);
+          return bounds.width * next.scale >= 90 && containsPointer(bounds);
+        });
+        if (unit) candidate = { ref: unit.ref, label: unit.label, bounds: agentCellBounds(unit.position), camera };
       }
-    }
-    if (event.deltaY > 0 && currentFrame?.bounds && currentFrame.ref.kind !== "district") {
-      const parent = trail[trail.length - 2];
-      const parentBounds = parent?.bounds ?? (parent ? boundsFor(parent.ref) : undefined);
-      // Small seeds must return after their parent has reappeared, not to an inert magnified shell.
-      const exitWidth = parentBounds ? Math.min(140, currentFrame.bounds.width / parentBounds.width * 2000) : 140;
-      if (currentFrame.bounds.width * next.scale < exitWidth) setTrail(trail.slice(0, -1));
-    }
+      if (deltaY < 0 && candidate?.bounds && candidate.bounds.width * next.scale >= 540 && containsPointer(candidate.bounds)) {
+        trail = enterGardenObject(trail, candidate);
+        candidate = null;
+      }
+      if (deltaY > 0 && current?.bounds && current.ref.kind !== "district") {
+        const ancestor = trail[trail.length - 2];
+        const bounds = ancestor?.bounds ?? (ancestor === parent ? parentBounds : undefined);
+        // Small seeds must return after their parent has reappeared.
+        const exitWidth = bounds ? Math.min(140, current.bounds.width / bounds.width * 2000) : 140;
+        if (current.bounds.width * next.scale < exitWidth) trail = trail.slice(0, -1);
+      }
+      return { camera: next, trail, candidate };
+    });
   };
   useEffect(() => {
     const element = viewRef.current;
@@ -770,7 +785,7 @@ export const GardenView: React.FC<GardenViewProps> = ({
           highlightedPaths={highlightedPaths}
           onSelectPath={handleSelectPath}
           onOpenPath={(path) => enterObject({ kind: terrain.cells.some((cell) => cell.path === path && cell.isDir) ? "workspace" : "path", id: path })}
-          onViewportChange={setViewport}
+          onSizeChange={setSize}
           onSelect={selectObject}
           onOpenAgent={(agentId) => (onOpenAgent ?? onOpenAgentInGrid)?.(agentId)}
           onOpenSkill={(glyph) => openLibraryAt("skills", glyph.entryRef)}

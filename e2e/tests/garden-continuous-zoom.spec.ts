@@ -22,6 +22,47 @@ async function wheel(page: Page, cell: Locator, delta: number) {
   return { before, after: await box(cell), x, y };
 }
 
+test("a single wheel burst preserves every pointer, reversal and detail crossing", async ({ page }) => {
+  await installGardenCompositionMock(page, { extraAgents: 30 });
+  await page.goto("/");
+  const canvas = garden(page).locator(".garden-canvas");
+  const target = garden(page).locator(`[data-garden-object="agent:${GARDEN_AGENT}"]`);
+  await expect(canvas).toHaveAttribute("data-garden-fit", /.+/);
+  await expect(target).toBeAttached();
+  const signal = await box(target);
+  const x = Math.round(signal.x + signal.width / 2);
+  const y = Math.round(signal.y + signal.height / 2);
+  const cell = agentCell(page);
+  const burst = (samples: { clientX: number; clientY: number; deltaY: number }[]) =>
+    canvas.evaluate((element, events) => {
+      for (const event of events) element.dispatchEvent(new WheelEvent("wheel", { ...event, bubbles: true, cancelable: true }));
+    }, samples);
+
+  // Cross both the preview and entry thresholds before React can commit.
+  const fit = await canvas.getAttribute("data-garden-fit");
+  const scale = Number(fit?.split(",")[2]);
+  expect(scale).toBeGreaterThan(0);
+  const steps = Math.ceil(Math.log(640 / (32 * scale)) / Math.log(GARDEN_WHEEL_ZOOM_STEP));
+  const forward = Array.from({ length: steps }, () => ({ clientX: x, clientY: y, deltaY: -120 }));
+  await burst(forward);
+  await expect(breadcrumb(page)).toContainText("Moss Designer");
+  const start = await box(cell);
+  if (process.env.WARDIAN_GARDEN_ZOOM_SCREENSHOTS) {
+    await garden(page).locator(".garden-view").screenshot({ path: `${process.env.WARDIAN_GARDEN_ZOOM_SCREENSHOTS}/garden-burst-2054.png` });
+  }
+  expect(start.width).toBeCloseTo(32 * scale * GARDEN_WHEEL_ZOOM_STEP ** steps, 0);
+
+  // Equal opposite deltas around different points restore scale but translate the world.
+  const second = x + 80;
+  await burst([{ clientX: x, clientY: y, deltaY: -120 }, { clientX: second, clientY: y, deltaY: 120 }]);
+  const shifted = start.x + (second - x) * (1 - 1 / GARDEN_WHEEL_ZOOM_STEP);
+  await expect.poll(async () => (await box(cell)).x).toBeCloseTo(shifted, 0);
+  expect((await box(cell)).width).toBeCloseTo(start.width, 0);
+  await burst(forward.map((event) => ({ ...event, deltaY: 120 })));
+  await expect(breadcrumb(page)).not.toContainText("Moss Designer");
+  await expect(cell).toHaveCount(0);
+});
+
 test.describe("Garden continuous world zoom", () => {
   let bridge: Awaited<ReturnType<typeof installGardenCompositionMock>>;
   test.beforeEach(async ({ page }) => {

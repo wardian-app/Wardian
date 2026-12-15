@@ -105,7 +105,6 @@ describe("Garden semantic controls", () => {
   it("keeps the backing canvas drawable across zero-size mount, resize, hide and restore without reporting a fake viewport", () => {
     let measured = { width: 0, height: 0 };
     let resize = () => {};
-    const frames: FrameRequestCallback[] = [];
     const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => measured.width);
     const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => measured.height);
     const originalObserver = globalThis.ResizeObserver;
@@ -115,28 +114,23 @@ describe("Garden semantic controls", () => {
       unobserve() {}
       disconnect() {}
     };
-    const frame = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((callback) => { frames.push(callback); return frames.length; });
-    const flushFrames = () => act(() => { const queued = frames.splice(0); queued.forEach((callback) => callback(0)); });
-    const onViewportChange = vi.fn();
+    const onSizeChange = vi.fn();
     try {
-      render(<GardenCanvas {...defaults} camera={{ scale: 1, position: { x: 0, y: 0 } }} onViewportChange={onViewportChange} />);
+      render(<GardenCanvas {...defaults} camera={{ scale: 1, position: { x: 0, y: 0 } }} onSizeChange={onSizeChange} />);
       const stage = screen.getByTestId("garden-stage");
       expect(stage).toHaveAttribute("data-width", "1");
       expect(stage).toHaveAttribute("data-height", "1");
-      flushFrames();
-      expect(onViewportChange).not.toHaveBeenCalled();
+      expect(onSizeChange).toHaveBeenLastCalledWith(measured);
       for (const next of [{ width: 800, height: 600 }, { width: 0, height: 600 }, { width: 800, height: 0 }, { width: 0, height: 0 }, { width: 640, height: 480 }]) {
-        onViewportChange.mockClear();
+        onSizeChange.mockClear();
         act(() => { measured = next; resize(); });
         expect(stage).toHaveAttribute("data-width", String(Math.max(1, next.width)));
         expect(stage).toHaveAttribute("data-height", String(Math.max(1, next.height)));
-        flushFrames();
-        if (next.width && next.height) expect(onViewportChange).toHaveBeenCalledWith({ scale: 1, world: { x: -0, y: -0, ...next } });
-        else expect(onViewportChange).not.toHaveBeenCalled();
+        expect(onSizeChange).toHaveBeenCalledWith(next);
         expect(screen.getByTestId("garden-stage")).toBe(stage);
       }
     } finally {
-      width.mockRestore(); height.mockRestore(); globalThis.ResizeObserver = originalObserver; frame.mockRestore();
+      width.mockRestore(); height.mockRestore(); globalThis.ResizeObserver = originalObserver;
     }
   });
 
