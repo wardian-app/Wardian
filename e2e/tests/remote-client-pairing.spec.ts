@@ -3,6 +3,38 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { installWorkbenchIpcMock } from "../fixtures/workbenchIpcMock";
 
+test("Remote Access identifies a blocked loopback port and disables pairing while retrying", async ({ page }) => {
+  const failure = "Loopback port 41241 is already in use.";
+  await installWorkbenchIpcMock(page, { responses: {
+    load_remote_access_status: "enabled",
+    load_remote_gateway_config: {
+      schema_version: 1, enabled: true, canonical_origin: "https://gateway.example",
+      client_origin_allowlist: [], loopback_host: "127.0.0.1", loopback_port: 41241,
+      gateway_identity_public_key: "example-key", gateway_identity_fingerprint: "example-fingerprint",
+    },
+    load_remote_gateway_bind_failure: failure,
+    list_remote_devices: [], list_pending_remote_pairing_requests: [],
+    load_remote_setup_check: {
+      overall_status: "needs_action",
+      checks: [{ id: "local_gateway_bind", label: "Wardian local gateway", status: "error", message: failure, details: null }],
+    },
+  } });
+  await page.goto("/");
+  await page.locator('[data-testid="sidebar-tab-settings"]').click();
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByRole("button", { name: "Remote Access", exact: true }).click();
+  const section = dialog.getByRole("region", { name: "Remote Access", exact: true }).last();
+  await expect(section.getByText("Retrying", { exact: true })).toBeVisible();
+  await expect(section.getByRole("alert")).toHaveText(`${failure} Wardian will retry automatically.`);
+  await expect(section.getByRole("button", { name: "Create pairing code" })).toBeDisabled();
+
+  const directory = process.env.WARDIAN_GATEWAY_BIND_SCREENSHOT_DIR;
+  if (directory) {
+    mkdirSync(directory, { recursive: true });
+    await dialog.screenshot({ path: path.join(directory, "remote-access-bind-retry.png") });
+  }
+});
+
 for (const width of [1920, 1024, 800, 740]) {
   test(`remote access description stays readable at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1080 });
