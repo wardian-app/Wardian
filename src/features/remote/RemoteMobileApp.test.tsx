@@ -1493,7 +1493,12 @@ describe("RemoteMobileApp", () => {
     expect(input).not.toBeDisabled();
 
     await userEvent.type(input, "continue while running");
-    await userEvent.click(screen.getByRole("button", { name: "Send prompt" }));
+    await userEvent.click(screen.getByRole("button", { name: "Queue prompt" }));
+    expect(await screen.findByText(/Queued until idle/)).toBeVisible();
+    expect(input).toHaveFocus();
+    expect(fetchMock.mock.calls.some(([url]) => url === "/remote/api/agents/action")).toBe(false);
+    await userEvent.type(input, "next message");
+    act(() => useRemoteStore.setState(({ agents }) => ({ agents: agents.map((a) => ({ ...a, status: "Idle" })) })));
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
@@ -1994,8 +1999,16 @@ describe("RemoteMobileApp", () => {
     await userEvent.click(await screen.findByRole("button", { name: /Open Coder details/i }));
     await userEvent.click(await screen.findByRole("button", { name: "Chat" }));
     expect(await screen.findByText("Clear me from the PWA chat.")).toBeVisible();
-
+    act(() => useRemoteStore.setState(({ agents }) => ({
+      chatPage: null, agents: agents.map((item) => ({ ...item, status: "Processing" })),
+    })));
+    await userEvent.type(screen.getByRole("textbox", { name: "Prompt Coder" }), "retired follow-up");
+    await userEvent.click(screen.getByRole("button", { name: "Queue prompt" }));
+    expect(screen.getByText(/Queued until idle/)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "New Session" }));
+    act(() => useRemoteStore.setState(({ agents }) => ({ agents: agents.map((item) => ({ ...item, status: "Idle" })) })));
+    expect(screen.queryByText(/Queued until idle/)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/remote/api/agents/action")).toHaveLength(1);
     await waitFor(() => {
       const actionCall = fetchMock.mock.calls.find(([url, init]) => url === "/remote/api/agents/action" && init?.method === "POST");
       expect(actionCall).toBeTruthy();

@@ -476,3 +476,31 @@ async fn codex_task_started_fixture_reaches_the_provider_receipt_waiter() {
     wait.await
         .expect("a parsed Codex lifecycle start satisfies the real receipt waiter");
 }
+
+#[tokio::test]
+async fn codex_ready_prompt_is_not_ready_while_agent_is_processing() {
+    let state = AppState::new();
+    insert_test_agent(&state, "agent-1", "CoderOne", "Coder").await;
+    {
+        let agents = state.agents.lock().await;
+        let agent = agents.get("agent-1").unwrap();
+        agent.config.lock().unwrap().provider = "codex".to_string();
+        *agent.current_status.lock().unwrap() = "Processing".to_string();
+        agent
+            .watch_state
+            .lock()
+            .unwrap()
+            .push_output(b"\r\n\x1b[1m\xe2\x80\xba\x1b[22m Ready");
+    }
+
+    assert!(check_chat_attachment_target(&state, "agent-1").await.is_err());
+    let result = wait_for_terminal_output(
+        &state,
+        "agent-1",
+        1,
+        crate::delivery::codex_composer::output_has_ready_prompt,
+    )
+    .await;
+
+    assert!(result.is_err());
+}
