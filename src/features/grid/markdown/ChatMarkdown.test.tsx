@@ -242,6 +242,28 @@ describe("ChatMarkdown", () => {
     expect(openUrlMock).not.toHaveBeenCalled();
   });
 
+  it("validates exact local HTML destinations and never falls back to a URL on failure", async () => {
+    const openFile = vi.fn(async () => {});
+    const openUrl = vi.fn(async () => {});
+    const onOpenError = vi.fn();
+    const validateFile = vi.fn(async (path: string) => {
+      if (path.endsWith("denied.htm")) throw new Error("denied");
+      return path === "/workspace/Design notes/Example.HTm";
+    });
+    render(<ChatMarkdown linkHandling={{ getBasePath: () => "/workspace",
+      getExternalEditor: () => ({ external_editor: "vscode", external_editor_custom_executable: null }),
+      validateFile, openFile, openUrl, onOpenError }}
+      source={"[local](Design%20notes/Example.HTm) [missing](file:///tmp/missing.html) [denied](denied.htm) "
+        + "[bad](javascript:alert.html) [data](data:text/html,test.html) [web](https://example.test/index.html)"} />);
+    for (const name of ["local", "missing", "denied", "web"]) {
+      fireEvent.click(screen.getByRole("link", { name }));
+    }
+    await waitFor(() => expect(onOpenError).toHaveBeenCalledTimes(2));
+    expect(openFile).toHaveBeenCalledExactlyOnceWith("/workspace/Design notes/Example.HTm", expect.anything());
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith("https://example.test/index.html");
+    expect(screen.getAllByRole("link")).toHaveLength(4);
+  });
+
   it("renders image markdown as a safe placeholder instead of an img element", () => {
     const { container } = render(<ChatMarkdown source="![diagram](https://example.test/diagram.png)" />);
 
@@ -257,12 +279,12 @@ describe("ChatMarkdown", () => {
     render(
       <ChatMarkdown
         linkHandling={{ allowFileLinks: false, openUrl: openUrlMock }}
-        source="![host image](file:///C:/host/image.png)"
+        source="![host image](file:///tmp/image.png) [page](Demo%20page.HTM) [outside](file:///tmp/report.html)"
       />,
     );
 
     expect(screen.getByText("host image")).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "file:///C:/host/image.png" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(openUrlMock).not.toHaveBeenCalled();
     expect(openWindow).not.toHaveBeenCalled();
 

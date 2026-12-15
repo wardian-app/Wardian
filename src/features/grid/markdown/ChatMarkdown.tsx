@@ -5,9 +5,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import remarkGfm from "remark-gfm";
 import { CodePanel } from "../chatCode";
 import { CopyIconButton } from "../chatCopy";
-import { isMarkdownFileTarget, markdownUrlTransform, safeMarkdownUrl } from "./markdownSafety";
+import { isMarkdownFileTarget, safeMarkdownUrl } from "./markdownSafety";
 import {
   openTerminalDetectedLink,
+  resolveExplicitFileLink,
   resolveTerminalLinkTarget,
   type TerminalLinkProviderOptions,
 } from "../../terminal/terminalLinks";
@@ -36,6 +37,27 @@ function tableAlignFromNode(node: unknown): string | null {
   return typeof align === "string" ? align : null;
 }
 
+/** Keep bare HTML filenames local, including names encoded by Markdown. */
+function isLocalHtml(href: string) {
+  const path = href.split(/[?#]/, 1)[0].replace(/(?::\d+){1,2}$/, "");
+  if (!/\.html?$/i.test(path)) return false;
+  return /^(?:file:|[a-z]:[\\/])/i.test(path) || (!path.includes(":") && !path.startsWith("//"));
+}
+
+function chatUrl(href: string) {
+  if (isLocalHtml(href) && !/^file:/i.test(href)) return href;
+  return safeMarkdownUrl(href) ?? "";
+}
+
+async function resolveChatLink(href: string, handling: ChatMarkdownLinkHandling) {
+  if (!isLocalHtml(href) || /^file:/i.test(href)) return resolveTerminalLinkTarget(href, handling);
+  // File URLs already decode in the shared resolver. Decode plain Markdown
+  // paths before validation, including a bare filename with encoded spaces.
+  const path = decodeURIComponent(href.split(/[?#]/, 1)[0]);
+  if (!isLocalHtml(path) || /^file:/i.test(path) || /[\r\n\0]/.test(path)) return null;
+  return resolveExplicitFileLink(path, handling);
+}
+
 function openMarkdownUrl(
   event: MouseEvent<HTMLAnchorElement>,
   linkHandling?: ChatMarkdownProps["linkHandling"],
@@ -43,8 +65,10 @@ function openMarkdownUrl(
   event.preventDefault();
   event.stopPropagation();
   const href = event.currentTarget.getAttribute("href") ?? event.currentTarget.href;
+  const html = isLocalHtml(href);
+  if (html && (!linkHandling?.getExternalEditor || linkHandling.allowFileLinks === false)) return;
   if (linkHandling?.getExternalEditor) {
-    void resolveTerminalLinkTarget(href, linkHandling).then((link) => {
+    void resolveChatLink(href, linkHandling).then((link) => {
       if (link) {
         openTerminalDetectedLink(link, {
           getExternalEditor: linkHandling.getExternalEditor,
@@ -54,10 +78,14 @@ function openMarkdownUrl(
         });
         return;
       }
+      if (html) {
+        linkHandling.onOpenError?.("Could not verify the linked HTML file.");
+        return;
+      }
       openMarkdownBrowserUrl(href, linkHandling);
     }).catch((error) => {
       linkHandling.onOpenError?.(`Failed to open markdown link: ${String(error)}`);
-      openMarkdownBrowserUrl(href, linkHandling);
+      if (!html) openMarkdownBrowserUrl(href, linkHandling);
     });
     return;
   }
@@ -72,10 +100,14 @@ function openMarkdownBrowserUrl(href: string, linkHandling?: ChatMarkdownProps["
 }
 
 function createComponents(linkHandling?: ChatMarkdownProps["linkHandling"]): Components {
+  const allowedUrl = (raw?: string) => {
+    if (!raw || (linkHandling?.allowFileLinks === false && (isLocalHtml(raw) || isMarkdownFileTarget(raw)))) return null;
+    return chatUrl(raw);
+  };
   return {
     a({ href, children }) {
-      const safeUrl = safeMarkdownUrl(href);
-      if (!safeUrl || (linkHandling?.allowFileLinks === false && isMarkdownFileTarget(href))) {
+      const safeUrl = allowedUrl(href);
+      if (!safeUrl) {
         return <span>{children}</span>;
       }
       return (
@@ -133,12 +165,11 @@ function createComponents(linkHandling?: ChatMarkdownProps["linkHandling"]): Com
       return <hr className="border-0 border-t border-wardian-light" />;
     },
     img({ alt, src }) {
-      const safeUrl = safeMarkdownUrl(src);
-      const fileLinkDisabled = linkHandling?.allowFileLinks === false && isMarkdownFileTarget(src);
+      const safeUrl = allowedUrl(src);
       return (
         <span className="inline-flex max-w-full flex-wrap items-center gap-1 rounded border border-wardian-light bg-[var(--color-wardian-card-bg-muted)] px-1.5 py-0.5 text-[12px] leading-5 text-muted-neutral">
           <span>{alt?.trim() || "Image"}</span>
-          {safeUrl && !fileLinkDisabled ? (
+          {safeUrl ? (
             <a
               className="break-all text-[var(--color-wardian-accent)] underline underline-offset-2"
               href={safeUrl}
@@ -212,7 +243,7 @@ function createComponents(linkHandling?: ChatMarkdownProps["linkHandling"]): Com
 export const ChatMarkdown = memo(function ChatMarkdown({ linkHandling, source }: ChatMarkdownProps) {
   return (
     <div className="chat-markdown min-w-0 space-y-2 text-[13px] leading-5 text-primary">
-      <Markdown components={createComponents(linkHandling)} remarkPlugins={[[remarkGfm, { singleTilde: false }]]} skipHtml urlTransform={markdownUrlTransform}>
+      <Markdown components={createComponents(linkHandling)} remarkPlugins={[[remarkGfm, { singleTilde: false }]]} skipHtml urlTransform={chatUrl}>
         {source}
       </Markdown>
     </div>

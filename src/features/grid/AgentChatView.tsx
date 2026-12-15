@@ -37,7 +37,7 @@ import { deriveCommittedChatRows, useCommittedChatPresentation } from "../chat/c
 import { isArchiveAnswer, useStableTurnWorkIds } from "../chat/turnWorkRows";
 import { useChatPresentationScope } from "../chat/chatPreviewIdentity";
 import { useAppShellWorkbenchNavigation } from "../../layout/AppShell";
-import { openFileWithSettings } from "../files/fileOpenRouting";
+import { openFileInExternalApp, openFileWithSettings } from "../files/fileOpenRouting";
 import { type ChatMarkdownLinkHandling } from "./markdown/ChatMarkdown";
 import {
   fileNameFromPath,
@@ -246,6 +246,16 @@ export function AgentChatView({
       external_editor_custom_executable: externalEditorCustomExecutable.trim() || null,
     }),
     openFile: async (path, editor) => {
+      if (/\.html?$/i.test(path)) {
+        // The Windows system opener uses cmd /C start. Never pass shell syntax
+        // or a relative command name to it, even if an entry exists on disk.
+        const windowsPath = /^(?:[a-z]:[\\/]|\\\\(?![?.]\\)[^\\/]+\\[^\\/]+\\)/i.test(path);
+        if ((!windowsPath && !path.startsWith("/")) || /[\r\n\0]/.test(path)
+          || ((windowsPath || navigator.userAgent.includes("Windows")) && /[&|<>^"%]/.test(path))) {
+          throw new Error("Cannot open this HTML path safely.");
+        }
+        return openFileInExternalApp(path, { external_editor: "system" });
+      }
       await openFileWithSettings(path, {
         navigation: workbenchNavigation,
         file_open_actions: fileOpenActions,
