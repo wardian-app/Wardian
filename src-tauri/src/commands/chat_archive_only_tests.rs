@@ -349,6 +349,24 @@ async fn archive_only_chat_entry_proves_append_torn_tail_turn_replacement_and_re
     let directory =
         wardian_core::paths::agent_conversation_dir(ID, before.conversation_id.as_deref().unwrap())
             .unwrap();
+    // A cursor issued before binary indexing must still seek the same pair
+    // of physical frames, including each terminating newline.
+    use sha2::{Digest, Sha256};
+    let second_frame = |file: &str| {
+        let bytes = std::fs::read(directory.join(file)).unwrap();
+        let frame = bytes.split_inclusive(|byte| *byte == b'\n').nth(1).unwrap();
+        format!("{:x}", Sha256::digest(frame))
+    };
+    let binding = format!(
+        "{}:{}",
+        second_frame("events.jsonl"),
+        second_frame("conversation.jsonl")
+    );
+    let legacy_proof = format!("{:x}", Sha256::digest(binding.as_bytes()));
+    assert_eq!(
+        older_cursor.as_deref().unwrap().rsplit(':').next(),
+        Some(legacy_proof.as_str())
+    );
     let turn_path = directory.join("turns.jsonl");
     let mut turns: Vec<ConversationTurnRecord> =
         wardian_core::conversations::read_jsonl_records(&turn_path).unwrap();
@@ -728,6 +746,12 @@ async fn archive_only_chat_entry_seeks_one_prior_answer_without_paging_the_tail(
     };
     let plain = load(None, None, false).await.unwrap();
     assert!(plain.latest_answer.is_none());
+    // Cold work must include both journals, even when they were read concurrently.
+    let dir = root.join(plain.conversation_id.as_ref().unwrap());
+    let journal_bytes =
+        expected[&dir.join("events.jsonl")].len() + expected[&dir.join("conversation.jsonl")].len();
+    assert!(plain.bytes_read >= journal_bytes);
+    assert!(plain.records_decoded >= events.len() * 2);
     let page = load(None, None, true).await.unwrap();
     assert_eq!(page.events.len(), 80);
     assert_eq!(page.events, plain.events);
@@ -812,6 +836,15 @@ async fn archive_only_chat_entry_uses_exact_writer_coalescence_receipt() {
     let page = read(&state, None, None, false).await;
     assert!(page.archive_read_ready, "{}", page.progress);
     assert_eq!(page.events.len(), 1);
+    let mut duplicate = stored.clone();
+    let receipts = duplicate[0].metadata["archive_coalesced_inputs"]
+        .as_array_mut()
+        .unwrap();
+    receipts.push(receipts[0].clone());
+    write_jsonl_atomic(&dir.join("events.jsonl"), &duplicate).unwrap();
+    let ambiguous = read(&state, None, None, false).await;
+    assert_eq!(ambiguous.progress, "archive_payload_missing");
+    assert!(!ambiguous.archive_read_ready);
     let mut unproven = stored;
     unproven[0]
         .metadata
