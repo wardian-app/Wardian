@@ -101,6 +101,8 @@ interface RemoteState {
   chatPresentationPage: AgentChatPage | null;
   chatError: string;
   sending: boolean;
+  /** Invalidate pending composer work even when both sides of New Session have no page yet. */
+  composerActivation: number;
   load: () => Promise<void>;
   refresh: () => Promise<void>;
   refreshInbox: () => Promise<boolean>;
@@ -1005,6 +1007,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
   chatPresentationPage: null,
   chatError: "",
   sending: false,
+  composerActivation: 0,
   async load() {
     set({ status: "loading" });
     try {
@@ -1178,7 +1181,8 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     failedChatRevalidationKey = null;
     chatRefreshRequestSerial += 1;
     chatWindowRefreshQueued = false; chatForceRecentRead = false;
-    set({ chatPage: null, chatPresentationPage: null, chatBrowsingOlder: false, chatLoading: false, chatLoadingOlder: false });
+    set({ chatPage: null, chatPresentationPage: null, chatBrowsingOlder: false, chatLoading: false, chatLoadingOlder: false,
+      composerActivation: get().composerActivation + 1, sending: false });
     set((state) => ({
       activeAgentViewMode: mode,
       activeAgentViewModesById: state.activeAgentId
@@ -1705,6 +1709,9 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     await remoteClient.sendPrompt(sessionId, prompt, "message", inboxItemId);
   },
   async runAgentAction(action, target) {
+    if (action === "clear" && get().activeAgentId === target) {
+      set({ composerActivation: get().composerActivation + 1 });
+    }
     try {
       await remoteClient.runAgentAction(action, target);
       if (get().activeAgentId === target) {
@@ -1718,6 +1725,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
             chatPage: null,
             chatPresentationPage: null,
             chatBrowsingOlder: false,
+            composerActivation: get().composerActivation + 1,
             sending: false,
             terminalSnapshot: null,
             terminalLoading: false,

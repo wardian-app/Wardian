@@ -91,6 +91,45 @@ describe("remote attachment composer", () => {
     expect(screen.queryByRole("button", { name: "Retry note.txt" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Send prompt" })).toBeDisabled();
   });
+  it("keeps the next draft and new files when a previous send settles", async () => {
+    let accept!: () => void;
+    vi.mocked(remoteClient.sendPrompt).mockReturnValueOnce(new Promise((resolve) => {
+      accept = () => resolve({ ok: true, state: "accepted" });
+    }));
+    setup(); choose();
+    await screen.findByText("Temporary · ready");
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send prompt" }));
+    expect(input).toBeEnabled();
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "second" } });
+    choose(new File(["next"], "next.md"));
+    await act(async () => accept());
+    expect(input).toHaveValue("second");
+    expect(screen.queryByText("note.txt")).toBeNull();
+    expect(screen.getByText("next.md")).toBeVisible();
+    expect(remoteClient.sendPrompt).toHaveBeenCalledOnce();
+  });
+  it("does not submit across a conversation change or clear a newer draft on delayed rejection", async () => {
+    const view = (conversationId: string, status: string) => <RemoteAttachmentComposer
+      agent={{ ...agent, status }} conversationId={conversationId} disabledReason={null} sendText={sendText} onAccepted={onAccepted} />;
+    const { rerender } = render(view("first", "Working"));
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "first draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Queue prompt" }));
+    rerender(view("next", "Idle"));
+    expect(sendText).not.toHaveBeenCalled();
+    let reject!: () => void;
+    sendText.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = () => fail(new Error("refused")); }));
+    fireEvent.change(input, { target: { value: "second draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send prompt" }));
+    fireEvent.change(input, { target: { value: "third draft" } });
+    await act(async () => reject());
+    expect(input).toHaveValue("third draft");
+    expect(screen.getByRole("alert")).toHaveTextContent("Send failed");
+    expect(sendText).toHaveBeenCalledOnce();
+  });
   it("preserves an uncertain send and recovers its receipt without replay", async () => {
     vi.mocked(remoteClient.sendPrompt).mockRejectedValue(new TypeError("lost response"));
     const lookup = vi.spyOn(remoteClient, "getAttachmentSubmission").mockResolvedValue({ submission_id: "same", state: "accepted" });

@@ -2,6 +2,32 @@
 use super::message_delivery::DeliveryContext;
 use super::*;
 
+/// Chat stages clipboard images ahead of the structured prompt. Recheck the
+/// live target under the delivery lock before each paste, even after an idle UI update.
+pub(crate) async fn check_chat_attachment_target(
+    state: &AppState,
+    session_id: &str,
+) -> Result<(), String> {
+    let info = delivery_target_info(state, session_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if info.status != "idle" || active_conversation_lease_for_delivery(&info) {
+        return Err("Agent is not ready for image input. Check the agent before retrying.".into());
+    }
+    wait_for_terminal_ready_for_control_send(state, &info).await?;
+    let current = delivery_target_info(state, session_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !same_delivery_target_incarnation(&info, &current)
+        || current.status != "idle"
+        || provider_input_has_known_not_ready_state(state, session_id).await
+        || active_conversation_lease_for_delivery(&current)
+    {
+        return Err("Agent changed while preparing image input. Check before retrying.".into());
+    }
+    Ok(())
+}
+
 /// Preserve the delivery result when optional display persistence fails. The
 /// generated-row receipt is best effort and can never invite a second submit.
 pub(crate) async fn deliver_prompt_to_agent_with_chat_receipt(

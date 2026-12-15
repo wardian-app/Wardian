@@ -12,6 +12,10 @@ automations, filesystem access, provider CLIs, PTYs, and telemetry.
 - A trusted HTTPS origin such as `https://<machine>.<tailnet>.ts.net`.
 - Remote access configured to bind only to the Wardian loopback gateway.
 
+## Queue a follow-up
+
+While the agent works, **Queue prompt** holds one message and its attachments in the open Chat. Keep Chat open for delivery when the agent goes idle. **Cancel queue** drops the pending send. Closing the agent or switching conversations cancels it too. You can keep editing while a send is pending. If the server cannot confirm attachment delivery, use **Check delivery status** before retrying.
+
 ## Attach Files from Chat
 
 In an agent's Chat tab, the rounded message field contains **+** (**Attach file**)

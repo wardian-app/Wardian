@@ -810,7 +810,7 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
   expect(terminalInputs.at(-1)).toMatch(/^\u001b\[<6[45];/);
 
   await expect.poll(() => statusStream !== null).toBe(true);
-  statusStream?.send(
+  const reportStatus = (status: string) => statusStream?.send(
     JSON.stringify({
       type: "agent_status",
       agents: [
@@ -829,12 +829,13 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
           agent_class: "Coder",
           provider: "opencode",
           workspace: "<absolute-workspace-path>",
-          status: "Idle",
+          status,
           latest_text: "Ready",
         },
       ],
     }),
   );
+  reportStatus("Idle");
   await page.getByRole("button", { name: "Chat", exact: true }).click();
   const workGroup = page.getByTestId("chat-turn-work-summary");
   const workSummary = workGroup.getByRole("button", { name: /^Worked(?: for \d+(?:m \d+)?s)?$/ });
@@ -958,12 +959,28 @@ test("remote mobile shell renders team-ordered watchlist and opens agent detail"
   await captureFeatureScreenshot("chat-expanded-work.png", page.locator('[data-testid="remote-agent-detail"]'));
   await workSummary.click();
   await captureFeatureScreenshot("chat-full-width.png", page.locator('[data-testid="remote-agent-detail"]'));
-  await page.getByLabel("Prompt Remote Coder").fill("status please");
-  await page.getByRole("button", { name: "Send prompt" }).click();
+  reportStatus("Processing");
+  const composer = page.getByLabel("Prompt Remote Coder");
+  await composer.fill("status please");
+  await page.getByRole("button", { name: "Queue prompt" }).click();
+  await expect(composer).toBeFocused();
+  await expect(page.getByText(/Queued until idle/)).toBeVisible();
+  expect(actionRequests.some(({ body }) => remoteActionBody(body).prompt === "status please")).toBe(false);
+  for (const shortcut of ["Control+a", "Meta+a"]) {
+    await composer.press("End");
+    await composer.press(shortcut);
+    expect(await composer.evaluate((node: HTMLTextAreaElement) => [node.selectionStart, node.selectionEnd])).toEqual([0, 13]);
+  }
+  await page.keyboard.type("Draft for the next turn");
+  const evidence = process.env.WARDIAN_COMPOSER_EVIDENCE;
+  if (evidence) await page.locator(".chat-composer").screenshot({ path: path.join(evidence, "remote-queue.png") });
+  reportStatus("Idle");
 
   await expect
     .poll(() => actionRequests.filter(({ body }) => remoteActionBody(body).prompt === "status please").length)
     .toBe(1);
+  await expect(page.getByText(/Queued until idle/)).toHaveCount(0);
+  await expect(composer).toHaveValue("Draft for the next turn");
   const chatPromptRequest = actionRequests.find(({ body }) => remoteActionBody(body).prompt === "status please");
   expect(chatPromptRequest).toMatchObject({
     headers: {
