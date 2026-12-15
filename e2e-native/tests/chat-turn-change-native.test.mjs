@@ -478,6 +478,13 @@ function installChatObservation(config) {
       }
     }
   };
+  // A smooth scroll can reveal the admitted body after the last DOM change.
+  // Apply the same visibility and two-frame checks until paint is witnessed.
+  const onTranscriptScroll = (event) => {
+    if (state.phase?.paintAt === null && !state.phase.checking
+      && event.target === surface()?.querySelector('[data-testid="agent-chat-scroll-region"]')) sample();
+  };
+  document.addEventListener("scroll", onTranscriptScroll, true);
   document.addEventListener("pointerdown", rosterSelection, true);
   document.addEventListener("click", click, true);
   document.addEventListener("input", input, true);
@@ -628,6 +635,7 @@ function installChatObservation(config) {
       cancelEndpoint("DISPOSED");
       subscription?.unsubscribe();
       observer.disconnect();
+      document.removeEventListener("scroll", onTranscriptScroll, true);
       document.removeEventListener("pointerdown", rosterSelection, true);
       document.removeEventListener("click", click, true);
       document.removeEventListener("input", input, true);
