@@ -7,9 +7,22 @@ import { useRemoteStore } from "./useRemoteStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import type { RemoteGardenMemory } from "./remoteGardenProjection";
 
-const RemoteAgentDetailView = lazy(() =>
-  import("./RemoteAgentDetailView").then((module) => ({ default: module.RemoteAgentDetailView }))
-);
+// Load the view in parallel with the first page. A lazy Suspense retry can
+// keep the fallback on screen after both the code and the transcript are ready.
+function useAgentDetailModule(selected: boolean) {
+  const [detail, setDetail] = useState<typeof import("./RemoteAgentDetailView") | { error: unknown }>();
+  useEffect(() => {
+    if (!selected || detail) return;
+    let active = true;
+    void import("./RemoteAgentDetailView").then(
+      (module) => { if (active) setDetail(module); },
+      (error: unknown) => { if (active) setDetail({ error }); },
+    );
+    return () => { active = false; };
+  }, [selected, detail]);
+  return detail;
+}
+
 const RemoteInboxView = lazy(() =>
   import("./RemoteInboxView").then((module) => ({ default: module.RemoteInboxView }))
 );
@@ -57,6 +70,8 @@ export const RemoteMobileApp: React.FC = () => {
   const agents = useRemoteStore((state) => state.agents);
   const status = useRemoteStore((state) => state.status);
   const activeAgentId = useRemoteStore((state) => state.activeAgentId);
+  const activeAgent = agents.find((agent) => agent.session_id === activeAgentId);
+  const detail = useAgentDetailModule(status === "ready" && !!activeAgent);
   const activeRemoteTab = useRemoteStore((state) => state.activeRemoteTab);
   const theme = useSettingsStore((state) => state.theme);
   const load = useRemoteStore((state) => state.load);
@@ -162,11 +177,12 @@ export const RemoteMobileApp: React.FC = () => {
     return <Suspense fallback={<RemoteSurfaceFallback />}>{pairingView}</Suspense>;
   }
 
-  const activeAgent = agents.find((agent) => agent.session_id === activeAgentId);
   if (activeAgent) {
+    if (!detail) return <RemoteSurfaceFallback />;
+    if ("error" in detail) throw detail.error;
     return (
       <Suspense fallback={<RemoteSurfaceFallback />}>
-        <RemoteAgentDetailView agent={activeAgent} />
+        <detail.RemoteAgentDetailView agent={activeAgent} />
       </Suspense>
     );
   }

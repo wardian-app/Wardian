@@ -171,6 +171,30 @@ async function installBoundedChat(page: Page, retryableFirst = false, status: "O
   return { chat: traffic, status_stream: statusTraffic };
 }
 
+test("Remote reads Chat while the detail module loads and respects Back before it resolves", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let loading = false;
+  // The Remote service worker can issue the module request on behalf of the page.
+  await page.context().route((url) => url.pathname.endsWith("/RemoteAgentDetailView.tsx"), async (route) => {
+    loading = true;
+    await pending;
+    await route.continue();
+  });
+  const open = page.getByRole("button", { name: "Open Bounded Chat details" });
+  try {
+    const { chat } = await installBoundedChat(page);
+    await expect.poll(() => loading && chat.length > 0).toBe(true);
+    await expect(page.getByText("Loading Wardian...")).toBeVisible();
+    await page.goBack();
+    await expect(open).toBeVisible();
+  } finally {
+    release();
+  }
+  await open.click();
+  await expect(page.getByText("Declared header 78", { exact: true })).toBeVisible({ timeout: 30_000 });
+});
+
 test("Remote Chat stays readable without an alert while retrying backpressure", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installBoundedChat(page);

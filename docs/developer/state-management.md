@@ -96,6 +96,15 @@ Detail reads use the same ownership proof and an inline or owned artifact byte
 position. The first read after restart rebuilds the index. An unfinished JSONL
 frame stays unread until its newline commits it.
 
+Cold reads keep SHA-256 proofs in binary and encode the original hexadecimal
+pair when producing or checking a cursor or detail reference. On multicore
+hosts a cold conversation with at least 256 records can scan its event and
+narrative journals concurrently. One helper is available across the process.
+Other readers continue serially without waiting for that helper. Both scans
+must finish before matching identities, checking references and returning a page.
+Remote loads the agent detail module on selection alongside the first request.
+The current selection determines which transcript can render when the code arrives.
+
 The archive writer records a reference-only receipt when it coalesces a
 provider observation into an already archived delivered input. A narrative
 reference without its own frame requires that exact same-record receipt.

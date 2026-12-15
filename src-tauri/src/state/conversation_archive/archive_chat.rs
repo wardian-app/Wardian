@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
+use sha2::{digest::Output, Digest, Sha256};
 use wardian_core::conversations::{
     ConversationIndexEntry, ConversationLoggingSetting, ConversationManifest,
     ConversationNarrativeRecord, ConversationRecordKind, ConversationTurnRecord,
@@ -142,11 +143,15 @@ fn source_admission(
     Ok((admission, Some(stamp)))
 }
 
+// Keep full SHA-256 proofs in binary while indexing. Hex is only needed
+// for the two frames of a row that crosses the cursor/detail boundary.
+type Proof = Output<Sha256>;
+
 #[derive(Debug, Clone)]
 struct Frame {
     offset: u64,
     len: u64,
-    proof: String,
+    proof: Proof,
 }
 
 impl Frame {
@@ -154,7 +159,7 @@ impl Frame {
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = vec![0; self.len as usize];
         file.read_exact(&mut bytes)?;
-        if digest(&bytes) != self.proof {
+        if Sha256::digest(&bytes) != self.proof {
             return Err(invalid("chat archive frame changed"));
         }
         Ok(bytes)
@@ -216,7 +221,7 @@ impl<V> Journal<V> {
                 .is_none_or(|(frame, _)| frame.load(&mut file).is_ok());
         let mut offset = if append { self.through } else { 0 };
         file.seek(SeekFrom::Start(offset))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut added = Vec::new();
         let mut bytes = Vec::new();
         while offset < stamp.len {
@@ -238,7 +243,7 @@ impl<V> Journal<V> {
                     Frame {
                         offset,
                         len: count,
-                        proof: digest(&bytes),
+                        proof: Sha256::digest(&bytes),
                     },
                     position(item)?,
                 ));
@@ -303,7 +308,7 @@ fn listing(entry: ConversationIndexEntry) -> io::Result<Listing> {
 #[derive(Debug)]
 struct NarrativePosition {
     seq: u64,
-    refs: Vec<String>,
+    refs: Vec<Proof>,
     artifacts: Vec<String>,
     missing_event: bool,
 }
@@ -311,8 +316,8 @@ struct NarrativePosition {
 #[derive(Debug)]
 struct EventPosition {
     answer: Option<AnswerEvidence>,
-    identity: String,
-    coalesced: Vec<(u64, String)>,
+    identity: Proof,
+    coalesced: Vec<(u64, Proof)>,
     body: Result<Option<String>, ()>,
     commentary: Option<CommentaryPosition>,
     mock_mirror: Option<super::mock_mirrors::ArchiveMirrorPosition>,
@@ -497,13 +502,13 @@ impl ConversationPositions {
             .then_some(first_owns)
     }
 
-    fn refresh(
+    fn refresh_events(
         &mut self,
         directory: &Path,
         conversation: &str,
         reads: &mut IndexReads,
-    ) -> io::Result<()> {
-        let events_changed = self.events.refresh(
+    ) -> io::Result<bool> {
+        self.events.refresh(
             &directory.join("events.jsonl"),
             reads,
             |event: AgentChatEvent| {
@@ -530,12 +535,15 @@ impl ConversationPositions {
                         {
                             return Err(invalid("invalid archive coalescence receipt"));
                         }
-                        coalesced.push((receipt.sequence, digest(receipt.removed_id.as_bytes())));
+                        coalesced.push((
+                            receipt.sequence,
+                            Sha256::digest(receipt.removed_id.as_bytes()),
+                        ));
                     }
                 }
                 Ok(EventPosition {
                     answer: AnswerEvidence::of(&event),
-                    identity: digest(event.id.as_bytes()),
+                    identity: Sha256::digest(event.id.as_bytes()),
                     coalesced,
                     body: body_reference(&event)
                         .map(|reference| reference.map(str::to_owned))
@@ -544,8 +552,15 @@ impl ConversationPositions {
                     mock_mirror: super::mock_mirrors::ArchiveMirrorPosition::of(&event),
                 })
             },
-        )?;
-        let narrative_changed = self.narrative.refresh(
+        )
+    }
+
+    fn refresh_narrative(
+        narrative: &mut Journal<NarrativePosition>,
+        directory: &Path,
+        reads: &mut IndexReads,
+    ) -> io::Result<bool> {
+        narrative.refresh(
             &directory.join("conversation.jsonl"),
             reads,
             |record: ConversationNarrativeRecord| {
@@ -563,17 +578,67 @@ impl ConversationPositions {
                     refs: record
                         .event_refs
                         .iter()
-                        .map(|id| digest(id.as_bytes()))
+                        .map(|id| Sha256::digest(id.as_bytes()))
                         .collect(),
                 })
             },
-        )?;
+        )
+    }
+
+    /// Overlap independent scans only for a large cold read. A busy helper
+    /// never queues another agent, and the worker cannot outlive this read.
+    fn refresh_frames(
+        &mut self,
+        owned: &Owned,
+        reads: &mut IndexReads,
+    ) -> io::Result<(bool, bool)> {
+        static HELPER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let directory = &owned.directory;
+        let conversation = &owned.manifest.conversation_id;
+        let cold = self.events.stamp.is_none()
+            && self.narrative.stamp.is_none()
+            && owned.manifest.record_count >= 256
+            && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1);
+        let slot = if cold { HELPER.try_lock().ok() } else { None };
+        if let Some(_slot) = slot {
+            let mut narrative = Journal::default();
+            let mut work = IndexReads::default();
+            let scans = std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("chat-narrative-index".into())
+                    .spawn_scoped(scope, || {
+                        Self::refresh_narrative(&mut narrative, directory, &mut work)
+                    })
+                    .ok()?;
+                let events = self.refresh_events(directory, conversation, reads);
+                Some((events, worker.join()))
+            });
+            if let Some((events, result)) = scans {
+                let changed = events?;
+                let narrative_changed = result
+                    .map_err(|_| io::Error::other("chat narrative index worker failed"))??;
+                reads.bytes += work.bytes;
+                reads.records += work.records;
+                self.narrative = narrative;
+                return Ok((changed, narrative_changed));
+            }
+        }
+        Ok((
+            self.refresh_events(directory, conversation, reads)?,
+            Self::refresh_narrative(&mut self.narrative, directory, reads)?,
+        ))
+    }
+
+    fn refresh(&mut self, owned: &Owned, reads: &mut IndexReads) -> io::Result<()> {
+        let directory = &owned.directory;
+        let conversation = &owned.manifest.conversation_id;
+        let (events_changed, narrative_changed) = self.refresh_frames(owned, reads)?;
         let turns_changed = self.turns.refresh(
             &directory.join("turns.jsonl"),
             reads,
             |turn: ConversationTurnRecord| {
                 if !(1..=CONVERSATION_TURNS_SCHEMA).contains(&turn.schema)
-                    || turn.conversation_id != conversation
+                    || turn.conversation_id != *conversation
                     || turn.seq_start > turn.seq_end
                 {
                     return Err(invalid("unowned chat archive turn"));
@@ -618,9 +683,9 @@ impl ConversationPositions {
                 .collect();
         }
         if events_changed || narrative_changed {
-            let mut by_id = HashMap::new();
+            let mut by_id = HashMap::with_capacity(self.narrative.frames.len());
             let mut ambiguous = HashSet::new();
-            let mut sequences = HashSet::new();
+            let mut sequences = HashSet::with_capacity(self.narrative.frames.len());
             for (index, (_, record)) in self.narrative.frames.iter().enumerate() {
                 if !sequences.insert(record.seq) {
                     return Err(invalid("duplicate chat archive narrative sequence"));
@@ -631,7 +696,7 @@ impl ConversationPositions {
                     }
                 }
             }
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(self.events.frames.len());
             let mut mock_counts = HashMap::new();
             for (_, event) in &self.events.frames {
                 let reference = &event.identity;
@@ -686,11 +751,12 @@ impl ConversationPositions {
                     }
                 }
             }
-            let mut covered = HashSet::new();
+            // Rows are already unique. Only receipt-only aliases need a
+            // second uniqueness check, and none may name a physical event.
+            let mut aliases = HashSet::new();
             let mut conflicting = false;
             for row in &self.rows {
                 let position = &self.events.frames[row.event].1;
-                covered.insert(&position.identity);
                 let record = &self.narrative.frames[row.narrative].1;
                 conflicting |= match &position.body {
                     Ok(Some(reference)) => !record.artifacts.contains(reference),
@@ -702,7 +768,7 @@ impl ConversationPositions {
                         || seen.contains(alias)
                         || ambiguous.contains(alias)
                         || by_id.get(alias) != Some(&(row.narrative, row.seq))
-                        || !covered.insert(alias)
+                        || !aliases.insert(alias)
                     {
                         conflicting = true;
                     }
@@ -710,7 +776,7 @@ impl ConversationPositions {
             }
             self.incomplete = conflicting
                 || self.rows.len() != self.events.frames.len()
-                || covered.len() != by_id.len()
+                || self.rows.len() + aliases.len() != by_id.len()
                 || self
                     .narrative
                     .frames
@@ -777,7 +843,7 @@ impl ConversationPositions {
     fn row_proof(&self, row: &RowPosition) -> String {
         digest(
             format!(
-                "{}:{}",
+                "{:x}:{:x}",
                 self.events.frames[row.event].0.proof, self.narrative.frames[row.narrative].0.proof
             )
             .as_bytes(),
@@ -1042,7 +1108,7 @@ impl Positions {
             .transpose()?;
         let id = &owned.manifest.conversation_id;
         let index = self.conversations.entry(id.clone()).or_default();
-        index.refresh(&owned.directory, id, &mut reads)?;
+        index.refresh(&owned, &mut reads)?;
         if index.incomplete
             || index.events.pending()
             || index.narrative.pending()
@@ -1179,7 +1245,7 @@ impl Positions {
                 self.conversations
                     .entry(entry.id.clone())
                     .or_default()
-                    .refresh(&directory, &entry.id, &mut index_reads)?;
+                    .refresh(&owned, &mut index_reads)?;
                 cohort.push(owned);
             }
         }
