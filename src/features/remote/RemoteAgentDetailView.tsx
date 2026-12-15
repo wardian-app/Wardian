@@ -16,7 +16,7 @@ import { formatAgentStatusLabel } from "../../utils/statusUtils";
 import { ChatTranscriptRow } from "../chat/ChatTranscriptRows";
 import { ChatBodyLoading } from "../chat/chatFullText";
 import { chatReadProgress } from "../chat/chatReadState";
-import { captureChatScrollAnchor, restoreChatScrollAnchor, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
+import { captureChatScrollAnchor, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
 import { useChatReadingPresentation } from "../chat/useChatReadingPresentation";
 import type { ChatMarkdownLinkHandling } from "../grid/markdown/ChatMarkdown";
 import {
@@ -29,7 +29,7 @@ import { chatTranscriptRowKey } from "../chat/chatTurns";
 import { deriveCommittedChatRows, useCommittedChatPresentation } from "../chat/committedChatPresentation";
 import { useStableTurnWorkIds } from "../chat/turnWorkRows";
 import { qualifiedChatPreviewBridge, useChatPresentationScope } from "../chat/chatPreviewIdentity";
-import { useChatHandoffAnchor } from "../chat/chatScrollAnchor";
+import { ChatScrollBoundary, useChatScrollPositions } from "../chat/ChatScrollBoundary";
 import { RemoteAttachmentComposer } from "./RemoteAttachmentComposer";
 import { RemoteAgentActions } from "./RemoteAgentActions";
 import { remoteStatusClassFor } from "./remoteAgentStatus";
@@ -477,9 +477,7 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
   const loadOlderActiveAgentChat = useRemoteStore((state) => state.loadOlderActiveAgentChat);
   const sendPromptToActiveAgent = useRemoteStore((state) => state.sendPromptToActiveAgent);
   const contentEndRef = useRef<HTMLDivElement | null>(null);
-  const lastVisibleChatEventIdRef = useRef<string | undefined>(undefined);
-  const chatGeneration = scopePage?.generation;
-  const lastChatScope = useRef<{ presentation: string; generation: typeof chatGeneration } | null>(null);
+  const scrollPositions = useChatScrollPositions();
 
   const visibleEvents = useMemo(
     () =>
@@ -491,18 +489,8 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
   );
 
   useEffect(() => {
-    const lastEvent = visibleEvents[visibleEvents.length - 1];
-    const lastVisibleChatEventId = lastEvent?.metadata.chat_display_key as string | undefined ?? lastEvent?.id;
-    const shouldScroll = activeAgentViewMode === "terminal" || lastVisibleChatEventId !== lastVisibleChatEventIdRef.current;
-    lastVisibleChatEventIdRef.current = lastVisibleChatEventId;
-    const previous = lastChatScope.current;
-    lastChatScope.current = { presentation: presentationScope, generation: chatGeneration };
-    if (activeAgentViewMode === "chat" && previous?.presentation === presentationScope
-      && previous.generation != null && chatGeneration != null && previous.generation !== chatGeneration) return;
-    const scroll = contentEndRef.current?.closest("section");
-    const nearBottom = scroll ? scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48 : true;
-    if (shouldScroll && (activeAgentViewMode === "terminal" || nearBottom)) contentEndRef.current?.scrollIntoView({ block: "end" });
-  }, [activeAgentViewMode, visibleEvents, chatGeneration, presentationScope]);
+    if (activeAgentViewMode === "terminal") contentEndRef.current?.scrollIntoView({ block: "end" });
+  }, [activeAgentViewMode, visibleEvents]);
 
   const refresh = () => {
     if (activeAgentViewMode === "chat") {
@@ -586,7 +574,7 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
           browsingOlder={chatBrowsingOlder}
           onJumpToLatest={jumpToLatestChat}
           error={chatError}
-          endRef={contentEndRef}
+          scrollPositions={scrollPositions}
           isSubmitting={sending}
           onApprovalSubmit={(response) => void sendPromptToActiveAgent(response)}
           onLoadOlder={loadOlderActiveAgentChat}
@@ -1008,7 +996,7 @@ function ChatPane({
   browsingOlder,
   onJumpToLatest,
   error,
-  endRef,
+  scrollPositions,
   isSubmitting,
   onApprovalSubmit,
   onLoadOlder,
@@ -1029,7 +1017,7 @@ function ChatPane({
   browsingOlder: boolean;
   onJumpToLatest: () => void;
   error: string;
-  endRef: React.RefObject<HTMLDivElement | null>;
+  scrollPositions: ReturnType<typeof useChatScrollPositions>;
   isSubmitting: boolean;
   onApprovalSubmit: (response: string) => void;
   onLoadOlder: () => Promise<void>;
@@ -1060,13 +1048,6 @@ function ChatPane({
     }
   };
   useLayoutEffect(() => { prepend.current = null; }, [presentationScope]);
-  useLayoutEffect(() => {
-    const scroll = scrollRef.current;
-    if (scroll && prepend.current && settledPrepend === prepend.current && !loadingOlder) {
-      restoreChatScrollAnchor(scroll, prepend.current);
-      prepend.current = null;
-    }
-  }, [loadingOlder, visibleEvents, settledPrepend]);
   const progressText = chatReadProgress(progress, visibleEvents.some(shouldShowChatEvent));
   const derivedRows = useMemo(
     () =>
@@ -1075,17 +1056,15 @@ function ChatPane({
     [hasOlder, visibleEvents, committedPresentation, readingPresentation.boundaries],
   );
   const rows = useStableTurnWorkIds(derivedRows, presentationScope);
-  useChatHandoffAnchor(scrollRef, presentationScope, JSON.stringify(rows.map((row) => [row.kind, chatTranscriptRowKey(row)])),
-    qualifiedChatPreviewBridge(presentationPage) ? presentationPage?.generation : undefined);
+  const jump = useRef(false);
   const liveApprovalId = useMemo(() => liveApprovalEventId(sortTranscriptEvents(visibleEvents)), [visibleEvents]);
   return (
-    <section className="chat-transcript-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-3 py-3" aria-label={`${agent.session_name} chat`}
-      data-chat-page-scope={scopeReady && presentationPage?.session_id === agent.session_id
-        ? JSON.stringify({ session: presentationPage.session_id,
-          conversation: presentationPage.conversation_id, generation: presentationPage.generation,
-          epoch: presentationPage.source_epoch, revision: presentationPage.revision,
-          admission: presentationPage.recent_admission ?? null }) : undefined}
-      ref={scrollRef} onScroll={() => {
+    <ChatScrollBoundary scrollRef={scrollRef} rows={rows} positions={scrollPositions}
+      scope={presentationScope} source={JSON.stringify([agent.session_id, presentationPage?.conversation_id, presentationPage?.source_epoch])}
+      bridgeGeneration={qualifiedChatPreviewBridge(presentationPage) ? presentationPage?.generation : undefined}
+      layout={JSON.stringify([loading, error, progressText, loadingOlder, hasOlder, browsingOlder])}
+      prepend={prepend} settled={loadingOlder ? null : settledPrepend} browsingOlder={browsingOlder} jump={jump}
+      onScroll={() => {
       const scroll = scrollRef.current;
       if (!scroll || prepend.current) return;
       if (scroll.scrollTop <= 160 && hasOlder && !loadingOlder) { void loadOlder(); return; }
@@ -1093,7 +1072,14 @@ function ChatPane({
         const snapshot = captureChatScrollAnchor(scroll);
         if (readingPresentation.retainVisible(rows, scroll)) { prepend.current = snapshot; setSettledPrepend(snapshot); }
       }
-    }}>
+      }}>
+    <section className="chat-transcript-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-3 py-3" aria-label={`${agent.session_name} chat`}
+      data-chat-page-scope={scopeReady && presentationPage?.session_id === agent.session_id
+        ? JSON.stringify({ session: presentationPage.session_id,
+          conversation: presentationPage.conversation_id, generation: presentationPage.generation,
+          epoch: presentationPage.source_epoch, revision: presentationPage.revision,
+          admission: presentationPage.recent_admission ?? null }) : undefined}
+      ref={scrollRef}>
       <ChatBodyLoading.Provider value="visible-answers"><div className="chat-transcript-list space-y-3">
         {error && <div role="alert" className="rounded-md border border-wardian-error px-3 py-2 text-xs text-wardian-error">
           <p>{error}</p>
@@ -1116,7 +1102,7 @@ function ChatPane({
           <button
             type="button"
             className="w-full rounded border border-wardian-border bg-wardian-card px-3 py-2 text-xs font-semibold leading-5 text-muted-neutral hover:text-primary"
-            onClick={() => { prepend.current = null; readingPresentation.clear(); onJumpToLatest(); }}
+            onClick={() => { prepend.current = null; jump.current = true; readingPresentation.clear(); onJumpToLatest(); }}
           >Jump to latest</button>
         ) : null}
         {hasOlder ? (
@@ -1146,8 +1132,8 @@ function ChatPane({
             />
           </div>
         ))}
-        <div ref={endRef} aria-hidden="true" />
       </div></ChatBodyLoading.Provider>
     </section>
+    </ChatScrollBoundary>
   );
 }

@@ -391,6 +391,15 @@ for (const surface of ["desktop", "remote"] as const) {
     expect(observed.every((read) => read.detail === null && read.cursor === null)).toBe(true);
     expect(await turn.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     await capture("canonical");
+    if (surface === "remote") {
+      const prompt = turn.locator("[data-chat-anchor-key]").first();
+      const pinned = await pinToViewportTop(prompt);
+      await page.getByRole("button", { name: "Terminal", exact: true }).click();
+      await expect(turn).toHaveCount(0);
+      await page.getByRole("button", { name: "Chat", exact: true }).click();
+      await expect(prompt).toBeInViewport();
+      expect(Math.abs(await relativeTop(prompt) - pinned)).toBeLessThanOrEqual(2);
+    }
     const measurements = JSON.stringify({ surface, synthetic: true,
       coldHandoff: { before: initialAnchor, after: bridgeAnchor, delta: bridgeAnchor - initialAnchor, expanded: true },
       uncertifiedExtensionUpgrade: { before: extensionAnchor, after: canonicalAnchor, delta: canonicalAnchor - extensionAnchor,

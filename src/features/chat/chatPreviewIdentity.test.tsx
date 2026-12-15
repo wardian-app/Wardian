@@ -12,7 +12,7 @@ import { ChatTranscriptRow } from "./ChatTranscriptRows";
 import { chatTranscriptRowKey } from "./chatTurns";
 import { useChatReadingPresentation } from "./useChatReadingPresentation";
 import { useChatPages, type ChatPageLoader } from "./useChatPages";
-import { useChatHandoffAnchor } from "./chatScrollAnchor";
+import { ChatScrollBoundary } from "./ChatScrollBoundary";
 import { committedChatFixture } from "../../test/committedChatFixture";
 import { remoteClient } from "../remote/remoteClient";
 import { useRemoteStore } from "../remote/useRemoteStore";
@@ -222,13 +222,12 @@ describe("exact producer preview identity", () => {
       const reading = useChatReadingPresentation(scope, chat.events);
       const presentation = useCommittedChatPresentation(chat.page, chat.events);
       const rows = deriveCommittedChatRows(chat.events, presentation);
-      useChatHandoffAnchor(scrollRef, scope, JSON.stringify(rows.map(chatTranscriptRowKey)));
       live.chat = chat; live.scope = scope; live.presentation = presentation;
-      return <div data-testid="bound-older-scroll" ref={scrollRef}>{rows.map((row) => <div
+      return <ChatScrollBoundary scrollRef={scrollRef} rows={rows} scope={scope}><div data-testid="bound-older-scroll" ref={scrollRef}>{rows.map((row) => <div
         key={`${reading.rowEpoch}:${chatTranscriptRowKey(row)}`} data-chat-row-key={chatTranscriptRowKey(row)}>
         <ChatTranscriptRow row={row} agentIsWorking={false} isSubmitting={false} onApprovalSubmit={vi.fn()}
           onLoadDetail={chat.loadDetail} onLoadStepDetail={chat.loadStepDetail} workExpansion={reading.workExpansion} />
-      </div>)}</div>;
+      </div>)}</div></ChatScrollBoundary>;
     }
     const view = render(<Transcript />);
     try {
@@ -325,15 +324,14 @@ describe("exact producer preview identity", () => {
       const reading = useChatReadingPresentation(scope, reader.events);
       const presentation = useCommittedChatPresentation(reader.presentationPage, reader.events);
       const rows = deriveCommittedChatRows(reader.events, presentation);
-      useChatHandoffAnchor(scrollRef, scope, JSON.stringify(rows.map(chatTranscriptRowKey)));
       live.reader = reader; live.scope = scope; live.presentation = presentation;
       return <>
         <button disabled={!reader.hasOlder || reader.loadingOlder} onClick={() => void reader.loadOlder()}>Older history</button>
-        <div data-testid="empty-bridge-scroll" ref={scrollRef}>{rows.map((row) => <div
+        <ChatScrollBoundary scrollRef={scrollRef} rows={rows} scope={scope}><div data-testid="empty-bridge-scroll" ref={scrollRef}>{rows.map((row) => <div
           key={`${reading.rowEpoch}:${chatTranscriptRowKey(row)}`} data-chat-row-key={chatTranscriptRowKey(row)}>
           <ChatTranscriptRow row={row} agentIsWorking={false} isSubmitting={false} onApprovalSubmit={vi.fn()}
             onLoadDetail={reader.loadDetail} onLoadStepDetail={reader.loadStepDetail} workExpansion={reading.workExpansion} />
-        </div>)}</div>
+        </div>)}</div></ChatScrollBoundary>
       </>;
     }
     const geometry = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
@@ -460,7 +458,6 @@ describe("exact producer preview identity", () => {
     const { mixed, upgraded, legacyRefs } = source === "next-turn" ? partition
       : { mixed: native.cold, upgraded: native.bridge, legacyRefs: native.cold.events.map((event) => event.id) };
     const load = vi.fn();
-    let phase = "mixed";
     let events = applyChatPage([], mixed, "recent");
     const legacyWork = deriveCommittedChatRows(events, chatPresentationV1(mixed)).find((row) => row.kind === "turn_work")!;
     const legacyWorkKey = chatTranscriptRowKey(legacyWork);
@@ -469,7 +466,7 @@ describe("exact producer preview identity", () => {
       if (this.dataset.chatRowKey === "turn:synthetic") return source === "next-turn"
         ? new DOMRect(0, -400, 400, 300) : new DOMRect(0, -80, 400, 400);
       if (this.dataset.chatRowKey === legacyRefs[0] || this.dataset.chatAnchorKey === legacyRefs[0]) return new DOMRect(0, -50, 400, 30);
-      if (this.dataset.chatAnchorKeys?.includes(legacyRefs[1])) return new DOMRect(0, phase === "mixed" ? 20 : 80, 400, 44);
+      if (this.dataset.chatAnchorKeys?.includes(legacyRefs[1])) return new DOMRect(0, this.closest('[data-testid="chat-committed-turn"]') ? 80 : 20, 400, 44);
       if (this.dataset.chatRowKey === legacyWorkKey) return new DOMRect(0, 20, 400, 160);
       if (this.dataset.chatRowKey === "turn:next") return new DOMRect(0, -80, 400, 400);
       return new DOMRect();
@@ -480,11 +477,10 @@ describe("exact producer preview identity", () => {
       const reading = useChatReadingPresentation(scope, events);
       const presentation = useCommittedChatPresentation(page, events);
       const rows = deriveCommittedChatRows(events, presentation);
-      useChatHandoffAnchor(scrollRef, scope, JSON.stringify(rows.map((row) => [row.kind, chatTranscriptRowKey(row)])));
-      return <div data-testid="partition-scroll" ref={scrollRef}>{rows.map((row) => <div key={`${reading.rowEpoch}:${chatTranscriptRowKey(row)}`} data-chat-row-key={chatTranscriptRowKey(row)}>
+      return <ChatScrollBoundary scrollRef={scrollRef} rows={rows} scope={scope}><div data-testid="partition-scroll" ref={scrollRef}>{rows.map((row) => <div key={`${reading.rowEpoch}:${chatTranscriptRowKey(row)}`} data-chat-row-key={chatTranscriptRowKey(row)}>
         <ChatTranscriptRow row={row} agentIsWorking={true} isSubmitting={false} onApprovalSubmit={vi.fn()}
           onLoadDetail={load} onLoadStepDetail={load} detailsDisabled={page.recent_admission != null} workExpansion={reading.workExpansion} />
-      </div>)}</div>;
+      </div>)}</div></ChatScrollBoundary>;
     }
     const view = render(<Transcript page={mixed} />);
     await expandTurnWork();
@@ -496,7 +492,6 @@ describe("exact producer preview identity", () => {
       Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 200 });
       scroll.scrollTop = 160;
       fireEvent.scroll(scroll);
-      phase = "upgraded";
       events = applyChatPage(events, upgraded, "recent");
       view.rerender(<Transcript page={upgraded} />);
       const turns = screen.getAllByTestId("chat-committed-turn");

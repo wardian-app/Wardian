@@ -87,7 +87,7 @@ function DeliveredMessageRow({ event, message, linkHandling, onLoadDetail }: {
     <div className="chat-message-layout chat-message-layout--assistant">
       <ChatRowActions actions={messageCopyActions(copyText, incomplete, body)}>{(anchor) =>
         <div {...anchor} className="chat-message-content min-w-0 max-w-[92%] rounded-[var(--density-card-radius)] border border-wardian-light px-3 py-2">
-          <ChatMessageScrollAnchor fullText={body.text}>
+          <ChatMessageScrollAnchor fullText={body.text} manual={body.manual} pending={body.pendingBody}>
             {shown ? <>
               <Delivered message={shown.primary} linkHandling={linkHandling} collapsible={false} />
               <Carried items={shown.carried} linkHandling={linkHandling} />

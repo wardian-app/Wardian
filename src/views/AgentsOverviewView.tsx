@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AgentConfig, AgentTelemetry, AgentsOverviewMode, CloneMode } from "../types";
 import { AgentChatView } from "../features/grid/AgentChatView";
+import { useChatScrollPositions } from "../features/chat/ChatScrollBoundary";
 import { AgentTerminal } from "../features/terminal/AgentTerminal";
 import type { Watchlist } from "../layout/watchlist/types";
 import { AgentContextMenu } from "../components/AgentContextMenu";
@@ -196,6 +197,7 @@ export const AgentsOverviewView: React.FC<AgentsOverviewViewProps> = ({
   const gridCardDisplayMode = useSettingsStore((state) => state.gridCardDisplayMode);
   const { isResizing, startResize, guidePos, resizeType } = useGridResize(gridRef);
   const [cardModeOverrides, setCardModeOverrides] = useState<Record<string, GridCardMode>>({});
+  const scrollPositions = useChatScrollPositions();
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [composerFocusAgentId, setComposerFocusAgentId] = useState<string | null>(null);
   const workerSummaries = useRootWorkerSummaries();
@@ -569,6 +571,7 @@ export const AgentsOverviewView: React.FC<AgentsOverviewViewProps> = ({
               >
                 {cardMode === 'chat' && isAgentRendererResident ? (
                   <AgentChatView
+                    scrollPositions={scrollPositions}
                     autoFocusComposer={composerFocusAgentId === agentId}
                     deferModelDiscovery={isOff}
                     draft={chatDrafts[agentId] ?? ""}

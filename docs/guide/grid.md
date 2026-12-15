@@ -62,6 +62,11 @@ screen, including short histories that fit within one viewport. This history is
 bounded runtime state; restarting the provider does not restore a terminated
 terminal's screen.
 
+Desktop and Remote Chat follow new replies as text, formatting and saved
+message bodies load. Scroll up to read at your own pace. Scroll to the bottom
+to resume following, or use **Jump to latest** while browsing older pages.
+Chat follows the system’s reduced motion setting.
+
 If tool activity pushes a completed answer beyond the recent page, Desktop Chat
 shows the latest verified answer from the agent’s current archive above **Load
 older transcript**. Use that button to browse the intervening work in order.

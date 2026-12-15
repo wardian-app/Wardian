@@ -1173,8 +1173,11 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     failedChatRevalidationKey = null;
     chatRefreshRequestSerial += 1;
     chatWindowRefreshQueued = false; chatForceRecentRead = false;
-    set({ chatPage: null, chatPresentationPage: null, chatBrowsingOlder: false, chatLoading: false, chatLoadingOlder: false });
+    // A renderer switch keeps the same rows. Keep their scope and browsing
+    // position together until a new page replaces the window.
     set((state) => ({
+      chatLoading: false,
+      chatLoadingOlder: false,
       activeAgentViewMode: mode,
       activeAgentViewModesById: state.activeAgentId
         ? { ...state.activeAgentViewModesById, [state.activeAgentId]: mode }

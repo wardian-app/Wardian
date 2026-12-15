@@ -1,8 +1,10 @@
-import { createContext, useLayoutEffect, useRef, type RefObject } from "react";
+import { createContext } from "react";
+
+export type ChatScrollSnapshot = ChatScrollAnchor | "tail" | "resume" | null;
 
 export const ChatBodyScroll = createContext<{
-  followsTail: () => boolean;
-  restoreTail: () => void;
+  snapshot: (manual?: boolean) => ChatScrollSnapshot;
+  restore: (snapshot: ChatScrollSnapshot) => void;
 } | null>(null);
 
 export interface ChatScrollAnchor {
@@ -42,35 +44,17 @@ export function captureChatScrollAnchor(scroll: HTMLElement): ChatScrollAnchor {
     offset: row ? row.getBoundingClientRect().top - viewportTop : 0 };
 }
 
-/** Restore by stable display key, falling back to height for an unavailable anchor. */
-export function restoreChatScrollAnchor(scroll: HTMLElement, anchor: ChatScrollAnchor, fallback: "prepend" | "position" = "prepend"): void {
+/** Prefer the exact message when a turn contains several independently loaded bodies. */
+export function findChatScrollTarget(scroll: HTMLElement, anchor: ChatScrollAnchor) {
   const event = anchor.eventKeys?.length ? eventAnchors(scroll).find((element) =>
     element.getBoundingClientRect().height > 0 && eventKeys(element).some((key) => anchor.eventKeys!.includes(key))) : undefined;
-  const row = event ?? (anchor.key ? Array.from(scroll.querySelectorAll<HTMLElement>("[data-chat-row-key]"))
+  return event ?? (anchor.key ? Array.from(scroll.querySelectorAll<HTMLElement>("[data-chat-row-key]"))
     .find((element) => element.dataset.chatRowKey === anchor.key) : undefined);
-  if (row) scroll.scrollTop += row.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.offset;
-  else scroll.scrollTop = fallback === "position" ? anchor.top : scroll.scrollHeight - anchor.height + anchor.top;
 }
 
-/** Snapshot before replacement and restore exact event anchors when the renderer changes. */
-export function useChatHandoffAnchor(
-  scrollRef: RefObject<HTMLElement | null>, scope: string, rowKeys: string, bridgeGeneration?: string | null,
-): void {
-  const saved = useRef<{ scope: string; rowKeys: string; bridgeGeneration?: string | null; anchor: ChatScrollAnchor; following: boolean } | null>(null);
-  useLayoutEffect(() => {
-    const scroll = scrollRef.current;
-    if (!scroll) return;
-    const previous = saved.current;
-    if (previous?.scope === scope && previous.anchor.key) {
-      const rollover = previous.bridgeGeneration != null && bridgeGeneration != null && previous.bridgeGeneration !== bridgeGeneration;
-      const replacedRoot = previous.rowKeys !== rowKeys && !previous.following
-        && !Array.from(scroll.querySelectorAll<HTMLElement>("[data-chat-row-key]")).some((row) => row.dataset.chatRowKey === previous.anchor.key);
-      if (rollover || replacedRoot) restoreChatScrollAnchor(scroll, previous.anchor, rollover ? "position" : "prepend");
-    }
-    const capture = () => { saved.current = { scope, rowKeys, bridgeGeneration, anchor: captureChatScrollAnchor(scroll),
-      following: isNearTranscriptBottom(scroll) }; };
-    capture();
-    scroll.addEventListener("scroll", capture);
-    return () => scroll.removeEventListener("scroll", capture);
-  });
+/** Restore by stable display key, falling back to height for an unavailable anchor. */
+export function restoreChatScrollAnchor(scroll: HTMLElement, anchor: ChatScrollAnchor, fallback: "prepend" | "position" = "prepend"): void {
+  const row = findChatScrollTarget(scroll, anchor);
+  if (row) scroll.scrollTop += row.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.offset;
+  else scroll.scrollTop = fallback === "position" ? anchor.top : scroll.scrollHeight - anchor.height + anchor.top;
 }
