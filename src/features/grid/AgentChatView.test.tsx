@@ -2271,6 +2271,39 @@ Visible second line`, exit_code: 0 });
     );
   });
 
+  it.each([
+    ["file://server/share/Design%20notes/report.HTML", "\\\\server\\share\\Design notes\\report.HTML"],
+    ["../Summary.htm", "\\\\server\\share\\Summary.htm"],
+  ])("opens validated HTML on a share in the system handler for %s", async (href, path) => {
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "load_agent_chat_page") {
+        return [event({ kind: "message", role: "assistant", provider: "claude", text: "[report](" + href + ")" })];
+      }
+      return command === "terminal_link_target_exists" && args && "path" in args && args.path === path;
+    });
+    render(<AgentChatView sessionId="agent-1" workspacePath={"\\\\server\\share\\work"} />);
+    await userEvent.click(await screen.findByRole("link", { name: "report" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_in_external_editor", {
+      path, editor: { external_editor: "system", external_editor_custom_executable: null },
+    }));
+  });
+
+  it("rejects HTML shell syntax even when the file validator finds a matching entry", async () => {
+    const navigation = chatNavigation();
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "load_agent_chat_page") {
+        return [event({ kind: "message", role: "assistant", provider: "claude",
+          text: "[report](file://server/share/a%26b.html)" })];
+      }
+      return command === "terminal_link_target_exists";
+    });
+    renderWithNavigation(<AgentChatView sessionId="agent-1" />, navigation);
+    await userEvent.click(await screen.findByRole("link", { name: "report" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot open this HTML path safely.");
+    expect(invokeMock).not.toHaveBeenCalledWith("open_in_external_editor", expect.anything());
+    expect(navigation.open).not.toHaveBeenCalled();
+  });
+
   it("shows Markdown-link system-viewer failures in the chat", async () => {
     const navigation = chatNavigation();
     invokeMock.mockImplementation(async (command) => {

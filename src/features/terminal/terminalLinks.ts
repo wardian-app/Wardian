@@ -233,7 +233,8 @@ function isAbsolutePath(path: string) {
 
 function normalizePathSegments(path: string, separator: "\\" | "/") {
   const isWindows = separator === "\\";
-  const normalized = path.replace(/[\\/]+/g, separator);
+  // Keep the leading pair until the UNC server/share root is recognized.
+  const normalized = path.replace(/[\\/]/g, separator);
   const prefixMatch = isWindows
     ? normalized.match(/^([A-Za-z]:|\\\\[^\\]+\\[^\\]+)(?:\\|$)/)
     : normalized.match(/^(\/)/);
@@ -555,6 +556,18 @@ export async function findValidatedTerminalLinks(
   }
 
   return links.sort((a, b) => a.startIndex - b.startIndex);
+}
+
+/** Resolve an explicit file destination without tokenizing it as terminal prose.
+ * Markdown destinations may contain spaces that are part of the filename. */
+export async function resolveExplicitFileLink(
+  path: string,
+  options: Pick<TerminalLinkProviderOptions, "getBasePath" | "validateFile">,
+): Promise<TerminalDetectedLink | null> {
+  if (!path || path.length > MAX_LINK_LENGTH) return null;
+  const target = resolveFileTarget(path, options.getBasePath?.());
+  const validate = options.validateFile ?? defaultValidateFile;
+  return await validate(target) ? { kind: "file", text: path, target, startIndex: 0 } : null;
 }
 
 export async function resolveTerminalLinkTarget(
