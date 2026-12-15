@@ -2105,6 +2105,26 @@ impl<'a> RowReader<'a> {
                 }
             }
         }
+        // Qualify the native forms before filling an absent turn_id with the
+        // archive turn. An explicitly identified event_msg is a distinct item.
+        // Never accept a display digest supplied by a stored record.
+        if payload.provider == "codex" && payload.metadata["provider_phase"] == "final_answer" {
+            use crate::providers::chat_transcript::{
+                codex_display_evidence, CODEX_DISPLAY_IDENTITY_SHA256,
+            };
+            if let Some(metadata) = payload.metadata.as_object_mut() {
+                metadata.remove(CODEX_DISPLAY_IDENTITY_SHA256);
+            }
+            if payload.metadata["archive_adoption"].is_null()
+                && payload.metadata["chat_source_ref"].as_str() == Some(payload.id.as_str())
+                && payload.metadata["chat_source_epoch"].is_string()
+            {
+                if let Some((key, _)) = codex_display_evidence(&payload) {
+                    payload.metadata[CODEX_DISPLAY_IDENTITY_SHA256] =
+                        json!(hash_json(&(&self.owned.binding, key))?);
+                }
+            }
+        }
         page.bytes_read += (event.len + narrative.len) as usize;
         page.records_decoded += 2;
         let turn = if let (Some(file), Some((frame, _))) =

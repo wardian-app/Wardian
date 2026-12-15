@@ -1174,6 +1174,83 @@ async fn archive_only_chat_entry_uses_nested_artifact_when_top_level_is_null() {
 }
 
 #[tokio::test]
+async fn archive_only_codex_final_evidence_precedes_archive_turn_assignment() {
+    use crate::providers::chat_transcript::CODEX_DISPLAY_IDENTITY_SHA256 as EVIDENCE;
+    use serde_json::json;
+    let home = TestWardianHome::new_async().await;
+    let state = registered(AgentConversationLoggingSetting::Enabled).await;
+    let native = "00000000-0000-4000-8000-000000000493";
+    let path = home
+        .path()
+        .join(format!("rollout-2026-10-04T00-00-00-{native}.jsonl"));
+    let mut lines = vec![json!({"type":"session_meta","payload":{"id":native}}).to_string()];
+    for turn in ["paired", "distinct"] {
+        let passthrough = json!({"turn_id":turn});
+        let mut message = json!({"type":"event_msg","payload":{
+            "type":"agent_message","phase":"final_answer","message":"Done",
+            "internal_chat_message_metadata_passthrough":passthrough
+        }});
+        if turn == "distinct" {
+            message["payload"]["id"] = json!("explicit-item");
+        }
+        lines.extend([
+            json!({"type":"response_item","payload":{
+                "type":"message","role":"user","id":format!("request-{turn}"),
+                "content":[{"type":"input_text","text":turn}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":turn,"content_item_kinds":["user.text"]}
+            }}).to_string(),
+            message.to_string(),
+            json!({"type":"response_item","payload":{
+                "type":"message","role":"assistant","id":format!("item-{turn}"),"phase":"final_answer",
+                "content":[{"type":"output_text","text":"Done"}],
+                "internal_chat_message_metadata_passthrough":passthrough
+            }}).to_string(),
+        ]);
+    }
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    {
+        let roster = state.agents.lock().await;
+        let agent = &roster[ID];
+        let mut config = agent.config.lock().unwrap();
+        config.provider = "codex".into();
+        config.fresh_provider_session_id = Some(native.into());
+        *agent.log_path.lock().unwrap() = Some(path);
+    }
+    archive_agent_chat_events_for_state_with_stage(&state, ID, CaptureLane::Background)
+        .await
+        .map_err(|error| error.message)
+        .unwrap();
+    let load = |before| {
+        load_agent_chat_page_with_preview_for_state(
+            &state,
+            ID.into(),
+            before,
+            None,
+            None,
+            None,
+            RecentChatRead {
+                limit: Some(4),
+                preview: false,
+            },
+        )
+    };
+    let recent = load(None).await.unwrap();
+    let older = load(recent.next_before.clone()).await.unwrap();
+    let first = older.events.last().unwrap();
+    let mirror = &recent.events[0];
+    assert!(first.metadata["chat_turn_key"].is_string());
+    assert!(first.turn_id.is_some());
+    assert!(first.metadata[EVIDENCE].is_string());
+    assert_eq!(first.metadata[EVIDENCE], mirror.metadata[EVIDENCE]);
+    assert_eq!(recent.events[2].turn_id.as_deref(), Some("explicit-item"));
+    assert!(recent.events[2].metadata[EVIDENCE].is_null());
+    assert_ne!(
+        first.metadata[EVIDENCE],
+        recent.events[3].metadata[EVIDENCE]
+    );
+}
+
+#[tokio::test]
 async fn archive_only_chat_entry_covers_both_commentary_sequences_in_a_typed_turn() {
     use serde_json::json;
     let home = TestWardianHome::new_async().await;

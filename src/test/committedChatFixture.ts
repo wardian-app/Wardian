@@ -32,3 +32,25 @@ export function committedChatFixture() {
     input_truncated: false, result_summary: "3 checks", format: "json", pending: false, unavailable: false, complete: true, truncated_before: false, total_bytes: 25 };
   return { events, presentation, page, detail };
 }
+
+/** A native Codex final split between a committed answer and the next page's first record. */
+export function splitCodexFinalFixture() {
+  const fixture = committedChatFixture();
+  const answer = fixture.events[4];
+  const evidence = {
+    provider_log: true, provider_session_id: "sample-session", provider_turn_id: "sample-turn",
+    provider_phase: "final_answer", log_path: "sample.jsonl", chat_archive_positioned: true, chat_archive_answer: true,
+    codex_display_text_sha256: "874efd43b9f4a5824aad39819928edddc8e825e76b9294eddabc0b9647a17d2e",
+    codex_display_text_bytes: 32,
+    chat_display_identity_sha256: "c".repeat(64),
+  };
+  answer.text = "All configuration checks passed.";
+  answer.source = "event_msg";
+  answer.turn_id = "archive-turn";
+  answer.sequence = 10;
+  answer.metadata = { ...evidence, raw_type: "agent_message", chat_compatibility_source_sequence: 10,
+    chat_turn_key: fixture.presentation.turns[0].turn_key };
+  const response: AgentChatEvent = { ...answer, id: "response", source: "response_item", turn_id: "answer-item", sequence: 11,
+    metadata: { ...evidence, raw_type: "message", chat_compatibility_source_sequence: 11 } };
+  return { ...fixture, answer, response };
+}

@@ -5,7 +5,8 @@ import { withTurnChangeSummaries, type ChatTranscriptRowModel } from "./chatTurn
 import { isThinkingIndicator, shouldShowChatEvent } from "./chatPresentation";
 import { chatPresentationPayload, qualifiedChatPreviewBridge } from "./chatPreviewIdentity";
 import { isArchiveAnswer, markTrailingTurnWork, withCollapsedTurnWork } from "./turnWorkRows";
-import { withoutCodexEchoes } from "./codexEchoes";
+import { isCodexFinalMirror, withoutCodexEchoes } from "./codexEchoes";
+import { chatEventDisplayKey } from "./chatEventIdentity";
 import { withReadableCodexExec } from "./codexExec";
 import { withReadableAntigravitySteps } from "./antigravitySteps";
 
@@ -16,6 +17,7 @@ export interface CommittedTurnRow {
   items: ChatPresentedItem[];
   events: AgentChatEvent[];
   provisional?: boolean;
+  answerMirrorKeys?: Map<string, string>;
 }
 
 /** Decode only the supported producer envelope; never infer turn membership from prose. */
@@ -83,6 +85,39 @@ export function useCommittedChatPresentation(page: AgentChatPage | null, events:
   return saved.value;
 }
 
+/** Older can bring in the committed half of a native final just before its standalone
+ * response. Never discard a header or assign it to the turn. Only omit the extra bubble. */
+function standaloneFinalMirrors(events: AgentChatEvent[], owners: ReadonlyMap<string, CommittedTurnRow>,
+  presentation: ChatPresentationV1): Set<string> {
+  const mirrors = new Set<string>();
+  if (!owners.size || presentation.preview_bridge) return mirrors;
+  const counts = new Map<string, number>();
+  for (const event of events) {
+    const key = event.metadata.provider_turn_id;
+    if (typeof key !== "string" || event.provider !== "codex" || !isArchiveAnswer(event)) continue;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (let i = 1; i < events.length; i++) {
+    const answer = events[i - 1];
+    const response = events[i];
+    const owner = owners.get(answer.id);
+    const key = answer.metadata.provider_turn_id;
+    if (!owner || owner.provisional || !owner.turn.membership_complete || !owner.turn.answer_recorded
+      || answer.metadata.chat_turn_key !== owner.id || response.metadata.chat_turn_key != null || owners.has(response.id)
+      || typeof key !== "string" || counts.get(key) !== 2 || !isCodexFinalMirror(answer, response)) continue;
+    if (!owner.items.some((item) => item.kind === "answer" && owner.turn.answer_item_keys.includes(item.item_key)
+      && item.event_refs.includes(answer.id))) continue;
+    // Even a turn that failed admission can claim a record. Leave that fallback intact.
+    if (presentation.items.some((item) => item.event_refs.includes(response.id))
+      || presentation.state_event_refs.some((ref) => ref.event_id === response.id)
+      || presentation.legacy_turns.some((turn) => turn.event_refs.includes(response.id))) continue;
+    mirrors.add(response.id);
+    // Restore a reader anchored to the standalone bubble without borrowing its detail identity.
+    (owner.answerMirrorKeys ??= new Map()).set(answer.id, chatEventDisplayKey(response));
+  }
+  return mirrors;
+}
+
 /** Each admitted turn selects one renderer; everything else keeps the legacy path. */
 export function deriveCommittedChatRows(
   events: AgentChatEvent[], presentation: ChatPresentationV1 | null,
@@ -122,11 +157,13 @@ export function deriveCommittedChatRows(
       provisional: items.some((item) => item.provenance === "provisional") || members.some((event) => event.metadata.chat_provisional === true) };
     for (const id of refs) owners.set(id, row);
   }
+  const mirrors = standaloneFinalMirrors(events, owners, presentation);
   const result: ChatTranscriptRowModel[] = [];
   const emitted = new Set<string>();
   let pending: AgentChatEvent[] = [];
   const flush = () => { result.push(...legacy(pending, result.length === 0)); pending = []; };
   for (const event of events) {
+    if (mirrors.has(event.id)) continue;
     const owner = owners.get(event.id);
     if (!owner) { pending.push(event); continue; }
     flush();
