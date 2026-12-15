@@ -55,6 +55,11 @@ does not provide a saved-row receipt, Chat waits for the history refresh instead
 of adding a separate local copy. Repeating the same prompt still creates a new
 message for each submission.
 
+Open Desktop and Remote Chat views refresh when Wardian saves new conversation
+rows, even if the agent stays idle. Several updates can appear together. If a
+notification is missed, the next scheduled history check picks up the change.
+Provider discovery and capture can still take time.
+
 Wardian preserves terminal state across tab changes, pane moves, Agents layout changes, and remote handoff. Reclaimed renderers restore and fit automatically when their presentation becomes visible.
 
 Restoring a live terminal keeps the broker's retained scrollback above the current

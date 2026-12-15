@@ -673,6 +673,17 @@ pub fn run() {
             control::spawn_control_server(app_handle.clone(), control_endpoint_claim);
             remote::gateway::spawn_remote_gateway(app_handle.clone());
 
+            let mut changes = app.state::<AppState>().conversation_archive.subscribe_changes();
+            let desktop = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match changes.recv().await {
+                        Ok(id) => { let _ = desktop.emit("chat-archive-changed", id); }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             start_metrics_supervisor(app.handle().clone());
             // Deliberately its own loop rather than work added to the metrics
             // tick: that tick drives live status and readiness. This loop also

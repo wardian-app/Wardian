@@ -569,6 +569,7 @@ export const AgentsOverviewView: React.FC<AgentsOverviewViewProps> = ({
               >
                 {cardMode === 'chat' && isAgentRendererResident ? (
                   <AgentChatView
+                    presentationVisible={isAgentPresentationVisible}
                     autoFocusComposer={composerFocusAgentId === agentId}
                     deferModelDiscovery={isOff}
                     draft={chatDrafts[agentId] ?? ""}
