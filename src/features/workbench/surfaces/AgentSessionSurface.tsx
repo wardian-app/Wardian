@@ -11,6 +11,7 @@ import type {
 } from "../../../types";
 import { AgentTerminal } from "../../terminal/AgentTerminal";
 import { AgentChatView } from "../../grid/AgentChatView";
+import { useChatScrollPositions } from "../../chat/ChatScrollBoundary";
 import { formatAgentStatusLabel } from "../../../utils/statusUtils";
 
 export interface AgentSessionSurfaceProps {
@@ -92,6 +93,7 @@ export function AgentSessionSurface({
   // Presentation choices and unsent text belong to the resource, including
   // when this surface is temporarily retargeted or its renderer is suspended.
   const [viewModes, setViewModes] = useState<Record<string, "terminal" | "chat">>({});
+  const scrollPositions = useChatScrollPositions();
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const viewMode = viewModes[resource_key] ?? (resolvedAgent?.is_off ? "chat" : "terminal");
   const chatIsMounted = visibility === "visible" && render_state === "mounted";
@@ -263,6 +265,7 @@ export function AgentSessionSurface({
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden p-2">
         {viewMode === "chat" ? (chatIsMounted ? (
           <AgentChatView
+            scrollPositions={scrollPositions}
             key={resource_key}
             sessionId={resource_key}
             agent={resolvedAgent}

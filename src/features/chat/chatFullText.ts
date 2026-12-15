@@ -62,7 +62,7 @@ export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoade
   ]) : null;
   const latest = useRef({ event, load });
   latest.current = { event, load };
-  const [request, setRequest] = useState<{ key: string; attempt: number } | null>(null);
+  const [request, setRequest] = useState<{ key: string; attempt: number; manual?: boolean } | null>(null);
   const attempt = key && request?.key === key ? request.attempt : 0;
   const [result, setResult] = useState<{ key: string; reference: string; attempt: number; body: BodyRead | null } | null>(null);
   const current = result?.key === key ? result : null;
@@ -95,12 +95,14 @@ export function useFullMessageText(event: AgentChatEvent, load?: ChatDetailLoade
   }, [key, reference, attempt, shouldLoad]);
   return {
     text: body?.text ?? null,
+    manual: Boolean(attempt && request?.manual),
     limited: body?.limited ?? false,
     loading: shouldLoad && !failed,
+    pendingBody: Boolean(observe || (shouldLoad && !failed)),
     allowPreviewCopy: !automatic,
     failed,
     canLoad: Boolean(reference && key && !body && !observe && (!shouldLoad || failed)),
-    request: () => { if (key) setRequest({ key, attempt: attempt + 1 }); },
+    request: () => { if (key) setRequest({ key, attempt: attempt + 1, manual: true }); },
   };
 }
 

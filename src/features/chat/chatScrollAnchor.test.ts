@@ -1,6 +1,5 @@
-import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { captureChatScrollAnchor, restoreChatScrollAnchor, useChatHandoffAnchor } from "./chatScrollAnchor";
+import { captureChatScrollAnchor, restoreChatScrollAnchor } from "./chatScrollAnchor";
 
 describe("bounded Chat scroll anchor", () => {
   it.each(["prompt", "work"])("restores the exact %s event when legacy row roots become one shared turn", (kind) => {
@@ -19,7 +18,7 @@ describe("bounded Chat scroll anchor", () => {
       legacy.append(summary);
     }
     scroll.append(legacy);
-    const view = renderHook(({ rows }) => useChatHandoffAnchor({ current: scroll }, "same-admission", rows), { initialProps: { rows: "legacy" } });
+    const saved = captureChatScrollAnchor(scroll);
     const shared = document.createElement("section");
     shared.dataset.chatRowKey = "canonical-turn";
     shared.getBoundingClientRect = () => new DOMRect(0, -80, 200, 300);
@@ -28,9 +27,9 @@ describe("bounded Chat scroll anchor", () => {
     else anchor.dataset.chatAnchorKeys = JSON.stringify(["exact-call"]);
     anchor.getBoundingClientRect = () => new DOMRect(0, 70, 200, 44);
     shared.append(anchor);
-    act(() => { scroll.replaceChildren(shared); view.rerender({ rows: "shared" }); });
+    scroll.replaceChildren(shared);
+    restoreChatScrollAnchor(scroll, saved);
     expect(scroll.scrollTop).toBe(160);
-    view.unmount();
   });
 
   it("chooses the visible prompt ahead of later work anchors, and ignores collapsed zero-height anchors", () => {

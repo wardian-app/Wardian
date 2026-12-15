@@ -157,7 +157,7 @@ export function ChatEventDetails({ events, load }: { events: AgentChatEvent[]; l
 /** A quiet chevron that continues a clipped body; its label is the tooltip and accessible name. */
 function BodyMoreButton({ busy, label, onClick }: { busy: boolean; label: string; onClick: () => void }) {
   const Icon = busy ? LoaderCircle : ChevronDown;
-  return <button type="button" aria-label={label} title={label} disabled={busy} onClick={onClick}
+  return <button type="button" data-chat-expand aria-label={label} title={label} disabled={busy} onClick={onClick}
     className="chat-body-more -ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-neutral hover:bg-[var(--color-wardian-card-bg-muted)] hover:text-primary">
     <Icon className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
   </button>;
@@ -232,7 +232,7 @@ function ChatBodyDetails({ event, load, readOnMount = false }: { event: AgentCha
   });
   return <div className="px-3 py-1 text-xs text-muted-neutral">
     {opened && (text || (!readOnMount && !unavailable)) ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-primary">{text || "Details are updating."}</pre> : null}
-    {readOnMount && error ? <button type="button" className="underline" onClick={() => void readMore()}>Retry output</button>
+    {readOnMount && error ? <button type="button" data-chat-expand className="underline" onClick={() => void readMore()}>Retry output</button>
       : next && load ? <BodyMoreButton busy={busy} label={busy ? "Loading details..." : text ? "Read more" : "Show full details"} onClick={() => void readMore()} />
       : !unavailable && event.metadata.chat_body_pending === true ? <span>Details are updating.</span> : null}
     {unavailable ? <span role="status" className="ml-2">Saved details are unavailable.</span>
@@ -261,6 +261,7 @@ function MemoryRow({
     >
       <button
         className="flex w-full items-center gap-2 text-left text-[12px] leading-5 text-primary"
+        aria-expanded={hasDetails ? expanded : undefined}
         onClick={() => { if (hasDetails) { setHasOpened(true); setExpanded((value) => !value); } }}
         type="button"
       >
@@ -327,7 +328,7 @@ function PlainMessageRow({
   const isAssistant = role === "assistant";
   const isCardRole = role === "system" || role === "tool";
   const content = (
-    <ChatMessageScrollAnchor fullText={body.text}>
+    <ChatMessageScrollAnchor fullText={body.text} manual={body.manual} pending={body.pendingBody}>
       {text ? (
         <ChatMarkdown linkHandling={linkHandling} source={text} />
       ) : (
@@ -586,6 +587,7 @@ export function ActivityRow({
             <button
               type="button"
               className="rounded border border-wardian-light px-2 py-1 text-[11px] font-semibold leading-4 text-muted-neutral hover:text-primary"
+              aria-expanded={expanded}
               onClick={() => setExpanded((value) => !value)}
             >
               {expanded ? "Collapse" : "Show output"}
@@ -825,6 +827,7 @@ export function TerminalFallback({ block, event, onLoadDetail }: { block: Activi
           <button
             type="button"
             className="rounded border border-wardian-light px-2 py-1 text-[11px] font-semibold leading-4 text-muted-neutral hover:text-primary"
+            aria-expanded={expanded}
             onClick={() => { setHasOpened(true); setExpanded((value) => !value); }}
           >
             {expanded ? "Hide details" : "Show terminal"}

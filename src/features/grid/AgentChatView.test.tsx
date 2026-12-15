@@ -1735,8 +1735,8 @@ Visible second line`, exit_code: 0 });
     const scroll = screen.getByTestId("agent-chat-scroll-region");
     const row = scroll.querySelector<HTMLElement>("[data-chat-row-key]")!;
     vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => ({
-      top: screen.queryByText("older row") ? 350 : 50,
-      bottom: screen.queryByText("older row") ? 370 : 70,
+      top: (screen.queryByText("older row") ? 530 : 230) - scroll.scrollTop,
+      bottom: (screen.queryByText("older row") ? 550 : 250) - scroll.scrollTop,
     } as DOMRect));
     scroll.scrollTop = 100;
     fireEvent.scroll(scroll);
@@ -1749,9 +1749,12 @@ Visible second line`, exit_code: 0 });
     fireEvent.scroll(scroll);
     expect(loadOlder).toHaveBeenCalledTimes(2);
     expect(loadOlder).toHaveBeenNthCalledWith(2, "saved-before");
+    // The reader continues to move while the retry is pending.
+    scroll.scrollTop = 185;
+    fireEvent.scroll(scroll);
     await act(async () => secondOlder.resolve(olderReadPage({ events: [older], next_before: null, progress: "ready" })));
     expect(screen.getByText("older row")).toBeInTheDocument();
-    expect(scroll.scrollTop).toBe(400);
+    expect(scroll.scrollTop).toBe(485);
   });
 
   it("retains older demand through an empty indexing page and preserves the prepended viewport", async () => {
