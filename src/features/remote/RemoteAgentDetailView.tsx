@@ -439,8 +439,7 @@ function applyRemoteMirrorLayout(
   scrollSurface.style.overflowY = fit.pan_y ? "auto" : "hidden";
 }
 
-function chatInputDisabledReason(status: string | null | undefined, isSubmitting: boolean): string | null {
-  if (isSubmitting) return "Sending...";
+function chatInputDisabledReason(status: string | null | undefined): string | null {
   const normalized = (status ?? "").toLowerCase();
   if (!normalized) return null;
   if (normalized.includes("action")) return null;
@@ -470,6 +469,7 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
   const loadChatDetail = useRemoteStore((state) => state.loadActiveAgentChatDetail);
   const loadChatStepDetail = useRemoteStore((state) => state.loadActiveAgentChatStepDetail);
   const sending = useRemoteStore((state) => state.sending);
+  const composerActivation = useRemoteStore((state) => state.composerActivation);
   const closeAgent = useRemoteStore((state) => state.closeAgent);
   const setActiveAgentViewMode = useRemoteStore((state) => state.setActiveAgentViewMode);
   const refreshActiveAgentTerminal = useRemoteStore((state) => state.refreshActiveAgentTerminal);
@@ -499,7 +499,7 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
       void refreshActiveAgentTerminal();
     }
   };
-  const disabledReason = chatInputDisabledReason(agent.status, sending);
+  const disabledReason = chatInputDisabledReason(agent.status);
 
   return (
     <main
@@ -589,6 +589,8 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
 
       <div hidden={activeAgentViewMode !== "chat"} className="shrink-0">
         <RemoteAttachmentComposer key={agent.session_id} agent={agent} disabledReason={disabledReason}
+          activation={composerActivation} conversationId={scopePage?.conversation_id} sourceEpoch={scopePage?.source_epoch}
+          inactive={activeAgentViewMode !== "chat" || sending}
           sendText={sendPromptToActiveAgent} onAccepted={() => { void refreshActiveAgentChat(); }} />
       </div>
     </main>

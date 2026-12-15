@@ -1698,6 +1698,78 @@ async fn ordinary_antigravity_capture_excludes_unobserved_disabled_wal_rows() {
 }
 
 #[tokio::test]
+async fn watcher_hints_capture_changes_before_telemetry_only_for_the_current_runtime() {
+    use crate::commands::background_capture::capture_watcher_change;
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (state, session, path) = registered_off_source(&home).await;
+    dispatch_ordinary_capture(&state).await;
+    let runtime = state.agents.lock().await[&session].current_status.clone();
+    let stale = Arc::new(std::sync::Mutex::new("Processing".into()));
+    let mut changes = state.conversation_archive.subscribe_changes();
+    for (index, status) in ["Processing", "Processing", "Idle"].into_iter().enumerate() {
+        *runtime.lock().unwrap() = status.into();
+        append_records(&path, index + 1);
+        capture_watcher_change(&state, &session, &stale).await;
+        assert!(changes.try_recv().is_err());
+        let start = std::time::Instant::now();
+        capture_watcher_change(&state, &session, &runtime).await;
+        let captured = start.elapsed();
+        assert_eq!(changes.try_recv().unwrap(), session);
+        let page = crate::commands::chat::load_agent_chat_page_with_revalidation_for_state(
+            &state,
+            session.clone(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let expected = format!("ordinary Off append {index}:");
+        assert!(page.events.iter().any(|row| row
+            .text
+            .as_ref()
+            .is_some_and(|text| text.starts_with(&expected))));
+        eprintln!(
+            "arrival {status} capture {captured:?} through read {:?}",
+            start.elapsed()
+        );
+        capture_watcher_change(&state, &session, &runtime).await;
+        assert!(changes.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn wal_bursts_never_schedule_full_history_on_the_fast_path() {
+    let home = crate::control::test_support::TestWardianHome::new_async().await;
+    let (state, session, _, writer) = antigravity_capture_fixture(&home).await;
+    let runtime = state.agents.lock().await[session].current_status.clone();
+    writer
+        .execute_batch(
+            "WITH RECURSIVE rows(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM rows WHERE i < 2048)
+         INSERT INTO steps SELECT i, 15, X'A201050A036E6577' FROM rows;",
+        )
+        .unwrap();
+    let mut changes = state.conversation_archive.subscribe_changes();
+    for step in 2049..2065 {
+        writer
+            .execute(
+                "INSERT INTO steps VALUES (?1, 15, X'A201050A036E6577')",
+                [step],
+            )
+            .unwrap();
+        crate::commands::background_capture::capture_watcher_change(&state, session, &runtime)
+            .await;
+    }
+    assert!(changes.try_recv().is_err());
+    assert!(state
+        .conversation_archive
+        .active_conversation_id(session)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn ordinary_antigravity_capture_refreshes_saved_chat_on_wal_only_commit() {
     let home = crate::control::test_support::TestWardianHome::new_async().await;
     let (state, session, path, writer) = antigravity_capture_fixture(&home).await;
@@ -1717,6 +1789,7 @@ async fn ordinary_antigravity_capture_refreshes_saved_chat_on_wal_only_commit() 
         )
     };
     let initial = read().await.unwrap();
+    let mut changes = state.conversation_archive.subscribe_changes();
     assert!(initial
         .events
         .iter()
@@ -1751,6 +1824,7 @@ async fn ordinary_antigravity_capture_refreshes_saved_chat_on_wal_only_commit() 
             .await
             .expect("WAL commit must invalidate the settled observation");
     crate::commands::background_capture::run_background_capture(&state, claim).await;
+    assert_eq!(changes.try_recv().unwrap(), session);
     let updated = read().await.unwrap();
     assert_eq!(updated.conversation_id, initial.conversation_id);
     assert_eq!(
@@ -1800,6 +1874,7 @@ async fn ordinary_off_registration_lookup_and_follow_up_capture_without_chat_rea
         header_cursor.unknown_before_offset.is_some(),
         "prime excludes unknown history"
     );
+    let mut changes = state.conversation_archive.subscribe_changes();
     append_records(&path, 500);
     let expected_end = std::fs::metadata(&path).unwrap().len();
     assert!(
@@ -1813,6 +1888,7 @@ async fn ordinary_off_registration_lookup_and_follow_up_capture_without_chat_rea
         "background drains all bounded batches"
     );
     assert_eq!(captured.status, "complete");
+    assert_eq!(changes.try_recv().unwrap(), session_id);
     let events = state
         .conversation_archive
         .chat_events_for_agent(&session_id)

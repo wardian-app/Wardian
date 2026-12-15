@@ -34,14 +34,19 @@ export async function stageChatImageAttachments(
   provider: string | undefined,
   attachments: readonly ChatAttachment[],
   platform?: string,
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
   for (const attachment of attachments) {
+    if (!isCurrent()) return;
     if (!isImageChatAttachment(attachment)) continue;
 
     const image = attachment.image ?? (await Image.fromPath(attachment.path));
+    if (!isCurrent()) return;
     await writeImage(image);
+    if (!isCurrent()) return;
     await invoke("inject_session_input", {
       sessionId,
+      chatAttachment: true,
       text: providerImagePasteKey(provider, platform),
     });
   }

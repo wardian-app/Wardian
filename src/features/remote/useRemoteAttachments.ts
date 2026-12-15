@@ -101,12 +101,11 @@ export function useRemoteAttachments(sessionId: string) {
       }
     },
     remove,
-    expire() {
-      for (const request of requests.current.values()) request.abort();
-      update(items.current.map((chip) => ({ ...chip, state: "failed", retryAt: Infinity,
+    expire(ids: string[]) {
+      update(items.current.map((chip) => !ids.includes(chip.id) ? chip : ({ ...chip, state: "failed", retryAt: Infinity,
         error: "Attachment expired. Remove and attach it again." })));
     },
-    clear() { for (const chip of [...items.current]) remove(chip.id, true); },
+    clear(ids: string[]) { for (const id of ids) remove(id, true); },
     retry(chip: AttachmentChip) {
       if (chip.authRequired || Date.now() < (chip.retryAt ?? 0)) return;
       patch(chip.id, { state: "selected", recover: true });

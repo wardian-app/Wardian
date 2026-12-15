@@ -146,6 +146,7 @@ describe("terminalInput", () => {
     expect(mockImageFromPath).toHaveBeenCalledWith("C:\\images\\screen.png");
     expect(mockWriteImage).toHaveBeenCalledWith(image);
     expect(mockInvoke).toHaveBeenCalledWith("inject_session_input", {
+      chatAttachment: true,
       sessionId: "agent-1",
       text: "\u001bv",
     });
@@ -163,6 +164,7 @@ describe("terminalInput", () => {
     expect(mockImageFromPath).not.toHaveBeenCalled();
     expect(mockWriteImage).toHaveBeenCalledWith(clipboardImage);
     expect(mockInvoke).toHaveBeenCalledWith("inject_session_input", {
+      chatAttachment: true,
       sessionId: "agent-1",
       text: "\u0016",
     });

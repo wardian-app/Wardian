@@ -4,7 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
 import { FileText, Hand, Image as ImageIcon, Loader2, Plus, SendHorizontal, Square, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { DragEvent, KeyboardEvent } from "react";
+import type { Dispatch, DragEvent, KeyboardEvent, SetStateAction } from "react";
 import type { AgentChatEvent, AgentConfig, AgentModelSelectionUpdateResult, AgentTelemetry } from "../../types";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { reasoningEffortForConfig } from "../agents/configUtils";
@@ -18,6 +18,7 @@ import {
 } from "../../utils/terminalInput";
 import { ChatTranscriptRow, MessageRow } from "../chat/ChatTranscriptRows";
 import { isArchiveReadPage } from "../chat/chatRevalidation";
+import { QueuedPrompt, selectComposerText, useChatFollowUp } from "../chat/useChatFollowUp";
 import { useChatPages } from "../chat/useChatPages";
 import { loadChatPage } from "../chat/chatPageLoader";
 import { chatReadProgress } from "../chat/chatReadState";
@@ -58,6 +59,7 @@ interface AgentChatViewBaseProps {
   workspacePath?: string | null;
   refreshIntervalMs?: number;
   scrollPositions?: ReturnType<typeof useChatScrollPositions>;
+  presentationVisible?: boolean;
   /** Blocks chat mutations for explicitly read-only presentations; history still pages normally. */
   readOnly?: boolean;
   /** Discover provider models only after an explicit picker activation on history-first surfaces. */
@@ -92,6 +94,7 @@ export function AgentChatView({
   workspacePath,
   refreshIntervalMs = CHAT_REFRESH_INTERVAL_MS,
   scrollPositions,
+  presentationVisible = true,
   readOnly = false,
   deferModelDiscovery = false,
   autoFocusComposer = false,
@@ -102,7 +105,7 @@ export function AgentChatView({
 }: AgentChatViewProps) {
   const [awaitingResponse, setAwaitingResponse] = useState<AwaitingResponseMarker | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const chat = useChatPages(sessionId, loadChatPage, refreshIntervalMs, reloadKey);
+  const chat = useChatPages(sessionId, loadChatPage, refreshIntervalMs, reloadKey, presentationVisible);
   const { events, page, loadingOlder, loadOlder, loadDetail, loadStepDetail, reset: resetChat, isCurrentScope: isCurrentChatScope } = chat;
   const error = chat.error;
   const loadState: LoadState = events.length === 0 && chat.waiting ? "waiting"
@@ -126,6 +129,18 @@ export function AgentChatView({
   const [settledPrependSnapshot, setSettledPrependSnapshot] = useState<ChatScrollAnchor | null>(null);
   const activeDraft = draft ?? internalDraft;
   const setActiveDraft = onDraftChange ?? setInternalDraft;
+  const draftRevision = useRef(0);
+  const activeStatus = status ?? telemetry?.current_status ?? null;
+  const followUp = useChatFollowUp<{
+    text: string; files: ChatAttachment[]; revision: number; scope: ReturnType<typeof chat.submissionScope>;
+  }>(
+    { session_id: sessionId, conversation_id: page?.conversation_id, source_epoch: page?.source_epoch },
+    activeStatus, readOnly || isSubmitting || isInterrupting,
+    (item) => {
+      if (chat.isCurrentScope(item.scope)) void submitPrompt(item.text, true, item.files, item.revision);
+    },
+  );
+  const cancelQueue = followUp.cancel;
 
   useEffect(() => {
     let disposed = false;
@@ -135,6 +150,7 @@ export function AgentChatView({
       if (disposed || event.payload?.session_id !== sessionId) return;
       jumpToLatestRef.current = true;
       prependScrollSnapshotRef.current = null;
+      cancelQueue();
       resetChat();
       submissionSerial.current += 1; pendingSubmissionScope.current = null; setIsSubmitting(false);
       setAwaitingResponse(null);
@@ -156,7 +172,7 @@ export function AgentChatView({
       disposed = true;
       unlisten?.();
     };
-  }, [sessionId, resetChat]);
+  }, [sessionId, resetChat, cancelQueue]);
 
   useEffect(() => {
     if (pendingSubmissionScope.current && !isCurrentChatScope(pendingSubmissionScope.current)) {
@@ -169,8 +185,7 @@ export function AgentChatView({
   }, [events]);
 
   const mergedEvents = events;
-  const activeStatus = status ?? telemetry?.current_status ?? null;
-  const showThinking = isProcessingAgentStatus(activeStatus) || awaitingResponse !== null;
+  const showThinking = followUp.working || isProcessingAgentStatus(activeStatus) || awaitingResponse !== null;
   const isExecutionActive = showThinking && !interruptRequested;
   const displayEvents = useMemo(
     () =>
@@ -205,7 +220,7 @@ export function AgentChatView({
 
   const hasActionRequired = mergedEvents.some((event) => event.status === "action_required");
   const liveApprovalId = useMemo(() => liveApprovalEventId(sortTranscriptEvents(mergedEvents)), [mergedEvents]);
-  const disabledReason = readOnly ? "Read only" : inputDisabledReason(isSubmitting);
+  const disabledReason = readOnly ? "Read only" : null;
   const openChangedFile = useMemo(() => {
     const workspace = workspacePath?.trim();
     if (!workbenchNavigation || !workspace) return undefined;
@@ -257,6 +272,8 @@ export function AgentChatView({
     setIsInterrupting(false);
     setIsSubmitting(false);
     setAttachments([]);
+    setInternalDraft("");
+    setSubmitError(null);
   }, [sessionId]);
 
 
@@ -265,9 +282,10 @@ export function AgentChatView({
     promptValue: string,
     clearDraft: boolean,
     selectedAttachments: readonly ChatAttachment[] = [],
+    revision = draftRevision.current,
   ) => {
     const prompt = promptValue.trim();
-    if ((!prompt && selectedAttachments.length === 0) || disabledReason) return;
+    if ((!prompt && selectedAttachments.length === 0) || disabledReason || pendingSubmissionScope.current || isInterrupting) return;
 
     const providerName = agent?.provider ?? provider ?? providerFromEvents(events);
     const submittedPrompt = promptWithChatAttachments(prompt, selectedAttachments);
@@ -283,13 +301,20 @@ export function AgentChatView({
     const request = ++submissionSerial.current;
     pendingSubmissionScope.current = submissionScope;
     try {
-      await stageChatImageAttachments(sessionId, providerName, selectedAttachments);
-      if (!chat.isCurrentScope(submissionScope)) return;
-      await submitInputToAgent(sessionId, submittedPrompt, undefined, true,
+      const current = followUp.captureScope();
+      const valid = () => current() && request === submissionSerial.current && chat.isCurrentScope(submissionScope);
+      await stageChatImageAttachments(sessionId, providerName, selectedAttachments, undefined, valid);
+      if (!valid()) return;
+      const result = await submitInputToAgent(sessionId, submittedPrompt, undefined, true,
         selectedAttachments.some(isImageChatAttachment));
-      if (!chat.isCurrentScope(submissionScope)) return;
-      if (clearDraft) setActiveDraft("");
-      if (selectedAttachments.length > 0) setAttachments([]);
+      if (!valid()) return;
+      if (result?.error || result?.delivery_state === "rejected") {
+        throw new Error(result.error?.message ?? result.reason ?? "Message was not delivered.");
+      }
+      if (clearDraft && revision === draftRevision.current && activeDraft === promptValue) setActiveDraft("");
+      if (selectedAttachments.length > 0) {
+        setAttachments((current) => current.filter((file) => !selectedAttachments.includes(file)));
+      }
       setAwaitingResponse({
         id: `awaiting-response-${sessionId}-${Date.now()}`,
         response_ids: new Set(responseEvents(events).map((event) => event.id)),
@@ -303,6 +328,12 @@ export function AgentChatView({
   };
 
   const handleSubmit = () => {
+    if (readOnly || isSubmitting || isInterrupting || followUp.queued || (!activeDraft.trim() && !attachments.length)) return;
+    if (followUp.working || isProcessingAgentStatus(activeStatus)) {
+      setSubmitError(null);
+      followUp.queue({ text: activeDraft, files: attachments, revision: draftRevision.current, scope: chat.submissionScope() });
+      return;
+    }
     void submitPrompt(activeDraft, true, attachments);
   };
 
@@ -312,6 +343,7 @@ export function AgentChatView({
 
   const handleInterrupt = async () => {
     if (readOnly || isInterrupting || !showThinking) return;
+    cancelQueue();
     setInterruptRequested(true);
     setIsInterrupting(true);
     setSubmitError(null);
@@ -459,6 +491,8 @@ export function AgentChatView({
         draft={activeDraft}
         hasActionRequired={hasActionRequired}
         isExecuting={isExecutionActive}
+        queued={followUp.queued?.text}
+        onCancelQueue={cancelQueue}
         isInterrupting={isInterrupting}
         isSubmitting={isSubmitting}
         readOnly={readOnly}
@@ -467,7 +501,8 @@ export function AgentChatView({
         onAutoFocused={onComposerAutoFocused}
         onAgentConfigUpdated={onAgentConfigUpdated}
         onAttachmentsChange={setAttachments}
-        onChange={setActiveDraft}
+        captureScope={followUp.captureScope}
+        onChange={(value) => { draftRevision.current++; setActiveDraft(value); }}
         onInterrupt={handleInterrupt}
         onSubmit={handleSubmit}
         sessionId={sessionId}
@@ -487,6 +522,8 @@ function ChatComposer({
   draft,
   hasActionRequired,
   isExecuting,
+  queued,
+  onCancelQueue,
   isInterrupting,
   isSubmitting,
   readOnly,
@@ -494,6 +531,7 @@ function ChatComposer({
   onAutoFocused,
   onAgentConfigUpdated,
   onAttachmentsChange,
+  captureScope,
   onChange,
   onInterrupt,
   onSubmit,
@@ -507,13 +545,16 @@ function ChatComposer({
   draft: string;
   hasActionRequired: boolean;
   isExecuting: boolean;
+  queued?: string;
+  onCancelQueue: () => void;
   isInterrupting: boolean;
   isSubmitting: boolean;
   readOnly: boolean;
   deferModelDiscovery: boolean;
   onAutoFocused?: () => void;
   onAgentConfigUpdated?: (agent: AgentConfig) => void;
-  onAttachmentsChange: (attachments: ChatAttachment[]) => void;
+  onAttachmentsChange: Dispatch<SetStateAction<ChatAttachment[]>>;
+  captureScope: () => () => boolean;
   onChange: (value: string) => void;
   onInterrupt: () => void;
   onSubmit: () => void;
@@ -530,8 +571,15 @@ function ChatComposer({
   const fileDragCounterRef = useRef(0);
   const lastFileDropRef = useRef<{ key: string; at: number } | null>(null);
   const placeholder = disabledReason ?? (hasActionRequired ? "Respond to action required..." : "Message agent...");
-  const canSubmit = (draft.trim().length > 0 || attachments.length > 0) && !disabledReason;
-  const isInterruptAction = isExecuting && !canSubmit;
+  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const canSubmit = hasContent && !disabledReason && !isSubmitting && !isInterrupting && queued === undefined;
+  const isInterruptAction = isExecuting && (!hasContent || readOnly);
+  const send = () => {
+    if (!canSubmit) return;
+    textareaRef.current?.focus();
+    textareaRef.current?.select();
+    onSubmit();
+  };
   const slashMatches = useMemo(
     () => matchingSlashCommands(draft, agent?.provider),
     [agent?.provider, draft],
@@ -550,6 +598,8 @@ function ChatComposer({
   };
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    selectComposerText(event);
+    if (event.defaultPrevented) return;
     if (showSlashMenu) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -577,11 +627,12 @@ function ChatComposer({
     if (shouldSubmitComposerKey(event)) {
       event.preventDefault();
       event.stopPropagation();
-      if (canSubmit) onSubmit();
+      send();
     }
   };
 
   const chooseAttachments = async () => {
+    const current = captureScope();
     try {
       const selected = await open({
         directory: false,
@@ -589,30 +640,21 @@ function ChatComposer({
         title: "Attach files to agent",
       });
       const paths = typeof selected === "string" ? [selected] : selected ?? [];
-      if (paths.length === 0) return;
-
-      const knownPaths = new Set(attachments.map((attachment) => attachment.path.toLocaleLowerCase()));
-      const added = paths
-        .filter((path) => !knownPaths.has(path.toLocaleLowerCase()))
-        .map((path) => ({ name: fileNameFromPath(path), path }));
-      if (added.length > 0) {
-        setAttachmentError(null);
-        onAttachmentsChange([...attachments, ...added]);
-      }
+      if (current() && paths.length) addAttachmentPaths(paths);
     } catch (error) {
       console.warn("Failed to choose chat attachments:", error);
     }
   };
 
   const addAttachmentPaths = (paths: readonly string[]) => {
-    const knownPaths = new Set(attachments.map((attachment) => attachment.path.toLocaleLowerCase()));
-    const added = paths
-      .filter((path) => path.trim() && !knownPaths.has(path.toLocaleLowerCase()))
-      .map((path) => ({ name: fileNameFromPath(path), path }));
-    if (added.length > 0) {
-      setAttachmentError(null);
-      onAttachmentsChange([...attachments, ...added]);
-    }
+    setAttachmentError(null);
+    onAttachmentsChange((files) => {
+      const knownPaths = new Set(files.map((file) => file.path.toLocaleLowerCase()));
+      const added = paths
+        .filter((path) => path.trim() && !knownPaths.has(path.toLocaleLowerCase()))
+        .map((path) => ({ name: fileNameFromPath(path), path }));
+      return added.length ? [...files, ...added] : files;
+    });
   };
 
   const shouldAcceptFileDrop = (paths: readonly string[]) => {
@@ -643,17 +685,17 @@ function ChatComposer({
   };
 
   const captureClipboardImage = async () => {
+    const current = captureScope();
     try {
       const image = await readImage();
-      const usedNames = new Set(attachments.map((attachment) => attachment.name));
-      let index = 1;
-      let name = `pasted-image-${index}.png`;
-      while (usedNames.has(name)) {
-        index += 1;
-        name = `pasted-image-${index}.png`;
-      }
+      if (!current()) return;
       setAttachmentError(null);
-      onAttachmentsChange([...attachments, { name, path: "", image }]);
+      onAttachmentsChange((files) => {
+        const usedNames = new Set(files.map((file) => file.name));
+        let index = 1;
+        while (usedNames.has(`pasted-image-${index}.png`)) index++;
+        return [...files, { name: `pasted-image-${index}.png`, path: "", image }];
+      });
     } catch (error) {
       console.warn("Failed to capture clipboard image:", error);
       setAttachmentError("Could not capture that clipboard image. Use Attach files to choose an image instead.");
@@ -672,7 +714,7 @@ function ChatComposer({
     let disposed = false;
     let unlisten: (() => void) | null = null;
     listen<{ paths?: string[]; position?: { x?: number; y?: number } }>("tauri://drag-drop", (event) => {
-      if (disposed || disabledReason || isSubmitting || !event.payload?.paths?.length) return;
+      if (disposed || disabledReason || !event.payload?.paths?.length) return;
       const position = event.payload.position;
       const bounds = composerRef.current?.getBoundingClientRect();
       if (position && bounds && isNativeFileDropInsideBounds(position, bounds, window.devicePixelRatio)) {
@@ -688,7 +730,7 @@ function ChatComposer({
       disposed = true;
       unlisten?.();
     };
-  }, [attachments, disabledReason, isSubmitting]);
+  }, [attachments, disabledReason]);
 
   useEffect(() => {
     const reset = () => resetFileDragState();
@@ -742,12 +784,13 @@ function ChatComposer({
       onDrop={(event) => {
         const paths = getDroppedFilePaths(event.dataTransfer);
         resetFileDragState();
-        if (paths.length > 0 && shouldAcceptFileDrop(paths)) {
+        if (!disabledReason && paths.length > 0 && shouldAcceptFileDrop(paths)) {
           event.preventDefault();
           addAttachmentPaths(paths);
         }
       }}
       onPaste={(event) => {
+        if (disabledReason) return;
         const paths = getDroppedFilePaths(event.clipboardData);
         if (paths.length > 0) {
           event.preventDefault();
@@ -759,9 +802,10 @@ function ChatComposer({
       }}
       onSubmit={(event) => {
         event.preventDefault();
-        onSubmit();
+        send();
       }}
     >
+      {queued !== undefined && <QueuedPrompt prompt={queued} onCancel={onCancelQueue} />}
       {attachments.length > 0 ? (
         <div className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached files">
           {attachments.map((attachment) => (
@@ -779,7 +823,7 @@ function ChatComposer({
               <button
                 aria-label={`Remove ${attachment.name}`}
                 className="rounded p-0.5 text-muted-neutral hover:bg-[var(--color-wardian-card)] hover:text-primary"
-                disabled={Boolean(disabledReason) || isSubmitting}
+                disabled={Boolean(disabledReason)}
                 onClick={() => {
                   const identity = `${attachment.path || "clipboard-image"}:${attachment.name}`;
                   onAttachmentsChange(
@@ -834,6 +878,7 @@ function ChatComposer({
         className="max-h-28 min-h-7 w-full resize-none bg-transparent px-0 py-0 text-[13px] leading-5 text-primary outline-none placeholder:text-muted-neutral disabled:cursor-not-allowed disabled:opacity-70"
         disabled={Boolean(disabledReason)}
         onChange={(event) => {
+          if (disabledReason) return;
           setSlashDismissed(false);
           onChange(event.target.value);
         }}
@@ -848,7 +893,7 @@ function ChatComposer({
         <button
           aria-label="Attach files"
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-neutral transition-colors hover:bg-[var(--color-wardian-card-bg-muted)] hover:text-primary disabled:cursor-not-allowed disabled:opacity-60"
-          disabled={Boolean(disabledReason) || isSubmitting}
+          disabled={Boolean(disabledReason)}
           onClick={() => void chooseAttachments()}
           title="Attach files"
           type="button"
@@ -873,7 +918,7 @@ function ChatComposer({
           <button
             aria-label={isInterrupting ? "Interrupting agent" : isSubmitting ? "Sending message" : isInterruptAction ? "Interrupt agent" : isExecuting ? "Queue message" : "Send message"}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--color-wardian-accent)] bg-[var(--color-wardian-accent)] text-[var(--color-wardian-accent-contrast)] transition-colors hover:opacity-85 disabled:cursor-not-allowed disabled:border-transparent disabled:bg-transparent disabled:text-[var(--color-wardian-text-muted-neutral)] disabled:opacity-50"
-            disabled={Boolean(disabledReason) || isInterrupting || isSubmitting || (!isExecuting && !canSubmit)}
+            disabled={Boolean(disabledReason) || isInterrupting || isSubmitting || (!isInterruptAction && !canSubmit)}
             onClick={isInterruptAction ? onInterrupt : undefined}
             title={isInterruptAction ? "Interrupt agent" : isSubmitting ? "Sending message" : isExecuting ? "Queue message" : "Send message"}
             type={isInterruptAction ? "button" : "submit"}
@@ -1115,11 +1160,6 @@ function responseEvents(events: AgentChatEvent[]): AgentChatEvent[] {
     if (event.kind === "message") return event.role === "assistant" || event.role === "system" || event.role === "tool";
     return event.kind === "tool_call" || event.kind === "tool_result" || event.kind === "approval" || event.kind === "terminal_output" || event.kind === "error";
   });
-}
-
-function inputDisabledReason(isSubmitting: boolean): string | null {
-  if (isSubmitting) return "Sending...";
-  return null;
 }
 
 function errorMessage(reason: unknown): string {

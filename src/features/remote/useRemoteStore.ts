@@ -101,6 +101,8 @@ interface RemoteState {
   chatPresentationPage: AgentChatPage | null;
   chatError: string;
   sending: boolean;
+  /** Invalidate pending composer work even when both sides of New Session have no page yet. */
+  composerActivation: number;
   load: () => Promise<void>;
   refresh: () => Promise<void>;
   refreshInbox: () => Promise<boolean>;
@@ -663,6 +665,11 @@ const ensureStatusStream = async (set: RemoteSet, get: RemoteGet) => {
 
   try {
     const socket = await remoteClient.openStatusStream({
+      onChatChanged: (id) => {
+        if (isCurrentStatusStreamAttempt(attempt) && id === get().activeAgentId) {
+          scheduleBackgroundActiveChatRefresh(set, get);
+        }
+      },
       onAgents: (agents) => {
         if (!isCurrentStatusStreamAttempt(attempt)) return;
         statusStreamReconnectAttempts = 0;
@@ -1000,6 +1007,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
   chatPresentationPage: null,
   chatError: "",
   sending: false,
+  composerActivation: 0,
   async load() {
     set({ status: "loading" });
     try {
@@ -1176,6 +1184,8 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     // A renderer switch keeps the same rows. Keep their scope and browsing
     // position together until a new page replaces the window.
     set((state) => ({
+      composerActivation: state.composerActivation + 1,
+      sending: false,
       chatLoading: false,
       chatLoadingOlder: false,
       activeAgentViewMode: mode,
@@ -1703,6 +1713,9 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     await remoteClient.sendPrompt(sessionId, prompt, "message", inboxItemId);
   },
   async runAgentAction(action, target) {
+    if (action === "clear" && get().activeAgentId === target) {
+      set({ composerActivation: get().composerActivation + 1 });
+    }
     try {
       await remoteClient.runAgentAction(action, target);
       if (get().activeAgentId === target) {
@@ -1716,6 +1729,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
             chatPage: null,
             chatPresentationPage: null,
             chatBrowsingOlder: false,
+            composerActivation: get().composerActivation + 1,
             sending: false,
             terminalSnapshot: null,
             terminalLoading: false,

@@ -163,6 +163,7 @@ fn refresh_codex_completion_narrative(
 
 #[derive(Debug, Default)]
 pub struct ConversationArchiveState {
+    changes: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>>,
     #[allow(dead_code)]
     active: Mutex<HashMap<String, ActiveConversationHandle>>,
     #[cfg(test)]
@@ -389,6 +390,19 @@ pub fn effective_conversation_logging(
 }
 
 impl ConversationArchiveState {
+    /// Lossy post-commit hints only. Lagging readers recover by ordinary archive polling.
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes
+            .get_or_init(|| tokio::sync::broadcast::channel(128).0)
+            .subscribe()
+    }
+
+    fn announce_change(&self, agent_id: &str) {
+        if let Some(changes) = self.changes.get() {
+            let _ = changes.send(agent_id.to_owned());
+        }
+    }
+
     fn invalidate_archive_positions(&self, agent_id: &str) -> io::Result<()> {
         self.archive_positions
             .lock()
@@ -822,6 +836,7 @@ impl ConversationArchiveState {
         }
         let agent_lock = agent_lock_for(&self.agent_locks, &context.agent_id)?;
         let _agent_guard = lock_agent_archive(&agent_lock)?;
+        let agent_id = context.agent_id.clone();
         let (count, candidate) =
             self.append_chat_events_prepared_locked(context, events, None, authority, watch, None)?;
         if let Some(authority) = authority {
@@ -829,6 +844,9 @@ impl ConversationArchiveState {
         }
         if let Some(candidate) = candidate {
             self.reconcile_archived_candidate(candidate)?;
+        }
+        if count > 0 {
+            self.announce_change(&agent_id);
         }
         Ok(count)
     }
@@ -1909,6 +1927,9 @@ impl ConversationArchiveState {
         if let Some(candidate) = candidate {
             self.reconcile_archived_candidate(candidate)?;
         }
+        if appended > 0 {
+            self.announce_change(&context.agent_id);
+        }
         Ok(appended)
     }
 
@@ -2010,6 +2031,7 @@ impl ConversationArchiveState {
             .lock()
             .map_err(|_| io::Error::other("chat maintenance owner poisoned"))?
             .insert(context.agent_id.clone(), conversation_id.clone());
+        self.announce_change(&context.agent_id);
         Ok(Some(wardian_core::models::chat::ChatInputReceipt {
             chat_event_id: event.id,
             chat_agent_id: context.agent_id,
@@ -2267,6 +2289,9 @@ impl ConversationArchiveState {
             #[cfg(test)]
             source_epoch: None,
         })?;
+        if record_is_new {
+            self.announce_change(&context.agent_id);
+        }
         Ok(usize::from(record_is_new))
     }
 

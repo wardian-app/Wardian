@@ -17,6 +17,8 @@ for (const viewport of viewports) {
       provider: "codex", workspace: "<agent-workspace>", status: "Idle", latest_text: null,
     };
     let reads = 0;
+    let appended = false;
+    let announce!: () => void;
     await page.route("**/remote/api/**", async (route) => {
       const endpoint = new URL(route.request().url()).pathname;
       if (endpoint.endsWith("/chat")) {
@@ -30,8 +32,8 @@ for (const viewport of viewports) {
           source_epoch: null, revision: `fixture-${reads}`, unchanged: false, reset: false,
           progress: "ready", aliases: [], removed_ids: [], detail: null, bytes_read: 0, records_decoded: 0,
           events: [{
-            id: reads === 1 ? "earlier" : "recovered", session_id: agent.session_id, provider: "codex",
-            kind: "message", role: "assistant", text: reads === 1 ? "Earlier reply remains available." : "History loaded after retry.",
+            id: appended ? "new" : reads === 1 ? "earlier" : "recovered", session_id: agent.session_id, provider: "codex",
+            kind: "message", role: "assistant", text: appended ? "All 42 tests passed." : reads === 1 ? "Earlier reply remains available." : "History loaded after retry.",
             title: null, status: null, turn_id: "fixture-turn", source: "provider_log", command: null,
             exit_code: null, path: null, language: null, created_at: "2026-01-01T00:00:00Z", sequence: reads, metadata: {},
           }], next_before: null,
@@ -49,6 +51,7 @@ for (const viewport of viewports) {
       await route.fulfill({ json: responses[endpoint] ?? {} });
     });
     await page.routeWebSocket("**/remote/api/status-stream", (socket) => {
+      announce = () => socket.send(JSON.stringify({ type: "chat_changed", session_ids: [agent.session_id] }));
       socket.onMessage(() => socket.send(JSON.stringify({ type: "agent_status", agents: [agent] })));
     });
     await page.goto("/remote", { waitUntil: "domcontentloaded" });
@@ -68,6 +71,16 @@ for (const viewport of viewports) {
     await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(page.getByText("History loaded after retry.", { exact: true })).toBeVisible();
     expect(reads).toBe(3);
+    appended = true;
+    const started = Date.now();
+    announce();
+    await page.getByText("All 42 tests passed.", { exact: true }).waitFor({ state: "visible", timeout: 2000 });
+    console.log("Remote append to visible", Date.now() - started);
+    const directory = process.env.WARDIAN_ARRIVAL_SCREENSHOT_DIR;
+    if (directory) {
+      fs.mkdirSync(directory, { recursive: true });
+      await page.screenshot({ path: path.join(directory, `remote-${viewport.name}-arrival.png`), animations: "disabled" });
+    }
   });
 }
 

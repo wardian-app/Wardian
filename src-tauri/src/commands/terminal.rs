@@ -297,9 +297,13 @@ pub async fn send_input_to_agent(
 pub async fn inject_session_input(
     session_id: String,
     text: String,
+    chat_attachment: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _delivery_guard = state.lock_agent_delivery(&session_id).await;
+    if chat_attachment.unwrap_or_default() {
+        crate::control::check_chat_attachment_target(&state, &session_id).await?;
+    }
     state
         .terminal_sessions
         .send_privileged_input(&session_id, text.into_bytes())

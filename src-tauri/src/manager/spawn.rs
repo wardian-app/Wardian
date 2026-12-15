@@ -3760,6 +3760,32 @@ async fn spawn_agent_inner(
     // Startup requires provider evidence before accepting mailbox input. Both
     // PTY threads keep this exact runtime's status cell across replacement.
     let current_status = std::sync::Arc::new(std::sync::Mutex::new("Starting".to_string()));
+    // Existing provider readers supply the clock. Keep one trailing observation
+    // during capture and coalesce bursts without postponing a continuous stream.
+    let (capture_hint, mut hints) = tokio::sync::mpsc::channel::<()>(1);
+    let capture_app = app.clone();
+    let capture_session = config.session_id.clone();
+    let capture_status = current_status.clone();
+    tauri::async_runtime::spawn(async move {
+        while hints.recv().await.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = hints.try_recv();
+            let started = std::time::Instant::now();
+            crate::commands::background_capture::capture_watcher_change(
+                &capture_app.state::<AppState>(),
+                &capture_session,
+                &capture_status,
+            )
+            .await;
+            // Archive reconciliation can get expensive with age. Space out
+            // sustained writes in proportion to the work they actually took.
+            let cooldown = started.elapsed().saturating_mul(4).clamp(
+                std::time::Duration::from_millis(350),
+                crate::TELEMETRY_INTERVAL,
+            );
+            tokio::time::sleep(cooldown).await;
+        }
+    });
     let writer_status = current_status.clone();
     let writer_app = app.clone();
     let mut antigravity_status =
@@ -3850,6 +3876,7 @@ async fn spawn_agent_inner(
     let reader_alive = codex_reader_alive.clone();
     let reader_attachment_ready = codex_attachment_ready.clone();
     let watch_state_clone = watch_state.clone();
+    let pty_capture = capture_hint.clone();
     let terminal_title = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let terminal_title_clone = terminal_title.clone();
     let last_output_at = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -4666,6 +4693,9 @@ async fn spawn_agent_inner(
                                 Some(Ok(parsed)) => {
                                     // Use provider to classify the raw JSON into an AgentEvent
                                     let raw_line = parsed.to_string();
+                                    if provider_name_for_pty == "mock" {
+                                        let _ = pty_capture.try_send(());
+                                    }
                                     if let Some(mut message) = extract_transcript_message(
                                         &provider_name_for_pty,
                                         &raw_line,
@@ -4810,6 +4840,7 @@ async fn spawn_agent_inner(
         );
     }
     if config.provider == "codex" {
+        let watcher_capture = capture_hint.clone();
         let watcher_app = app.clone();
         let watcher_provider = provider.clone();
         let watcher_session = config.session_id.clone();
@@ -4918,6 +4949,7 @@ async fn spawn_agent_inner(
                                     read as u64,
                                 );
                                 offset += read as u64;
+                                let _ = watcher_capture.try_send(());
                                 if let Ok(parsed) =
                                     serde_json::from_str::<serde_json::Value>(line.trim())
                                 {
@@ -4984,6 +5016,7 @@ async fn spawn_agent_inner(
         let watcher_current_status = current_status.clone();
         let watcher_log_path = log_path.clone();
         let watcher_watch_state = watch_state.clone();
+        let watcher_capture = capture_hint.clone();
         let watcher_initial_cursor = pi_log_baseline
             .as_ref()
             .map(|baseline| baseline.cursor.clone())
@@ -5052,6 +5085,7 @@ async fn spawn_agent_inner(
                                 read as u64,
                             );
                             cursor.offset += read as u64;
+                            let _ = watcher_capture.try_send(());
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
@@ -5160,6 +5194,7 @@ async fn spawn_agent_inner(
         let watcher_current_status = current_status.clone();
         let watcher_log_path = log_path.clone();
         let watcher_fresh_claude_log_paths = fresh_claude_log_paths;
+        let watcher_capture = capture_hint.clone();
         let watcher_watch_state = watch_state.clone();
         let watcher_skip_existing_log = is_restored;
         let hook_event_log = claude_hook.as_ref().map(|hook| hook.event_log_path.clone());
@@ -5251,6 +5286,7 @@ async fn spawn_agent_inner(
                                     break;
                                 };
                                 let raw_line = record.trim();
+                                let _ = watcher_capture.try_send(());
                                 let message = extract_transcript_message("claude", raw_line);
                                 if let Some(message) = message {
                                     if let Ok(mut watch_state) = watcher_watch_state.lock() {
@@ -5454,6 +5490,7 @@ async fn spawn_agent_inner(
         let watcher_init_timestamp = init_timestamp.clone();
         let watcher_current_status = current_status.clone();
         let watcher_log_path = log_path.clone();
+        let watcher_capture = capture_hint.clone();
         let watcher_config = config_lock.clone();
         let watcher_generation = runtime_generation;
         let watcher_watch_state = watch_state.clone();
@@ -5654,6 +5691,7 @@ async fn spawn_agent_inner(
                                     read as u64,
                                 );
                                 offset += read as u64;
+                                let _ = watcher_capture.try_send(());
                                 let trimmed = line.trim();
                                 if trimmed.is_empty() {
                                     continue;

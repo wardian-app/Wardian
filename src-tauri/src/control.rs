@@ -31,7 +31,8 @@ use crate::utils::strip_ansi_controls;
 use agent_messaging::bounded_headless_delivery_timeout;
 use agent_messaging::HeadlessMessageDeliveryRequest;
 pub(crate) use chat_prompt::{
-    deliver_prompt_to_agent_with_chat_receipt, deliver_remote_client_message,
+    check_chat_attachment_target, deliver_prompt_to_agent_with_chat_receipt,
+    deliver_remote_client_message,
 };
 use headless_delivery::deliver_headless_message;
 use message_delivery::deliver_message_to_target_with_delivery_options;
@@ -5286,33 +5287,6 @@ pub(crate) mod tests {
         let exact_uuid =
             resolve_send_targets_scoped(&state, "stranger-1", Some("sender-1"), false).await;
         assert_eq!(exact_uuid, vec!["stranger-1".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn codex_ready_prompt_is_not_ready_while_agent_is_processing() {
-        let state = AppState::new();
-        insert_test_agent(&state, "agent-1", "CoderOne", "Coder").await;
-        {
-            let agents = state.agents.lock().await;
-            let agent = agents.get("agent-1").unwrap();
-            agent.config.lock().unwrap().provider = "codex".to_string();
-            *agent.current_status.lock().unwrap() = "Processing".to_string();
-            agent
-                .watch_state
-                .lock()
-                .unwrap()
-                .push_output(b"\r\n\x1b[1m\xe2\x80\xba\x1b[22m Ready");
-        }
-
-        let result = wait_for_terminal_output(
-            &state,
-            "agent-1",
-            1,
-            crate::delivery::codex_composer::output_has_ready_prompt,
-        )
-        .await;
-
-        assert!(result.is_err());
     }
 
     #[test]

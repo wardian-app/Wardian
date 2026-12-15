@@ -374,6 +374,7 @@ export const remoteClient = {
   },
   async openStatusStream(handlers: {
     onAgents: (agents: RemoteAgentSummary[]) => void;
+    onChatChanged?: (sessionId: string) => void;
     onSessionExpired: () => void;
     onError?: () => void;
     onClose?: () => void;
@@ -383,11 +384,12 @@ export const remoteClient = {
     const socket = new WebSocket(`${protocol}//${window.location.host}${REMOTE_STATUS_STREAM_PATH}`);
 
     socket.addEventListener("open", () => {
-      socket.send(JSON.stringify({ ticket: ticket.ticket }));
+      socket.send(JSON.stringify({ ticket: ticket.ticket, chat_changes: Boolean(handlers.onChatChanged) }));
     });
     socket.addEventListener("message", (event) => {
       let data:
         | { type: "agent_status"; agents: RemoteAgentSummary[] }
+        | { type: "chat_changed"; session_ids: string[] }
         | { type: "error"; code: string };
       try {
         data = JSON.parse(String(event.data));
@@ -397,6 +399,12 @@ export const remoteClient = {
       }
       if (data.type === "agent_status") {
         handlers.onAgents(data.agents);
+        return;
+      }
+      if (data.type === "chat_changed") {
+        if (Array.isArray(data.session_ids)) {
+          for (const id of data.session_ids) handlers.onChatChanged?.(id);
+        }
         return;
       }
       if (data.code === "session_expired" || data.code === "invalid_websocket_ticket") {

@@ -46,7 +46,7 @@ Returns `true` once startup restoration has published every saved agent, or once
 - `send_input_to_agent`
 - `submit_prompt_to_agent`
 - `send_binary_input_to_agent`
-- `inject_session_input`
+- `inject_session_input` — Chat sets `chatAttachment` for image paste so the delivery lock covers the idle, readiness and conversation lease checks before writing input.
 - `resize_agent_terminal`
 - `read_agent_pty`
 

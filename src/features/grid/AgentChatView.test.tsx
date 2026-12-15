@@ -147,6 +147,72 @@ function olderReadPage(overrides: Partial<AgentChatPage> = {}): AgentChatPage {
 }
 
 describe("AgentChatView", () => {
+  it("leaves the fast read slot to visible cards and catches up on reveal", async () => {
+    vi.useFakeTimers();
+    const reads: string[] = [];
+    invokeMock.mockImplementation((command, args) => {
+      if (command !== "load_agent_chat_page") return Promise.resolve([]);
+      const session = (args as { sessionId: string }).sessionId;
+      reads.push(session);
+      return Promise.resolve(olderReadPage({ session_id: session, progress: "ready", next_before: null,
+        events: [event({ id: session, session_id: session, text: session })] }));
+    });
+    const cards = (visible: boolean) => <>
+      <AgentChatView sessionId="resident" presentationVisible={visible} readOnly deferModelDiscovery />
+      <AgentChatView sessionId="active" readOnly deferModelDiscovery />
+    </>;
+    const view = render(cards(true));
+    await act(async () => {});
+    reads.length = 0;
+    const announce = () => {
+      for (const [name, handle] of listenMock.mock.calls) {
+        if (name !== "chat-archive-changed") continue;
+        for (const id of ["resident", "active"]) handle({ event: name, id: 1, payload: id });
+      }
+    };
+    announce();
+    view.rerender(cards(false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    announce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(reads).toEqual(["active", "active"]);
+    view.rerender(cards(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(reads).toEqual(["active", "active", "resident"]);
+  });
+
+  it("renders scoped archive appends ahead of the next poll, including during an older snapshot", async () => {
+    vi.useFakeTimers();
+    const first = olderReadPage({ progress: "ready", next_before: null,
+      events: [event({ id: "first", text: "Initial report" })] });
+    const stale = deferred<AgentChatPage>();
+    let reads = 0;
+    const latest = { ...first, revision: "next", events: [...first.events, event({ id: "new", text: "Fresh reply" })] };
+    invokeMock.mockImplementation((command) => {
+      if (command !== "load_agent_chat_page") return Promise.resolve([]);
+      reads++;
+      return reads === 2 ? stale.promise : Promise.resolve(reads === 1 ? first : latest);
+    });
+    render(<AgentChatView sessionId="agent-1" readOnly deferModelDiscovery />);
+    await act(async () => {});
+    const appended = (id: string) => listenMock.mock.calls.find(([name]) => name === "chat-archive-changed")
+      ?.[1]({ event: "chat-archive-changed", id: 1, payload: id });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    appended("other");
+    await advance(500);
+    expect(reads).toBe(1);
+    appended("agent-1");
+    await advance(150);
+    expect(reads).toBe(2);
+    for (let i = 0; i < 8; i++) appended("agent-1");
+    await advance(150);
+    expect(reads).toBe(2);
+    stale.resolve({ ...first, unchanged: true, events: [] });
+    await advance(10);
+    expect(screen.getByText("Fresh reply")).toBeVisible();
+    expect(reads).toBe(3);
+  });
+
   it.each(["watch", "cold-native"])("switches a %s legacy preview once, preserving shared expansion through canonical closure", async (source) => {
     vi.useFakeTimers();
     const fixture = previewIdentityFixture("agent-1");
@@ -612,14 +678,16 @@ describe("AgentChatView", () => {
     fireEvent.change(input, { target: { value: "Old input" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await waitFor(() => expect(deliveries).toBe(1));
-    expect(input).toBeDisabled();
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sending message" })).toBeDisabled();
     act(() => { clearHandler?.({ payload: { session_id: "agent-1" } }); });
-    await waitFor(() => expect(input).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
     fireEvent.change(input, { target: { value: "New input" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await waitFor(() => expect(deliveries).toBe(2));
     await act(async () => { first.resolve(undefined); });
-    expect(input).toBeDisabled();
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sending message" })).toBeDisabled();
     expect(screen.queryByLabelText("user message")).not.toBeInTheDocument();
     await act(async () => { second.resolve(undefined); });
     await waitFor(() => expect(input).not.toBeDisabled());
@@ -2572,18 +2640,23 @@ Visible second line`, exit_code: 0 });
       await act(async () => {});
       expect(input).toHaveValue("Retained pending message");
       expect(screen.getByRole("button", { name: "Sending message" })).toBeInTheDocument();
+      expect(input).toBeEnabled();
+      expect(input).toHaveFocus();
       expect(screen.queryByLabelText("user message")).not.toBeInTheDocument();
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
       expect(screen.getByText("Waiting for transcript read")).toBeInTheDocument();
       expect(input).toHaveValue("Retained pending message");
       expect(invokeMock.mock.calls.filter(([command]) => command === "load_agent_chat_page")).toHaveLength(1);
+      fireEvent.change(input, { target: { value: "A newer draft" } });
+      fireEvent.keyDown(input, { key: "Enter" });
       await act(async () => { delivery.resolve({
         chat_event_id: "generated:conversation:pending", chat_agent_id: "agent-1",
         chat_conversation_id: "conversation", chat_source_epoch: null,
       }); });
       await act(async () => { first.resolve([event({ text: "Settled first read" })]); });
       expect(screen.queryByText("Waiting for transcript read")).not.toBeInTheDocument();
-      expect(input).toHaveValue("");
+      expect(input).toHaveValue("A newer draft");
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "submit_prompt_to_agent")).toHaveLength(1);
       expect(screen.queryByLabelText("user message")).not.toBeInTheDocument();
       expect(screen.getByText("Settled first read")).toBeInTheDocument();
     } finally {
@@ -3056,8 +3129,9 @@ Visible second line`, exit_code: 0 });
       return Promise.reject(new Error(`unexpected command: ${command}`));
     });
 
-    render(<AgentChatView sessionId="agent-1" agent={{ session_name: "Alpha", agent_class: "Coder", provider: "codex" }} status="Idle" />);
-    await screen.findByText("No chat transcript yet");
+    const agent = { session_name: "Alpha", agent_class: "Coder", provider: "codex" };
+    const { rerender } = render(<AgentChatView sessionId="agent-1" agent={agent} status="Processing" />);
+    await screen.findByRole("button", { name: "Interrupt agent" });
 
     fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
     expect(await screen.findByText("screen.png")).toBeInTheDocument();
@@ -3065,10 +3139,17 @@ Visible second line`, exit_code: 0 });
 
     const input = screen.getByLabelText("Message agent");
     fireEvent.change(input, { target: { value: "Review these." } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
+    const picker = deferred<string[]>();
+    openMock.mockReturnValueOnce(picker.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
+    expect(writeImageMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith("inject_session_input", expect.anything());
+    rerender(<AgentChatView sessionId="agent-1" agent={agent} status="Idle" />);
 
     await waitFor(() => expect(writeImageMock).toHaveBeenCalledWith(clipboardImage));
     expect(invokeMock).toHaveBeenCalledWith("inject_session_input", {
+      chatAttachment: true,
       sessionId: "agent-1",
       text: "\u0016",
     });
@@ -3078,8 +3159,11 @@ Visible second line`, exit_code: 0 });
       sessionId: "agent-1",
       prompt: `Review these.\n\nAttached files:\n- ${selectedImage}\n- ${selectedText}`,
     }));
+    await waitFor(() => expect(screen.queryByText("screen.png")).not.toBeInTheDocument());
+    await act(async () => picker.resolve(["next.txt"]));
     expect(screen.queryByText("screen.png")).not.toBeInTheDocument();
     expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
+    expect(screen.getByText("next.txt")).toBeVisible();
   });
 
   it("captures file paths from drop and paste events", async () => {
@@ -3178,6 +3262,23 @@ Visible second line`, exit_code: 0 });
       composerBounds.mockRestore();
       Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: previousDevicePixelRatio });
     }
+  });
+
+  it("drops a staged paste when the target changes during clipboard preparation", async () => {
+    const write = deferred<void>();
+    writeImageMock.mockReturnValueOnce(write.promise);
+    imageFromPathMock.mockResolvedValue({ rid: 1 } as never);
+    openMock.mockResolvedValue(["image.png"]);
+    invokeMock.mockResolvedValue([]);
+    const { rerender } = render(<AgentChatView sessionId="agent-1" status="Idle" />);
+    fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
+    await screen.findByText("image.png");
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(writeImageMock).toHaveBeenCalledOnce());
+    rerender(<AgentChatView sessionId="agent-2" status="Idle" />);
+    await act(async () => write.resolve());
+    expect(invokeMock).not.toHaveBeenCalledWith("inject_session_input", expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith("submit_prompt_to_agent", expect.anything());
   });
 
   it("captures a clipboard image without a filesystem path as an attachment", async () => {
@@ -3524,21 +3625,49 @@ Visible second line`, exit_code: 0 });
       return Promise.reject(new Error(`unexpected command: ${command}`));
     });
 
-    render(<AgentChatView sessionId="agent-1" status="Processing" />);
+    const { rerender } = render(<AgentChatView sessionId="agent-1" status="Processing" />);
 
     const input = await screen.findByLabelText("Message agent");
     fireEvent.change(input, { target: { value: "Follow up while you work" } });
     fireEvent.click(await screen.findByRole("button", { name: "Queue message" }));
+    expect(await screen.findByText(/Queued until idle/)).toBeVisible();
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "Next" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerender(<AgentChatView sessionId="agent-1" status="Action Required" />);
+    expect(invokeMock).not.toHaveBeenCalledWith("submit_prompt_to_agent", expect.anything());
+    rerender(<AgentChatView sessionId="agent-1" status="Idle" />);
 
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("submit_prompt_to_agent", {
       chatComposer: true,
       sessionId: "agent-1",
       prompt: "Follow up while you work",
     }));
+    rerender(<AgentChatView sessionId="agent-1" status="Idle" />);
+    expect(input).toHaveValue("Next");
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "submit_prompt_to_agent")).toHaveLength(1);
     expect(invokeMock).not.toHaveBeenCalledWith("send_input_to_agent", {
       sessionId: "agent-1",
       input: "\u0003",
     });
+  });
+
+  it("never dispatches a cancelled or retired queue to a new agent", async () => {
+    invokeMock.mockResolvedValue([]);
+    const { rerender } = render(<AgentChatView sessionId="agent-1" status="Running" />);
+    const input = screen.getByLabelText("Message agent");
+    fireEvent.change(input, { target: { value: "follow-up" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel queue" }));
+    rerender(<AgentChatView sessionId="agent-1" status="Idle" />);
+    expect(input).toHaveValue("follow-up");
+    rerender(<AgentChatView sessionId="agent-1" status="Running" />);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "Cancel queue" })).toBeVisible();
+    rerender(<AgentChatView sessionId="agent-2" status="Idle" />);
+    await act(async () => {});
+    expect(screen.getByLabelText("Message agent")).toHaveValue("");
+    expect(invokeMock).not.toHaveBeenCalledWith("submit_prompt_to_agent", expect.anything());
   });
 
   it("shows submit failures without clearing the draft", async () => {
