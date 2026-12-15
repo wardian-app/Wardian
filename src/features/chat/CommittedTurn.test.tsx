@@ -1,7 +1,8 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { committedChatFixture } from "../../test/committedChatFixture";
+import { committedChatFixture, splitCodexFinalFixture } from "../../test/committedChatFixture";
 import { ChatTranscriptRow } from "./ChatTranscriptRows";
+import { applyChatPage } from "./chatReadState";
 import { deriveCommittedChatRows, mergeCommittedChatPresentation, useCommittedChatPresentation } from "./committedChatPresentation";
 import { retainedStepText } from "./CommittedTurn";
 
@@ -9,6 +10,64 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 const props = { agentIsWorking: false, isSubmitting: false, onApprovalSubmit: vi.fn() };
 
 describe("committed turns", () => {
+  it("retains the committed answer and its details only for an unambiguous native Codex pair", () => {
+    const { events, presentation, answer, response } = splitCodexFinalFixture();
+    answer.metadata.chat_detail_ref = "detail:answer";
+    response.metadata.chat_detail_ref = "detail:response";
+    const joined = [...events, response];
+    const rows = deriveCommittedChatRows(joined, presentation);
+    expect(rows).toMatchObject([{ kind: "committed_turn", id: presentation.turns[0].turn_key, events, turn: presentation.turns[0] }]);
+    const view = render(<ChatTranscriptRow {...props} row={rows[0]} />);
+    expect(view.container.querySelector('[data-chat-anchor-keys*="response"]'))
+      .toHaveAttribute("data-chat-anchor-keys", JSON.stringify([answer.id, response.id]));
+    expect(joined[joined.length - 1]).toBe(response);
+    expect(answer.metadata.chat_detail_ref).toBe("detail:answer");
+    const retained = (...tail: typeof events) => deriveCommittedChatRows([...events, ...tail], presentation)
+      .some((row) => row.kind === "event" && row.event.id === response.id);
+    for (const change of [
+      { provider_turn_id: "another-turn" }, { provider_turn_id: undefined }, { provider_session_id: "other" },
+      { log_path: "another.jsonl" }, { chat_source_epoch: "other" }, { raw_type: "agent_message" },
+      { codex_display_text_sha256: "a".repeat(64) }, { codex_display_text_bytes: undefined },
+      { codex_display_turn_conflict: true }, { chat_turn_key: "other-owner" },
+      { chat_turn_membership_partial: true }, { chat_turn_membership_contradiction: "conflict" },
+      { chat_display_identity_sha256: "d".repeat(64) }, { chat_body_unavailable: true },
+      { chat_compatibility_source_sequence: 15 }, { chat_provisional: true },
+    ]) expect(retained({ ...response, metadata: { ...response.metadata, ...change } }), JSON.stringify(change)).toBe(true);
+    expect(retained({ ...response, text: "Different answer" })).toBe(true);
+    expect(retained({ ...response, provider: "claude" })).toBe(true);
+    expect(retained({ ...events[1], id: "another-step" }, response)).toBe(true);
+    expect(retained(response, { ...response, id: "repeat" })).toBe(true);
+    presentation.state_event_refs.push({ turn_key: "another-turn", event_id: response.id });
+    expect(retained(response)).toBe(true);
+    presentation.state_event_refs.pop();
+    delete answer.metadata.chat_detail_ref;
+    expect(retained(response)).toBe(true);
+    delete response.metadata.chat_detail_ref;
+    answer.turn_id = "explicit-native-item";
+    delete answer.metadata.chat_display_identity_sha256;
+    expect(retained(response)).toBe(true);
+  });
+
+  it.each(["adopted", "mixed"])("keeps the %s standalone pair folded after an 80-record page", (origin) => {
+    const { page, events, answer, response } = splitCodexFinalFixture();
+    delete answer.metadata.chat_turn_key;
+    delete answer.metadata.chat_display_identity_sha256;
+    delete response.metadata.chat_display_identity_sha256;
+    if (origin === "adopted") {
+      answer.id = "archive-adoption:first";
+      delete answer.metadata.chat_compatibility_source_sequence;
+    }
+    response.id = "archive-adoption:second";
+    delete response.metadata.chat_compatibility_source_sequence;
+    response.metadata.log_path = origin === "mixed" ? "import.jsonl" : answer.metadata.log_path;
+    const later = Array.from({ length: 79 }, (_, index) => ({ ...events[0], id: `later-${index}` }));
+    const recent = applyChatPage([], { ...page, presentation: undefined, events: [response, ...later], next_before: "previous" }, "recent");
+    const joined = applyChatPage(recent, { ...page, presentation: undefined, events: [answer] }, "older");
+    const rows = deriveCommittedChatRows(joined, null);
+    expect(rows.filter((row) => row.kind === "event" && row.event.text === answer.text)).toHaveLength(1);
+    expect(joined.slice(0, 2).map((event) => event.id)).toEqual([answer.id, response.id]);
+  });
+
   it("shows one collapsed summary and final answer, and fetches output only inside an opened step", async () => {
     const { events, presentation, detail } = committedChatFixture();
     const load = vi.fn().mockResolvedValue(detail);

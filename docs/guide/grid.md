@@ -67,6 +67,11 @@ shows the latest verified answer from the agent’s current archive above **Load
 older transcript**. Use that button to browse the intervening work in order.
 **Jump to latest** returns to the recent view. This leaves the archive unchanged.
 
+Codex can record the same final answer twice. When **Load older transcript**
+joins the two records across a page boundary, Desktop and Remote show the
+answer once with its original turn if the source and full text match.
+Identical answers in different turns remain separate.
+
 Chat keeps loaded messages visible if a history read fails. Use **Retry** to
 repeat the failed read; retrying older history keeps your current scroll position.
 If the first read takes longer, the waiting message stays visible until it settles.

@@ -79,7 +79,14 @@ export function CommittedTurn({ row, ...props }: Omit<ChatTranscriptRowProps, "r
     {approvals.map((event) => <ActivityEvent key={event.id} event={event} agentIsWorking={props.agentIsWorking} approvalIsLive={event.id === props.liveApprovalId}
       isSubmitting={props.isSubmitting} onApprovalSubmit={props.onApprovalSubmit} />)}
     {answers.map((item) => <div key={item.item_key}>
-      {messagesFor(item).map((event) => <div key={event.id} data-chat-anchor-key={chatEventDisplayKey(event)}><MessageRow answer event={event} linkHandling={props.linkHandling} onLoadDetail={loadBody} /></div>)}
+      {messagesFor(item).map((event) => {
+        const key = chatEventDisplayKey(event);
+        const mirror = row.answerMirrorKeys?.get(event.id);
+        return <div key={event.id} data-chat-anchor-key={mirror ? undefined : key}
+          data-chat-anchor-keys={mirror ? JSON.stringify([key, mirror]) : undefined}>
+          <MessageRow answer event={event} linkHandling={props.linkHandling} onLoadDetail={loadBody} />
+        </div>;
+      })}
     </div>)}
     {noAnswer ? <p className="text-xs text-muted">{turn.status === "cancelled" ? "Stopped before an answer" : turn.status === "failed" ? "Turn failed" : "No final answer recorded"}</p> : null}
     {changeCard?.kind === "turn_change_summary" ? <TurnChangeCard row={changeCard} onOpenFile={props.onOpenFile} /> : null}
