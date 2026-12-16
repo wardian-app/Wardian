@@ -40,6 +40,7 @@ const schedule: AutomationSchedule = {
 export async function installGardenCompositionMock(page: Page, options: {
   incompleteData?: boolean;
   memoryCount?: number;
+  extraAgents?: number;
   conversationCount?: number;
   historicalOneOffRunCount?: number;
   assignedAutomationCount?: number;
@@ -77,6 +78,10 @@ export async function installGardenCompositionMock(page: Page, options: {
         shell: { left_sidebar_collapsed: true, right_sidebar_collapsed: true } }),
     },
     agents: [
+      ...Array.from({ length: options.extraAgents ?? 0 }, (_, i) => ({
+        session_id: `sprout-${i}`, session_name: `Sprout ${i}`, agent_class: "Coder",
+        folder: GARDEN_ROOT, provider: "mock", is_off: i % 4 === 0,
+      })),
       { session_id: GARDEN_AGENT, session_name: "Moss Designer", agent_class: "Designer", folder: GARDEN_ROOT, provider: "claude", is_off: false, description: "Designs clear spatial interfaces." },
       { session_id: "garden-reviewer", session_name: "Fern Reviewer", agent_class: "Reviewer", folder: GARDEN_ROOT, provider: "claude", is_off: false },
     ],

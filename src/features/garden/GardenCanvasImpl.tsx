@@ -15,7 +15,7 @@ import type { GardenCamera } from "./garden.types";
 import { GardenContextMenu } from "./GardenContextMenu";
 import { gardenDetailForScale, type GardenSkillGlyph } from "./skillGlyphs";
 import { useGardenPulse } from "./useGardenPulse";
-import { MAX_SCALE, MIN_SCALE, fitTransform, zoomAt } from "./gardenViewport";
+import { MAX_SCALE, MIN_SCALE, fitTransform, zoomAt, type ViewportSize } from "./gardenViewport";
 import type { GardenAgentUnit, GardenEntityRef, GardenAutomationUnit } from "./garden.types";
 import { unitKey } from "./garden.types";
 import { isActiveAgentStatus } from "./gardenStatus";
@@ -24,7 +24,6 @@ import { TerrainLayer } from "./TerrainLayer";
 import { AttributionLayer } from "./AttributionLayer";
 import type { TerrainCell, TerrainDistrict } from "./terrain";
 import type { TerrainPaint } from "./terrainPaint";
-import type { TerrainViewport } from "./terrainFrontier";
 import { GARDEN_WHEEL_ZOOM_STEP, wheelZoomFactor } from "../../utils/wheelZoom";
 import "./garden-canvas.css";
 
@@ -60,16 +59,8 @@ export interface GardenCanvasProps {
   highlightedPaths?: ReadonlySet<string>;
   onSelectPath?: (path: string) => void;
   onOpenPath?: (path: string) => void;
-  /**
-   * Reports the visible world rectangle and zoom.
-   *
-   * Terrain ingestion is driven by what is on screen and how large it is, so
-   * the viewport has to leave the canvas. It is coalesced to one report per
-   * animation frame: a wheel gesture fires dozens of events, and each one
-   * reaching React would re-render the map for a value only the debounced
-   * expansion pass reads.
-   */
-  onViewportChange?: (viewport: TerrainViewport) => void;
+  /** The owner derives the terrain viewport from this size and the shared camera. */
+  onSizeChange?: (size: ViewportSize) => void;
   onSelect: (ref: GardenEntityRef) => void;
   onOpenAgent: (id: string) => void;
   onOpenSkill?: (glyph: GardenSkillGlyph) => void;
@@ -101,7 +92,7 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
   highlightedPaths,
   onSelectPath,
   onOpenPath,
-  onViewportChange,
+  onSizeChange,
   onSelect,
   onOpenAgent,
   onOpenSkill,
@@ -125,10 +116,13 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
   const stageRef = useRef<Konva.Stage>(null);
   const layerRef = useRef<Konva.Layer>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const [scale, setScale] = useState(camera?.scale ?? 1);
+  const [localCamera, setLocalCamera] = useState(() => camera ?? { scale: 1, position: { x: 0, y: 0 } });
   const [draggingAgentId, setDraggingAgentId] = useState<string | null>(null);
-  const transformRef = useRef<GardenCamera>(camera ?? { scale: 1, position: { x: 0, y: 0 } });
-  const [cameraPosition, setCameraPosition] = useState(transformRef.current.position);
+  const transformRef = useRef<GardenCamera>(localCamera);
+  // Render detail, labels and hit targets from the same camera as the DOM world.
+  // Mirroring a controlled camera in a layout effect reconciles the whole stage twice.
+  const { scale, position: cameraPosition } = camera ?? localCamera;
+  const controlled = !!camera;
   const onCameraChangeRef = useRef(onCameraChange);
   onCameraChangeRef.current = onCameraChange;
   const districts = useMemo(() => terrainDistricts ?? new Map<string, TerrainDistrict>(), [terrainDistricts]);
@@ -171,47 +165,8 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
   const minScaleRef = useRef(MIN_SCALE);
   const theme = useGardenTheme();
 
-  // Publish the visible world rectangle, coalesced to one report per frame.
-  //
-  // A wheel gesture fires dozens of events and a drag fires one per pointer
-  // move; letting each reach React would re-render the map for a value only the
-  // debounced expansion pass reads. The world rect is the inverse of the stage
-  // transform: world = (screen - position) / scale.
-  const onViewportChangeRef = useRef(onViewportChange);
-  onViewportChangeRef.current = onViewportChange;
-  const sizeRef = useRef(size);
-  sizeRef.current = size;
-  const viewportFrameRef = useRef<number | null>(null);
-  const reportViewport = useCallback(() => {
-    if (!onViewportChangeRef.current) return;
-    if (viewportFrameRef.current !== null) return;
-    viewportFrameRef.current = requestAnimationFrame(() => {
-      viewportFrameRef.current = null;
-      const { scale: current, position } = transformRef.current;
-      const { width, height } = sizeRef.current;
-      if (!Number.isFinite(current) || current <= 0 || width <= 0 || height <= 0) return;
-      onViewportChangeRef.current?.({
-        scale: current,
-        world: {
-          x: -position.x / current,
-          y: -position.y / current,
-          width: width / current,
-          height: height / current,
-        },
-      });
-    });
-  }, []);
-  useEffect(
-    () => () => {
-      if (viewportFrameRef.current !== null) cancelAnimationFrame(viewportFrameRef.current);
-    },
-    [],
-  );
-
-  // Konva owns the live viewport transform. React still receives the scale so
-  // detail labels and the readout can react to it, but the Stage transform is
-  // not passed back as props: doing both lets reconciliation briefly restore a
-  // stale scale while a wheel event is moving the stage position.
+  // Keep Konva's live transform imperative during drag. Only a standalone
+  // canvas needs to maintain its own copy of the camera for React.
   const applyTransform = useCallback((transform: GardenCamera, publish = true) => {
     if (!Number.isFinite(transform.scale) || transform.scale <= 0 || !Number.isFinite(transform.position.x) || !Number.isFinite(transform.position.y)) return;
     const stage = stageRef.current;
@@ -221,11 +176,11 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
       stage.position(transform.position);
       stage.batchDraw();
     }
-    setScale(transform.scale);
-    setCameraPosition(transform.position);
-    if (publish) onCameraChangeRef.current?.(transform);
-    reportViewport();
-  }, [reportViewport]);
+    if (publish) {
+      if (!controlled) setLocalCamera(transform);
+      onCameraChangeRef.current?.(transform);
+    }
+  }, [controlled]);
 
   useLayoutEffect(() => {
     if (!camera) return;
@@ -269,18 +224,16 @@ export const GardenCanvas: React.FC<GardenCanvasProps> = ({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const update = () => setSize({ width: el.clientWidth, height: el.clientHeight });
+    const update = () => {
+      const measured = { width: el.clientWidth, height: el.clientHeight };
+      setSize(measured);
+      onSizeChange?.(measured);
+    };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
-
-  // A resize changes the visible world rectangle without touching the transform,
-  // so terrain would keep expanding against the old viewport without this.
-  useEffect(() => {
-    reportViewport();
-  }, [size, reportViewport]);
+  }, [onSizeChange]);
 
   // Open the menu on right-click via a native listener on the container (the
   // contextmenu event bubbles up from Konva's canvas, but binding directly to

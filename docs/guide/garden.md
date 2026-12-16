@@ -198,7 +198,8 @@ resolve approvals inside the composition.
   reverse wheel zooms back out. Zoom uses the wheel delta, so high-resolution trackpads
   move continuously while each regular notch covers more ground. Focused detail
   uses a gentler step while its reading plane reshapes. Zoom is anchored at the
-  pointer, so the point under the cursor stays put.
+  pointer. Rapid inputs accumulate in order, even if you reverse direction
+  or move the pointer between two screen updates.
 - **Alt + wheel** explicitly scrolls overflowing record content under the
   pointer. Ordinary wheel over content continues to zoom the world. Use Tab
   to focus a named reading region, then scroll with the keyboard using arrows,
