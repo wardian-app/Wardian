@@ -75,6 +75,9 @@ const AUDITED_SECURITY_PIN_TRANSITIONS = [
   // GHSA-9jrq-w75r-8gcw, and GHSA-rq7h-c2jc-7f22 affect Vite through 6.4.3.
   { path: ["devDependencies", "vite"], from: "6.4.3", to: "6.4.5" },
   { path: ["overrides", "vite"], from: "6.4.3", to: "6.4.5" },
+  // GHSA-p4f5-76q4-ffq7 affects Vite 6 before 6.4.6.
+  { path: ["devDependencies", "vite"], from: "6.4.5", to: "6.4.6" },
+  { path: ["overrides", "vite"], from: "6.4.5", to: "6.4.6" },
   // GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr, and GHSA-c6gr-qvv4-5v3f
   // are fixed in DOMPurify 3.4.17.
   { path: ["overrides", "dompurify"], from: "3.4.16", to: "3.4.17" },
