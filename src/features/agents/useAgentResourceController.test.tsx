@@ -270,6 +270,21 @@ describe("useAgentResourceController", () => {
     expect(projections().telemetry).not.toBe(settled);
     expect(projections().telemetry["agent-1"].uptime_seconds).toBe(95);
 
+    const observed_model = {
+      model: "one", source: "last_turn" as const, provider: "codex", provider_session_id: "native", generation: 8,
+    };
+    const first = { ...metric, runtime_generation: 8, observed_model };
+    act(() => emit("agent-metrics", [first]));
+    const observed = projections().telemetry;
+    act(() => emit("agent-metrics", [{ ...first, observed_model: { ...observed_model } }]));
+    expect(projections().telemetry).toBe(observed);
+    act(() => emit("agent-metrics", [{ ...first, observed_model: { ...observed_model, model: "two" } }]));
+    act(() => emit("agent-status-updated", { session_id: "agent-1", current_status: "Idle" }));
+    expect(projections().telemetry["agent-1"].observed_model?.model).toBe("two");
+    act(() => emit("agent-metrics", [{ ...metric, runtime_generation: 9, observed_model: null }]));
+    act(() => emit("agent-metrics", [first]));
+    expect(projections().telemetry["agent-1"].observed_model).toBeNull();
+
     // One agent-json-event per line of provider output; an unchanged thought
     // must not re-render.
     act(() => emit("agent-json-event", {

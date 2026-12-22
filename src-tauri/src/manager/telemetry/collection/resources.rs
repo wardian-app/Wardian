@@ -78,11 +78,19 @@ pub(super) async fn retain_current_runtime_metrics(
         .map(|observation| (observation.session_id.as_str(), &observation.current_status))
         .collect();
     let agents = state.agents.lock().await;
-    metrics.retain(|metric| {
+    metrics.retain_mut(|metric| {
         agents.get(&metric.session_id).is_some_and(|agent| {
-            owners
-                .get(metric.session_id.as_str())
-                .is_some_and(|owner| Arc::ptr_eq(owner, &agent.current_status))
+            if metric.runtime_generation != agent.runtime_generation
+                || !owners
+                    .get(metric.session_id.as_str())
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &agent.current_status))
+            {
+                return false;
+            }
+            metric.observed_model = agent.config.try_lock().ok().and_then(|config| {
+                super::super::model::current(agent, &config, &metric.current_status)
+            });
+            true
         })
     });
 }

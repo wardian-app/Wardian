@@ -21,10 +21,11 @@ use crate::providers::pi::PiProvider;
 mod background_capture_tests;
 mod collection;
 mod log_read;
+pub(crate) mod model;
 use collection::collect_agent_metrics_with_sampler;
 #[cfg(test)]
 use log_read::LOG_PARSE_TAIL_BYTES;
-use log_read::{read_log_suffix, read_log_with_watch_source};
+use log_read::{gemini_file_matches_session, read_log_suffix, read_log_with_watch_source};
 mod sampling;
 mod status;
 mod timings;
@@ -179,11 +180,8 @@ fn discover_gemini_log_in_tmp(
         .take(GEMINI_FALLBACK_SCAN_MAX_FILES)
         .map(|(_, path)| path)
         .find(|path| {
-            // Cheap prefix rejection first; confirm probable hits with the
-            // full session check so match semantics stay unchanged.
             gemini_log_prefix_contains(path, session_id)
-                && std::fs::read_to_string(path)
-                    .is_ok_and(|content| gemini_log_matches_session(&content, session_id))
+                && gemini_file_matches_session(path, session_id)
         })
 }
 
@@ -653,6 +651,7 @@ struct AgentSnapshot {
     conversation_logging: wardian_core::conversations::AgentConversationLoggingSetting,
     capture_conversation: Option<String>,
     provider_generation: u64,
+    runtime_generation: Option<u64>,
     process_id: Option<u32>,
     query_count: Arc<Mutex<usize>>,
     init_timestamp: Arc<Mutex<Option<String>>>,

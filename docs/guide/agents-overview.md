@@ -180,6 +180,34 @@ runtime's resource values.
 - Roster selection and Agents focus are separate. Roster selection targets tools; Agents focus chooses the agent shown in Single mode.
 - Grid is not a global navigation destination. It is an Agents mode retained for multi-agent compatibility and control.
 
+## Check the Model After a Terminal Switch
+
+After you switch models inside the provider terminal, check **Configure**.
+**Saved** is the launch preference. **Selected** means the provider recorded
+a selection. **Last turn** shows what the provider recorded for the most
+recent observed primary turn. It may still show the preceding model until
+the next turn. Changing the model in the terminal leaves the saved preference
+and any unsaved edits alone.
+
+The Watchlist, Garden identity and record, and desktop Chat also show the
+observation. Remote shows it in the Watchlist and agent detail. Updates arrive
+on the regular telemetry cycle, normally within five seconds of a supported
+record appearing. Large bursts can take additional cycles.
+
+| Provider | Earliest supported evidence |
+| --- | --- |
+| Pi | **Selected** after a native `model_change` entry, including the provider prefix. |
+| Codex | **Last turn** when the primary turn writes `turn_context.model`. |
+| Claude | **Last turn** on a main assistant reply with a real model ID. Synthetic replies and sidechains are ignored. |
+| OpenCode | **Last turn** when the bound root session records an assistant message with both provider and model IDs in its indexed database. |
+| Gemini | **Last turn** when the main JSONL recorder writes a Gemini message with a model. Legacy JSON documents do not supply this indicator. |
+| Antigravity | **Last turn** for a completed primary planner response linked to its SQLite execution. This is the planner's requested model. Service-side routing may differ. |
+
+A new terminal starts without evidence, even on resume. Missing identities,
+unsupported formats, disabled provider logs and missing metadata can leave
+the model unreported. The picker highlight, terminal output and text in
+messages never establish the model.
+
 ## Configure Provider Launch Options
 
 Open an agent's configuration and expand **Advanced Settings** to override

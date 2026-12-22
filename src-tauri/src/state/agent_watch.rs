@@ -16,6 +16,7 @@ pub struct AgentWatchState {
     max_output_bytes: usize,
     next_sequence: u64,
     live_chat_boundary: Option<(String, u64)>,
+    pub(crate) model_tracker: crate::manager::telemetry::model::ModelTracker,
     recent_file_source: Option<(crate::commands::chat_recent_database::Source, u64)>,
     records: VecDeque<WatchRecord>,
     notify: Arc<Notify>,
@@ -31,6 +32,7 @@ impl AgentWatchState {
             next_sequence: 0,
             live_chat_boundary: None,
             recent_file_source: None,
+            model_tracker: Default::default(),
             records: VecDeque::new(),
             notify: Arc::new(Notify::new()),
             // Non-Codex and already-attached runtimes are ready by default;

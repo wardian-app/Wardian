@@ -1412,6 +1412,38 @@ describe('AgentWatchlist', () => {
     expect(screen.queryByText('Up')).not.toBeInTheDocument();
   });
 
+  it('shows observed models by default and reorders by the same model when sorting', () => {
+    const agents = sampleAgents.map((agent, index) => ({
+      ...agent, provider: 'codex', is_off: false, model: index ? 'beta' : 'alpha',
+    }));
+    const observed = { model: 'zeta', source: 'selected' as const, provider: 'codex', provider_session_id: 'fresh-conversation', generation: 1 };
+    const metrics = { ...sampleTelemetry['agent-1'], observed_model: observed };
+    seedProjections({ telemetry: { 'agent-1': metrics } });
+    const props = { ...defaultProps, agents, offAgentIds: new Set<string>() };
+    const { rerender } = render(<AgentWatchlist {...props} />);
+    expect(screen.getByText('Selected · zeta')).toBeVisible();
+
+    const prefs: WatchlistPrefs = {
+      ...defaultPrefs,
+      columns: [{ id: 'provider_model', visible: true }],
+      sort: { column_id: 'provider_model', direction: 'asc' },
+    };
+    rerender(<AgentWatchlist {...props} prefs={prefs} />);
+    const order = () => screen.getAllByLabelText(/^Agent (Alpha|Beta)$/).map(row => row.getAttribute('aria-label'));
+    expect(order()).toEqual(['Agent Beta', 'Agent Alpha']);
+    expect(screen.getByText('Saved · beta')).toBeVisible();
+    rerender(<AgentWatchlist {...props} prefs={prefs} offAgentIds={new Set(['agent-1'])} />);
+    expect(screen.getByText('Saved · alpha')).toBeVisible();
+    expect(screen.queryByText(/zeta/)).toBeNull();
+    expect(order()).toEqual(['Agent Alpha', 'Agent Beta']);
+    rerender(<AgentWatchlist {...props} prefs={prefs} />);
+    act(() => seedProjections({ telemetry: {
+      'agent-1': { ...metrics, observed_model: { ...observed, source: 'last_turn', model: 'aardvark' } },
+    } }));
+    expect(screen.getByText('Last turn · aardvark')).toBeVisible();
+    expect(order()).toEqual(['Agent Alpha', 'Agent Beta']);
+  });
+
   it('formats known provider names in the provider column', () => {
     render(
       <AgentWatchlist
@@ -1434,8 +1466,8 @@ describe('AgentWatchlist', () => {
       />
     );
 
-    expect(screen.getByText('Antigravity · planner')).toBeInTheDocument();
-    expect(screen.queryByText('antigravity · planner')).not.toBeInTheDocument();
+    expect(screen.getByText('Antigravity')).toBeInTheDocument();
+    expect(screen.getByText('Saved · planner')).toBeVisible();
   });
 
   describe('drag activation', () => {

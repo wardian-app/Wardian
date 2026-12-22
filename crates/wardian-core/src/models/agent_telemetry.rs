@@ -1,6 +1,25 @@
+/// Native evidence for the current terminal incarnation. Never a launch preference.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedModel {
+    pub model: String,
+    pub source: ModelSource,
+    pub provider: String,
+    pub provider_session_id: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    Selected,
+    LastTurn,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct AgentTelemetry {
     pub session_id: String,
+    pub runtime_generation: Option<u64>,
+    pub observed_model: Option<ObservedModel>,
     pub cpu_usage: f32,
     pub memory_mb: f64,
     pub uptime_seconds: u64,
@@ -19,6 +38,8 @@ mod tests {
     fn agent_telemetry_serializes() {
         let telemetry = AgentTelemetry {
             session_id: "abc".into(),
+            runtime_generation: None,
+            observed_model: None,
             cpu_usage: 15.5,
             memory_mb: 256.3,
             uptime_seconds: 3600,

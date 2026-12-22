@@ -365,6 +365,7 @@ describe("RemoteMobileApp", () => {
           session_name: "Alpha",
           agent_class: "Coder",
           provider: "codex",
+          observed_model: { model: "model-b", source: "last_turn" },
           workspace: "<absolute-workspace-path>",
           status: "Idle",
           latest_text: null,
@@ -391,6 +392,7 @@ describe("RemoteMobileApp", () => {
     render(<RemoteWatchlistView />);
 
     expect(screen.getByText("Alpha")).toBeVisible();
+    expect(screen.getByText("Last turn · model-b")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Collapse Core Team" }));
     expect(screen.queryByText("Alpha")).not.toBeInTheDocument();
     expect(screen.queryByText("Beta")).not.toBeInTheDocument();

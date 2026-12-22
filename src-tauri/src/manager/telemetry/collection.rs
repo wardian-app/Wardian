@@ -36,6 +36,7 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                         .clone()
                         .or(config.fresh_provider_session_id.clone()),
                     provider_generation: 0,
+                    runtime_generation: agent.runtime_generation,
                     process_id: agent.process_id,
                     query_count: agent.query_count.clone(),
                     init_timestamp: agent.init_timestamp.clone(),
@@ -187,9 +188,6 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                     let mut log_path_lock = snap.log_path.lock().unwrap_or_else(|e| e.into_inner());
 
                     if snap.provider == "gemini" {
-                        // Re-verifying the session id requires reading the whole
-                        // log, so only do it when the file changed (or vanished)
-                        // since the last parse; unchanged content cannot go stale.
                         let last_parsed_mtime =
                             snap.log_last_modified.lock().ok().and_then(|last| *last);
                         let stale_gemini_log = gemini_session_id.is_none()
@@ -199,12 +197,7 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                                     .ok();
                                 match (current_mtime, last_parsed_mtime) {
                                     (Some(current), Some(last)) if current == last => false,
-                                    _ => std::fs::read_to_string(path).ok().is_none_or(|content| {
-                                        !gemini_log_matches_session(
-                                            &content,
-                                            gemini_session_id.unwrap_or_default(),
-                                        )
-                                    }),
+                                    _ => !gemini_file_matches_session(path, gemini_session_id.unwrap_or_default()),
                                 }
                             });
                         if stale_gemini_log {
@@ -602,6 +595,7 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                     if let Some(ts) = i_ts {
                         *snap.init_timestamp.lock().unwrap() = Some(ts);
                     }
+                    model::sample(snap, log_path_lock.as_deref());
                     log_path_display = log_path_lock.as_ref().map(|p| display_log_path(p));
                 } else {
                     crate::utils::logging::log_debug(&format!(
@@ -664,6 +658,8 @@ pub(super) async fn collect_agent_metrics_with_sampler(
             provider_statuses.push(snap.provider_status_observation(active_execution_conflict));
 
             results.push(AgentTelemetry {
+                runtime_generation: snap.runtime_generation,
+                observed_model: None,
                 session_id: snap.session_id.clone(),
                 cpu_usage: cpu,
                 memory_mb: mem,

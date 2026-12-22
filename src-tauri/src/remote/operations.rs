@@ -125,13 +125,34 @@ pub async fn remote_agent_roster(state: &AppState) -> Vec<RemoteAgentSummary> {
         return remote_agent_roster_fallback(state);
     }
 
-    let ordered = order_remote_agent_summaries(summaries, &order);
+    let mut ordered = order_remote_agent_summaries(summaries, &order);
+    // Keep the fallback cache free of live evidence. An unavailable roster
+    // cannot establish that a cached terminal still owns the conversation.
     state.set_remote_agent_roster_snapshot(ordered.clone());
+    for summary in &mut ordered {
+        let Some(agent) = agents.get(&summary.session_id) else {
+            continue;
+        };
+        let Ok(config) = agent.config.try_lock() else {
+            continue;
+        };
+        if config.provider != summary.provider {
+            continue;
+        }
+        summary.observed_model =
+            crate::manager::telemetry::model::current(agent, &config, &summary.status).map(
+                |observed| crate::remote::models::RemoteObservedModel {
+                    model: observed.model,
+                    source: observed.source,
+                },
+            );
+    }
     ordered
 }
 
 fn remote_agent_summary(config: AgentConfig, status: String) -> RemoteAgentSummary {
     RemoteAgentSummary {
+        observed_model: None,
         session_id: config.session_id,
         session_name: config.session_name,
         agent_class: config.agent_class,

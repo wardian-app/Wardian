@@ -379,6 +379,75 @@ impl AntigravityProvider {
         format!("{:x}", version.finalize())
     }
 
+    /// Planner model recorded for the most recent completed main execution.
+    /// This is the request for that turn, not proof of service-side routing.
+    pub(crate) fn last_planner_model(
+        path: &Path,
+        conversation: &str,
+        started_ms: i64,
+    ) -> Option<String> {
+        if path.extension()? != "db" || path.file_stem()? != conversation {
+            return None;
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        db.busy_timeout(std::time::Duration::ZERO).ok()?;
+        db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 256 * 1024)
+            .ok()?;
+        let tx = db.unchecked_transaction().ok()?;
+        let root: Vec<u8> = tx
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id='main'
+             AND (SELECT cascade_id FROM trajectory_meta LIMIT 1)=?1
+             AND NOT EXISTS (SELECT 1 FROM parent_references)",
+                [conversation],
+                |row| row.get(0),
+            )
+            .ok()?;
+        // CortexTrajectoryMetadata: root_conversation_id, parent_conversation_id
+        // and subagent_spec. A child cannot lend its model to the primary.
+        if protobuf_string_at_path(&root, &[6])? != conversation
+            || protobuf_message_at_path(&root, &[5]).is_some()
+            || protobuf_message_at_path(&root, &[8]).is_some()
+        {
+            return None;
+        }
+        let executor: Vec<u8> = tx
+            .query_row(
+                "SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        // ExecutorMetadata.last_step_idx and execution_id must refer to the
+        // same completed planner step. Never search a catalog or older turns.
+        let step = i64::try_from(protobuf_varint_field(&executor, 3)?).ok()?;
+        let metadata: Vec<u8> = tx
+            .query_row(
+                "SELECT metadata FROM steps WHERE idx=?1 AND step_type=15 AND status=3",
+                [step],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let execution = protobuf_message_at_path(&executor, &[9])?;
+        let created = protobuf_timestamp_at_path(&metadata, &[1])?;
+        if execution.is_empty()
+            || protobuf_message_at_path(&metadata, &[12])? != execution
+            || protobuf_varint_field(&metadata, 3)? != 2
+            || chrono::DateTime::parse_from_rfc3339(&created)
+                .ok()?
+                .timestamp_millis()
+                < started_ms
+        {
+            return None;
+        }
+        // ExecutorMetadata.cascade_config.planner_config.model_name
+        protobuf_string_at_path(&executor, &[10, 1, 28])
+    }
+
     /// Reads durable user-message timestamps from the current Antigravity
     /// SQLite conversation format. Each step's metadata contains a protobuf
     /// timestamp at field `1`, with seconds and nanos at fields `1` and `2`.
@@ -1405,6 +1474,59 @@ SET dp0=%~dp0
                 .collect::<Vec<_>>(),
             vec![(20, "overlap"), (21, "new")]
         );
+    }
+
+    #[test]
+    fn planner_model_is_bound_to_a_completed_primary_execution() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("main.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+            CREATE TABLE trajectory_meta (cascade_id TEXT);
+            INSERT INTO trajectory_meta VALUES ('main');
+            CREATE TABLE parent_references (idx INTEGER PRIMARY KEY);
+            CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);").unwrap();
+        db.execute(
+            "INSERT INTO trajectory_metadata_blob VALUES ('main', ?)",
+            [protobuf_string_field(6, "main")],
+        )
+        .unwrap();
+        let mut step = protobuf_timestamp_metadata(5, 0);
+        step.extend(protobuf_varint_field(3, 2));
+        step.extend(protobuf_string_field(12, "execution"));
+        db.execute("INSERT INTO steps VALUES (4,15,3,?)", [step])
+            .unwrap();
+        let observe = |start| AntigravityProvider::last_planner_model(&path, "main", start);
+        for name in ["a", "b", "a"] {
+            let mut executor = protobuf_varint_field(3, 4);
+            executor.extend(protobuf_string_field(9, "execution"));
+            executor.extend(protobuf_message_field(
+                10,
+                protobuf_message_field(1, protobuf_string_field(28, name)),
+            ));
+            db.execute(
+                "INSERT INTO executor_metadata (data) VALUES (?)",
+                [executor],
+            )
+            .unwrap();
+            assert_eq!(observe(5000).as_deref(), Some(name));
+        }
+        assert_eq!(observe(5001), None);
+        assert_eq!(
+            AntigravityProvider::last_planner_model(&path, "other", 0),
+            None
+        );
+        db.execute("INSERT INTO parent_references VALUES (1)", [])
+            .unwrap();
+        assert_eq!(observe(0), None);
+        db.execute("DELETE FROM parent_references", []).unwrap();
+        db.execute(
+            "UPDATE executor_metadata SET data=? WHERE idx=3",
+            [protobuf_string_field(9, "different")],
+        )
+        .unwrap();
+        assert_eq!(observe(0), None);
     }
 
     #[test]

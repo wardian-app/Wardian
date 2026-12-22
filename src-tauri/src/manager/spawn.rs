@@ -3660,6 +3660,8 @@ async fn spawn_agent_inner(
             .lock()
             .map_err(|_| "Agent watch state lock unavailable".to_string())?;
         watch_state.bind_live_chat(&live_conversation_started_at);
+        watch_state.model_tracker =
+            super::telemetry::model::ModelTracker::new(provider_launched_at_ms);
         watch_state.set_codex_attachment_ready(!defer_codex_startup_readiness);
         watch_state.codex_attachment_ready_flag()
     };

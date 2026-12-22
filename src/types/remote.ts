@@ -123,6 +123,7 @@ export interface RemotePendingPairingRequest {
 }
 
 export interface RemoteAgentSummary {
+  observed_model?: { model: string; source: "last_turn" | "selected" };
   session_id: string;
   session_name: string;
   agent_class: string;

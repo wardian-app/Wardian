@@ -38,7 +38,7 @@ async function installCustomCloneIpcMock(
         session_name: "E2E Mock Agent",
         description: "Owns release notes and keeps deployment guidance current.",
         agent_class: "TestClass",
-        folder: "C:/projects/e2e",
+        folder: "<workspace>",
         provider: "claude",
         is_off: false,
       });
@@ -246,7 +246,24 @@ async function installCustomCloneIpcMock(
           return { type: "Folder", path: "", name: "Root", children: [] };
         }
         if (command === "list_deployed_skills") return [];
-        if (command === "plugin:event|listen") return callbackId++;
+        if (command === "plugin:event|listen") {
+          const handler = callbacks.get(Number(args?.handler));
+          if (args?.event === "agent-metrics" && typeof handler === "function") {
+            window.addEventListener("fixture-model", (event) => {
+              handler({ payload: [{
+                session_id: agents[0].session_id,
+                current_status: "Idle", runtime_generation: 1,
+                cpu_usage: 0, memory_mb: 0, uptime_seconds: 90, query_count: 1,
+                init_timestamp: null, log_path: null,
+                observed_model: {
+                  provider: agents[0].provider, generation: 1, provider_session_id: "fixture",
+                  model: (event as CustomEvent<string>).detail, source: "last_turn",
+                },
+              }] });
+            });
+          }
+          return callbackId++;
+        }
         if (command === "plugin:event|unlisten") return null;
         if (command === "sync_provider_theme_settings") return null;
         if (command === "get_agent_clone_preview") {
@@ -584,6 +601,22 @@ test.describe("Custom Agent Clone", () => {
     const sourceRow = page.locator('[data-testid="agent-watchlist"] .watchlist-row', { hasText: "E2E Mock Agent" });
     await sourceRow.click();
     await page.locator('[data-testid="sidebar-tab-agent-config"]').click();
+
+    const changeModel = (model: string) => page.evaluate((detail) => {
+      window.dispatchEvent(new CustomEvent("fixture-model", { detail }));
+    }, model);
+    const form = page.locator("form").filter({ has: page.getByLabel("Provider", { exact: true }) });
+    await changeModel("claude-sonnet-4-6");
+    await expect(sourceRow).toContainText("Last turn · claude-sonnet-4-6");
+    await changeModel("claude-opus-4-6");
+    await expect(form).toContainText("Last turn · claude-opus-4-6");
+    await expect(form).toContainText("Saved · Provider default");
+    await expect(sourceRow).toContainText("Last turn · claude-opus-4-6");
+    await form.getByText("Last turn · claude-opus-4-6").evaluate((element) => element.scrollIntoView({ block: "center" }));
+    await page.screenshot({
+      path: path.join("e2e", "screenshots", "observed-model", new Date().toISOString().replace(/[:.]/g, "-"), "last-turn.png"),
+      animations: "disabled",
+    });
 
     await page.getByLabel("Provider").selectOption("codex");
     const model = page.getByLabel("Model", { exact: true });
