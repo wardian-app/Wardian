@@ -301,7 +301,7 @@ function fixtureProjectTrust(config, home, workspace) {
   return [{ project_key: key, trust_level: generatedString(block, "trust_level") }];
 }
 
-function assertFixtureLaunchTrust(doctor, home, agent, trusted) {
+function assertFixtureLaunchTrust(doctor, home, agent) {
   assert.equal(doctor.applicable, true);
   assert.equal(doctor.agent.uuid, agent.session_id);
   assert.equal(doctor.agent.provider, "codex");
@@ -309,20 +309,9 @@ function assertFixtureLaunchTrust(doctor, home, agent, trusted) {
   assert.equal(path.toNamespacedPath(path.resolve(doctor.agent.workspace)), path.toNamespacedPath(path.resolve(agent.workspace)));
   assert.equal(path.toNamespacedPath(path.resolve(doctor.codex_home)), path.toNamespacedPath(path.resolve(agent.registration.codex_home)));
   assert.ok(Array.isArray(doctor.launch_flags));
-  const projects = [];
-  for (let index = 0; index < doctor.launch_flags.length; index += 1) {
-    if (!["-c", "--config"].includes(doctor.launch_flags[index])) continue;
-    const value = doctor.launch_flags[++index];
-    assert.equal(typeof value, "string");
-    if (!value.startsWith("projects.")) continue;
-    const match = /^projects\.("(?:[^"\\]|\\.)*"|'[^']*')\.trust_level\s*=\s*("trusted"|'trusted')$/u.exec(value);
-    assert.ok(match, "Unrecognized planned project trust override");
-    const key = generatedString(`key = ${match[1]}`, "key");
-    assert.equal(path.toNamespacedPath(path.resolve(key)), path.toNamespacedPath(path.resolve(agent.workspace)), "Planned trust points outside the exact fixture Git root");
-    projects.push({ project_key: key, trust_level: "trusted" });
-  }
-  assert.equal(projects.length, trusted ? 1 : 0, "Normal planned launch flags must match the selected fixture trust policy");
-  return { source: "agent_doctor_launch_flags", planned_launch_only: true, projects,
+  // Codex splits -c keys on dots inside quotes, so trust belongs only in config.toml.
+  assert.ok(!doctor.launch_flags.some((flag) => flag.startsWith("projects.")), "Workspace trust must not be a launch override");
+  return { source: "agent_doctor_launch_flags", planned_launch_only: true,
     launch_flags_sha256: createHash("sha256").update(JSON.stringify(doctor.launch_flags)).digest("hex") };
 }
 
@@ -1371,10 +1360,8 @@ test("fixture Git roots and runtime trust remain confined to fresh private works
     for (const { workspace } of Object.values(workspaces)) {
       const agent = { session_id: "fixture", workspace, registration: { codex_home: path.join(home, "private-codex") } };
       const doctor = { applicable: true, agent: { uuid: agent.session_id, provider: "codex", workspace }, codex_home: agent.registration.codex_home,
-        launch_flags: ["--no-alt-screen", "-c", "model_reasoning_effort=\"low\"",
-          ...(trusted ? ["-c", `projects.${JSON.stringify(workspace)}.trust_level="trusted"`] : [])] };
-      const planned = assertFixtureLaunchTrust(doctor, home, agent, trusted);
-      assert.equal(planned.projects.length, trusted ? 1 : 0);
+        launch_flags: ["--no-alt-screen", "-c", "model_reasoning_effort=\"low\""] };
+      const planned = assertFixtureLaunchTrust(doctor, home, agent);
       assert.equal(planned.planned_launch_only, true);
       // Actual owner ordering: absent before preparation, present only in the
       // startup overlay, then removed before capable binding. Restore retains
@@ -1383,18 +1370,15 @@ test("fixture Git roots and runtime trust remain confined to fresh private works
       agent.project_trust_before = fixtureProjectTrust(baseline, home, workspace);
       assert.deepEqual(agent.project_trust_before, []);
       const applied = trusted ? `${baseline}[projects.${JSON.stringify(workspace)}]\ntrust_level = "trusted"\n` : baseline;
-      assert.deepEqual(fixtureProjectTrust(applied, home, workspace), planned.projects);
+      assert.deepEqual(fixtureProjectTrust(applied, home, workspace).map((entry) => entry.trust_level), trusted ? ["trusted"] : []);
       const restored = trusted ? `${baseline}[projects.${JSON.stringify(workspace)}]\n` : baseline;
       assert.deepEqual(assertFixtureTrustRestored(restored, home, agent), []);
       if (trusted) assert.throws(() => assertFixtureTrustRestored(applied, home, agent), /restore the pre-launch/);
       const foreign = `[projects.${JSON.stringify(inheritedRoot)}]\ntrust_level = "trusted"\n`;
       assert.throws(() => fixtureProjectTrust(foreign, home, workspace));
-      const foreignDoctor = structuredClone(doctor);
-      foreignDoctor.launch_flags.push("-c", `projects.${JSON.stringify(inheritedRoot)}.trust_level="trusted"`);
-      assert.throws(() => assertFixtureLaunchTrust(foreignDoctor, home, agent, trusted));
-      const changedPolicy = structuredClone(doctor);
-      changedPolicy.launch_flags = trusted ? [] : ["-c", `projects.${JSON.stringify(workspace)}.trust_level="trusted"`];
-      assert.throws(() => assertFixtureLaunchTrust(changedPolicy, home, agent, trusted));
+      const overrideDoctor = structuredClone(doctor);
+      overrideDoctor.launch_flags.push("-c", `projects.${JSON.stringify(workspace)}.trust_level="trusted"`);
+      assert.throws(() => assertFixtureLaunchTrust(overrideDoctor, home, agent));
     }
   }
 });
@@ -1915,7 +1899,7 @@ test("real Codex sender assigns one task and Wardian resumes its original conver
       agent.persisted_provider_config = config.provider_config;
       agent.registration = await registration(home, config, report.artifacts.cli.sha256, report.permissions === "five_named_tools_in_private_agent_homes");
       const doctor = await command(cli, home, harness.repoRoot, ["agent", "doctor", agent.session_id], 60_000);
-      agent.launch_trust = assertFixtureLaunchTrust(doctor, home, agent, trustFixtures);
+      agent.launch_trust = assertFixtureLaunchTrust(doctor, home, agent);
       agent.project_trust_before = fixtureProjectTrust(await fs.readFile(path.join(agent.registration.codex_home, "config.toml"), "utf8"), home, workspace);
       if (!trustFixtures) assert.ok(agent.project_trust_before.every((entry) => entry.trust_level !== "trusted"), "Untrusted diagnostics must not inherit fixture trust");
       await save();

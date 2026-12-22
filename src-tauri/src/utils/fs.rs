@@ -3269,7 +3269,8 @@ mod tests {
         let root = unique_temp_dir("codex-home-trusted-workspace");
         let wardian_home = root.join(".wardian");
         let user_home = root.join("user-home");
-        let workspace = root.join("RestTrace");
+        // Dotted on purpose: Codex cannot take this key through `-c`.
+        let workspace = root.join("Rest.wt").join("trace");
         struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Environment {
             fn drop(&mut self) {

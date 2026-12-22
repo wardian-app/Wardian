@@ -535,21 +535,23 @@ normal unarchive prerequisite before resume.
 If Codex starts asking for trust every launch again, first verify that the session was born with the real workspace as `cwd`, not the bootstrap path.
 
 Wardian also exposes an off-by-default global **Trust launch workspaces** Codex
-runtime setting. When enabled, Wardian passes a launch-scoped config override
-for the agent workspace:
+runtime setting. When enabled, Wardian writes the agent workspace into
+`config.toml` in the `CODEX_HOME` it launches with:
 
-```bash
-codex -c 'projects."<absolute-agent-workspace-path>".trust_level="trusted"'
+```toml
+[projects."<absolute-agent-workspace-path>"]
+trust_level = "trusted"
 ```
 
-PowerShell:
+Interactive, background and headless launches use the per-agent home. The
+one-time session bootstrap uses its own private home and gets the same entry.
+The user's global Codex config file is not edited.
 
-```powershell
-codex -c 'projects."<absolute-agent-workspace-path>".trust_level="trusted"'
-```
+Do not pass this setting as `-c 'projects."<path>".trust_level="trusted"'`.
+Codex splits `-c` keys on every `.`, even inside quotes, so the launch fails for
+any workspace path that contains a dot.
 
-This uses Codex's project trust table without editing the user's global Codex
-config file. Keep it separate from Codex autonomous mode: autonomous mode
+Keep workspace trust separate from Codex autonomous mode: autonomous mode
 bypasses approvals and sandboxing, while workspace trust only marks the launch
 folder as trusted.
 

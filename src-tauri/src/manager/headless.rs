@@ -1325,6 +1325,27 @@ fn append_codex_bootstrap_args(
     provider_args.push(session_bootstrap_prompt().to_string());
 }
 
+/// The bootstrap home is not an agent projection, so it receives workspace trust
+/// here. The launch policy decides, exactly as it does for the bootstrap flags.
+fn trust_codex_bootstrap_workspace(
+    bootstrap_home: &std::path::Path,
+    cwd: &std::path::Path,
+    selected_policy: Option<&crate::utils::CodexRuntimePolicy>,
+) -> Result<(), String> {
+    let trusted = match selected_policy {
+        Some(policy) => policy.trust_workspaces,
+        None => {
+            crate::utils::load_codex_runtime_policy()
+                .unwrap_or_default()
+                .trust_workspaces
+        }
+    };
+    if trusted {
+        crate::utils::fs::trust_codex_workspace_in_home(bootstrap_home, cwd)?;
+    }
+    Ok(())
+}
+
 fn materialize_codex_session_rollout(
     codex_home: &std::path::Path,
     cwd: &std::path::Path,
@@ -1599,6 +1620,11 @@ async fn obtain_session_id_inner(
                     .write_bootstrap_config(bootstrap_home)?;
                 }
             }
+            trust_codex_bootstrap_workspace(
+                bootstrap_home,
+                cwd,
+                codex_launch_context.map(|context| context.effective_policy()),
+            )?;
             cmd.env("CODEX_HOME", bootstrap_home);
         } else if let Some(root) = habitat_root.as_ref() {
             cmd.env("CODEX_HOME", habitat_codex_home(root));
@@ -2923,6 +2949,34 @@ mod tests {
         assert_eq!(rollout["payload"]["id"], session_id);
         assert_eq!(rollout["payload"]["session_id"], session_id);
         assert_eq!(rollout["payload"]["cwd"], cwd.to_string_lossy().as_ref());
+    }
+
+    #[test]
+    fn codex_bootstrap_home_trusts_a_dotted_workspace_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("Wardian.wt").join("local workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "model = 'keep-me'\n").unwrap();
+        let mut policy = crate::utils::CodexRuntimePolicy::default();
+        let project = |policy: &crate::utils::CodexRuntimePolicy| {
+            trust_codex_bootstrap_workspace(dir.path(), &workspace, Some(policy)).unwrap();
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap()
+        };
+
+        assert!(project(&policy).get("projects").is_none());
+
+        policy.trust_workspaces = true;
+        let config = project(&policy);
+        let key = crate::utils::fs::codex_trusted_project_key(&workspace);
+        assert_eq!(
+            config["projects"][key.as_str()]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(config["model"].as_str(), Some("keep-me"));
     }
 
     #[test]
