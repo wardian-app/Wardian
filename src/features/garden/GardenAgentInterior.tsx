@@ -1,6 +1,9 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { AgentConfig } from "../../types";
 import { normalizeAgentConfig } from "../agents/configUtils";
+import { useAgentTelemetryStore } from "../agents/useAgentTelemetryStore";
+import { observedModelFor, observedModelText } from "../../utils/observedModel";
+import { normalizeAgentStatus } from "../../utils/statusUtils";
 import type { GardenEntityRef } from "./garden.types";
 import type { GardenAutomationInput } from "./gardenProjection";
 import {
@@ -146,6 +149,14 @@ function ConfigurationFields({ config, fields }: { config: Record<string, unknow
     : <p>No explicit overrides; provider defaults apply.</p>;
 }
 
+function IdentityModel({ agent, status }: Pick<GardenAgentInteriorProps, "agent" | "status">) {
+  const off = normalizeAgentStatus(status) === "Off";
+  const label = useAgentTelemetryStore(state =>
+    observedModelText(observedModelFor(agent, state.telemetry[agent.session_id], off), agent.model),
+  );
+  return <span className="truncate" title={label}>{label}</span>;
+}
+
 /** Content only: the parent owns the membrane, camera, selection, and navigation. */
 export function GardenAgentInterior({ agent, status, crown, automations, selectedKey, onSelect, onEnter, onOpenAgent, projectedWidth = 720, contentsCache }: GardenAgentInteriorProps) {
   const [reading, setReading] = useState(projectedWidth >= 360);
@@ -185,7 +196,7 @@ export function GardenAgentInterior({ agent, status, crown, automations, selecte
     <Region name="Identity" action={<button type="button" className="garden-agent-interior-action" onClick={() => onOpenAgent(agent.session_id)}>Open agent session</button>}>
       <div className="garden-agent-interior-sigil" aria-hidden="true">{agentMonogram(agent.session_name)}</div>
       {record({ kind: "identity", id: agent.session_id }, agent.session_name,
-        <>{agent.agent_class} · {agent.provider || "Provider unspecified"}{agent.model ? ` · ${agent.model}` : ""}<br /><span className="garden-identity-status-pill"><i aria-hidden="true" />{status}</span></>)}
+        <>{agent.agent_class} · {agent.provider || "Provider unspecified"}<IdentityModel agent={agent} status={status} /><span className="garden-identity-status-pill"><i aria-hidden="true" />{status}</span></>)}
       <details className="garden-agent-interior-disclosure">
       <summary>Configured permissions</summary>
       {agent.description && <p>{agent.description}</p>}

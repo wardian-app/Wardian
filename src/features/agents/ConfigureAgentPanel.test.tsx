@@ -85,6 +85,42 @@ describe("ConfigureAgentPanel", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("resume_agent", expect.anything());
   });
 
+  it("keeps draft edits and saves the latest session identity across automatic model updates", async () => {
+    const user = userEvent.setup();
+    const defaultInvoke = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "list_provider_model_catalog") return {
+        provider: "codex", refresh_error: null,
+        models: [{ id: "draft", display_name: "Draft model", effort_options: [], is_default: false }],
+      };
+      return defaultInvoke?.(command, args);
+    });
+    const agent = { ...baseAgent, is_off: false, model: "saved", resume_session: "old" };
+    const props = { agentId: agent.session_id, agentClasses: classes, onSaved: vi.fn() };
+    const { rerender } = render(<ConfigureAgentPanel {...props} agents={[agent]} telemetry={{}} />);
+    await screen.findByRole("option", { name: "Draft model" });
+    expect(screen.getByLabelText("Model")).toHaveValue("saved");
+    expect(screen.getByText("Model not reported")).toBeVisible();
+    await user.selectOptions(screen.getByLabelText("Model"), "draft");
+    await user.type(screen.getByLabelText(/Description/), "Unsaved");
+    const current = { ...agent, resume_session: "new" };
+    const metrics = {
+      session_id: agent.session_id, current_status: "Idle", cpu_usage: 0, memory_mb: 0, uptime_seconds: 0,
+      query_count: 0, init_timestamp: null, log_path: null,
+      observed_model: { model: "actual", source: "last_turn" as const, provider: "codex", provider_session_id: "new", generation: 2 },
+    };
+    rerender(<ConfigureAgentPanel {...props} agents={[current]} telemetry={{ [agent.session_id]: metrics }} />);
+    expect(screen.getByLabelText("Model")).toHaveValue("draft");
+    expect(screen.getByLabelText(/Description/)).toHaveValue("Unsaved");
+    expect(screen.getByText("Last turn · actual")).toBeVisible();
+    expect(screen.getByText("Saved · saved")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(invokeMock).toHaveBeenCalledWith("update_agent_config", {
+      newConfig: expect.objectContaining({ model: "draft", description: "Unsaved", resume_session: "new" }),
+    });
+    expect(current.model).toBe("saved");
+  });
+
   it("normalizes legacy flat provider fields before saving", async () => {
     const user = userEvent.setup();
 

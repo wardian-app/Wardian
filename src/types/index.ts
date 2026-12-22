@@ -610,7 +610,18 @@ export interface PairActivityResult {
     next_offset?: number | null;
 }
 
+/** Provider evidence, separate from the saved AgentConfig.model. */
+export interface ObservedModel {
+    model: string;
+    source: "selected" | "last_turn";
+    provider: string;
+    provider_session_id: string;
+    generation: number;
+}
+
 export interface AgentTelemetry {
+    runtime_generation?: number | null;
+    observed_model?: ObservedModel | null;
     session_id: string;
     cpu_usage: number;
     memory_mb: number;

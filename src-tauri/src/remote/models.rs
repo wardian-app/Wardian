@@ -470,7 +470,15 @@ pub struct RemoteClientMessageOperation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteObservedModel {
+    pub model: String,
+    pub source: wardian_core::models::agent_telemetry::ModelSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteAgentSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_model: Option<RemoteObservedModel>,
     pub session_id: String,
     pub session_name: String,
     pub agent_class: String,

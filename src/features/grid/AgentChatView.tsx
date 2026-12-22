@@ -6,6 +6,7 @@ import { FileText, Hand, Image as ImageIcon, Loader2, Plus, SendHorizontal, Squa
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, DragEvent, KeyboardEvent, SetStateAction } from "react";
 import type { AgentChatEvent, AgentConfig, AgentModelSelectionUpdateResult, AgentTelemetry } from "../../types";
+import { observedModelFor, observedModelText } from "../../utils/observedModel";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { reasoningEffortForConfig } from "../agents/configUtils";
 import { ProviderModelSelector, type ModelSelection } from "../agents/ProviderModelSelector";
@@ -49,12 +50,12 @@ import {
 
 interface AgentChatViewBaseProps {
   sessionId: string;
-  agent?: Pick<AgentConfig, "session_name" | "agent_class" | "provider" | "model" | "provider_config">;
+  agent?: Pick<AgentConfig, "session_name" | "agent_class" | "provider" | "model" | "provider_config" | "resume_session"> & Partial<Pick<AgentConfig, "is_off">>;
   provider?: AgentConfig["provider"];
   isMaximized?: boolean;
   theme?: "dark" | "light" | "system";
   status?: string | null;
-  telemetry?: Pick<AgentTelemetry, "current_status"> | null;
+  telemetry?: Pick<AgentTelemetry, "current_status" | "observed_model" | "runtime_generation"> & Partial<Pick<AgentTelemetry, "session_id">> | null;
   className?: string;
   workspacePath?: string | null;
   refreshIntervalMs?: number;
@@ -496,6 +497,11 @@ export function AgentChatView({
       </ChatScrollBoundary>
       <ChatComposer
         agent={agent}
+        observed={agent && telemetry?.session_id ? observedModelFor(
+          { ...agent, session_id: sessionId, is_off: agent.is_off ?? false },
+          { ...telemetry, session_id: telemetry.session_id },
+          activeStatus === "Off",
+        ) : undefined}
         autoFocus={autoFocusComposer}
         disabledReason={disabledReason}
         draft={activeDraft}
@@ -526,6 +532,7 @@ export function AgentChatView({
 
 function ChatComposer({
   agent,
+  observed,
   attachments,
   autoFocus,
   disabledReason,
@@ -549,6 +556,7 @@ function ChatComposer({
   submitError,
 }: {
   agent?: Pick<AgentConfig, "session_name" | "agent_class" | "provider" | "model" | "provider_config">;
+  observed?: AgentTelemetry["observed_model"];
   attachments: readonly ChatAttachment[];
   autoFocus: boolean;
   disabledReason: string | null;
@@ -919,6 +927,7 @@ function ChatComposer({
         </div>
         <div className="ml-auto flex min-w-0 items-center gap-1">
           <ChatModelSelection
+            observed={observed}
             agent={agent}
             readOnly={readOnly}
             deferDiscovery={deferModelDiscovery}
@@ -954,12 +963,14 @@ function ChatComposer({
 
 function ChatModelSelection({
   agent,
+  observed,
   readOnly,
   deferDiscovery,
   onAgentConfigUpdated,
   sessionId,
 }: {
   agent?: Pick<AgentConfig, "session_name" | "agent_class" | "provider" | "model" | "provider_config">;
+  observed?: AgentTelemetry["observed_model"];
   readOnly: boolean;
   deferDiscovery: boolean;
   onAgentConfigUpdated?: (agent: AgentConfig) => void;
@@ -1040,6 +1051,11 @@ function ChatModelSelection({
 
   return (
     <div className="min-w-0 shrink-0">
+      {observed && (
+        <p className="max-w-52 truncate text-[10px] text-muted-neutral" title={observedModelText(observed)}>
+          {observedModelText(observed)}
+        </p>
+      )}
       <ProviderModelSelector
         compact
         deferDiscovery={readOnly || deferDiscovery}

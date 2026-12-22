@@ -1226,7 +1226,10 @@ fn incomplete_batch(
     }
 }
 
-fn read_anchor(file: &mut std::fs::File, offset: u64) -> io::Result<ProviderLogContinuityAnchor> {
+pub(crate) fn read_anchor(
+    file: &mut std::fs::File,
+    offset: u64,
+) -> io::Result<ProviderLogContinuityAnchor> {
     read_anchor_from_floor(file, offset, 0)
 }
 

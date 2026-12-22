@@ -9,6 +9,24 @@
 /// time.
 pub(super) const LOG_PARSE_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
+// Current JSONL logs identify the conversation in their first record.
+// Legacy JSON documents still use the existing document parser.
+pub(super) fn gemini_file_matches_session(path: &std::path::Path, id: &str) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    if path.extension().is_some_and(|ext| ext == "jsonl") {
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut header = String::new();
+        return BufReader::new(file.take(super::GEMINI_LOG_SESSION_PREFIX_BYTES))
+            .read_line(&mut header)
+            .is_ok()
+            && super::gemini_log_matches_session(&header, id);
+    }
+    std::fs::read_to_string(path)
+        .is_ok_and(|content| super::gemini_log_matches_session(&content, id))
+}
+
 fn read_log_bounded(path: &std::path::Path) -> std::io::Result<String> {
     read_open_log_bounded(std::fs::File::open(path)?)
 }

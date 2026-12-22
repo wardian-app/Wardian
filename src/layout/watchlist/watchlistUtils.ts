@@ -9,6 +9,7 @@ import type {
   WatchlistDisplayItem,
 } from "./types";
 import type { AgentConfig, AgentTelemetry } from "../../types";
+import { observedModelFor } from "../../utils/observedModel";
 
 function timestampSortValue(timestamp: string | null | undefined): number {
   if (!timestamp) return Number.NEGATIVE_INFINITY;
@@ -644,8 +645,13 @@ export function sortAgents(
   sort: WatchlistPrefs['sort'],
   telemetry: Record<string, AgentTelemetry>,
   interactions: AgentInteractions,
+  offAgentIds?: ReadonlySet<string>,
 ): AgentConfig[] {
   if (!sort) return agents;
+  const providerModelKey = (agent: AgentConfig) => {
+    const observed = observedModelFor(agent, telemetry[agent.session_id], offAgentIds?.has(agent.session_id));
+    return `${agent.provider ?? ''} ${observed?.model ?? agent.model ?? ''}`.toLowerCase();
+  };
   const { column_id, direction } = sort;
   const dir = direction === 'asc' ? 1 : -1;
   return [...agents].sort((a, b) => {
@@ -667,8 +673,8 @@ export function sortAgents(
         break;
       }
       case 'provider_model':
-        av = `${a.provider} ${a.model ?? ''}`.toLowerCase();
-        bv = `${b.provider} ${b.model ?? ''}`.toLowerCase();
+        av = providerModelKey(a);
+        bv = providerModelKey(b);
         break;
       case 'last_queried':
         av = timestampSortValue(latestValidQueryTimestamp(

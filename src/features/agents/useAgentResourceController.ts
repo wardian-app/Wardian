@@ -77,6 +77,10 @@ function makeStatusTelemetry(
 ): AgentTelemetry {
   return {
     session_id,
+    runtime_generation: previous?.runtime_generation,
+    observed_model: ["Off", "Booting", "Restoring", "Headless", "Error"].includes(current_status)
+      ? undefined
+      : previous?.observed_model,
     cpu_usage: previous?.cpu_usage ?? 0,
     memory_mb: previous?.memory_mb ?? 0,
     uptime_seconds: previous?.uptime_seconds ?? 0,
@@ -98,6 +102,8 @@ function makeStatusTelemetry(
  */
 const TELEMETRY_FIELDS = Object.keys({
   session_id: true,
+  runtime_generation: true,
+  observed_model: true,
   cpu_usage: true,
   memory_mb: true,
   uptime_seconds: true,
@@ -113,7 +119,12 @@ function telemetryEquals(
   right: AgentTelemetry,
 ): boolean {
   if (left === undefined) return false;
-  return TELEMETRY_FIELDS.every((field) => left[field] === right[field]);
+  const a = left.observed_model;
+  const b = right.observed_model;
+  return TELEMETRY_FIELDS.every((field) => field === "observed_model"
+    ? a?.model === b?.model && a?.source === b?.source && a?.provider === b?.provider
+      && a?.provider_session_id === b?.provider_session_id && a?.generation === b?.generation
+    : left[field] === right[field]);
 }
 
 /**
@@ -389,7 +400,13 @@ export function useAgentResourceController(
       listen<AgentTelemetry[]>("agent-metrics", (event) => {
         const previous_telemetry = useAgentTelemetryStore.getState().telemetry;
         const interaction_updates: Record<string, string> = {};
-        for (const metric of event.payload) {
+        // A delayed sample from a retired terminal must not restore its
+        // model or status after a replacement with the same agent id.
+        const current = event.payload.filter((metric) => {
+          const previous = previous_telemetry[metric.session_id]?.runtime_generation;
+          return previous == null || metric.runtime_generation == null || metric.runtime_generation >= previous;
+        });
+        for (const metric of current) {
           applyStatus(metric.session_id, metric.current_status, "metrics", false);
 
           const previous_metric = previous_telemetry[metric.session_id];
@@ -422,7 +439,7 @@ export function useAgentResourceController(
         if (Object.keys(interaction_updates).length > 0) {
           options_ref.current.on_agent_interactions?.(interaction_updates);
         }
-        const next_telemetry = mergeTelemetry(previous_telemetry, event.payload);
+        const next_telemetry = mergeTelemetry(previous_telemetry, current);
         if (next_telemetry === previous_telemetry) return;
         setTelemetry(next_telemetry);
       }),

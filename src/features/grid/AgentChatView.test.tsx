@@ -2938,6 +2938,9 @@ Visible second line`, exit_code: 0 });
             <AgentChatView
               agent={agent}
               onAgentConfigUpdated={setAgent}
+              telemetry={{ session_id: "agent-1", current_status: "Idle", runtime_generation: 8, observed_model: {
+                provider: "codex", generation: 8, provider_session_id: "native", model: "observed", source: "last_turn",
+              } }}
               sessionId="agent-1"
               status="Idle"
             />
@@ -2954,6 +2957,7 @@ Visible second line`, exit_code: 0 });
 
     await user.click(screen.getByRole("button", { name: "Show Terminal" }));
     await user.click(screen.getByRole("button", { name: "Show Chat" }));
+    expect(screen.getByText("Last turn · observed")).toBeVisible();
     expect(await screen.findByLabelText("Model")).toHaveValue("gpt-5.6-luna");
     expect(screen.getByLabelText("Effort")).toHaveValue("high");
 

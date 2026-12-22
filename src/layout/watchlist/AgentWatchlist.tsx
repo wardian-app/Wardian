@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, type RefObject } from "react"
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { AgentConfig, CloneMode } from "../../types";
+import { observedModelFor, observedModelText } from "../../utils/observedModel";
 import type { Watchlist, ContextMenuState, WatchlistPrefs, AgentInteractions, SortableColumnId, OptionalColumnId, AgentTeam, WatchlistDisplayItem, WatchlistEntry } from "./types";
 import { DEFAULT_WATCHLIST_PREFS } from "./types";
 
@@ -307,7 +308,7 @@ export default function AgentWatchlist({
     })
     .filter((item): item is WatchlistDisplayItem => Boolean(item));
   const unsortedDisplayedAgents = flattenDisplayItems(filteredDisplayItems);
-  const sortedDisplayedAgents = sortAgents(unsortedDisplayedAgents, prefs.sort, telemetry, interactions);
+  const sortedDisplayedAgents = sortAgents(unsortedDisplayedAgents, prefs.sort, telemetry, interactions, offAgentIds);
   const sortedAgentRanks = new Map(sortedDisplayedAgents.map((agent, index) => [agent.session_id, index]));
   const flattenSortedTeams = Boolean(prefs.sort) && !prefs.preserve_team_grouping_when_sorted;
   const sortedDisplayItems = prefs.sort
@@ -811,6 +812,7 @@ export default function AgentWatchlist({
 
   // ── Dynamic grid template: dot | name | [visible columns]
   const visibleCols = prefs.columns.filter(c => c.visible);
+  const showProvider = visibleCols.some(col => col.id === 'provider_model');
   const colFragment = visibleCols.map(c => COLUMN_WIDTHS[c.id]).join(' ');
   const gridTemplate = `auto minmax(50px, 1fr)${colFragment ? ' ' + colFragment : ''}`;
 
@@ -820,6 +822,7 @@ export default function AgentWatchlist({
     const { status, thought } = getAgentStatus(agentId);
     const statusColor = getStatusColorClass(status);
     const metrics = telemetry[agentId];
+    const observed = observedModelFor(agent, metrics, offAgentIds.has(agentId));
     const team = teams.find((candidate) => candidate.agentIds.includes(agentId));
     const isDragTarget = dropTarget?.type === "agent" && dropTarget.agentId === agentId && draggedAgentId !== agentId;
     const isBeingDragged = isDragging && draggedAgentId === agentId;
@@ -952,7 +955,7 @@ export default function AgentWatchlist({
             </div>
           )}
         </div>
-        {prefs.columns.filter(c => c.visible).map(col => {
+        {visibleCols.map(col => {
           if (col.id === 'status_label') {
             const statusLabel = getAgentStatusLabel(status);
             const activityLabel = thought.trim() && thought !== statusLabel ? thought : undefined;
@@ -979,10 +982,9 @@ export default function AgentWatchlist({
           );
           if (col.id === 'provider_model') {
             const provider = formatProviderName(agent.provider);
-            const model = agent.model ? ` · ${agent.model}` : '';
             return (
-              <span key="provider_model" className="label-small text-muted truncate overflow-hidden">
-                {provider}{model}
+              <span key="provider_model" className="label-small text-muted truncate" title={provider}>
+                {provider}
               </span>
             );
           }
@@ -996,6 +998,14 @@ export default function AgentWatchlist({
           );
           return null;
         })}
+        {(observed || showProvider) && (
+          <span
+            className="col-start-2 col-end-[-1] -mt-1.5 min-w-0 text-[10px] text-muted-neutral [overflow-wrap:anywhere]"
+            title={observed ? `Saved · ${agent.model || "Provider default"}` : "Model not reported"}
+          >
+            {observedModelText(observed, agent.model)}
+          </span>
+        )}
       </div>
     );
   };
@@ -1113,7 +1123,7 @@ export default function AgentWatchlist({
         >
           <span></span>
           <SortableHeader columnId="agent_name" sort={prefs.sort} onSort={handleSort} label="Agent" />
-          {prefs.columns.filter(c => c.visible).map(col => {
+          {visibleCols.map(col => {
             const label =
               col.id === 'status_label' ? 'Status' :
               col.id === 'query_count'  ? 'Qry'    :

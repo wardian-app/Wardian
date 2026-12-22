@@ -65,12 +65,26 @@ The UI listens for these events using `listen("event-name", (event) => { ... })`
 
 ### `agent-metrics`
 
-Pushed every 5 seconds. Provides aggregate resource usage.
+Pushed every 5 seconds. Provides aggregate resource usage and optional
+runtime evidence. An `observed_model` belongs only to the matching
+`runtime_generation`, provider and provider session. Its source is
+`selected` or `last_turn`. A null observation clears the indicator.
+Keep it separate from `AgentConfig.model`. Remote roster summaries expose
+only the model and source when the live binding can be verified.
+See [provider evidence and timing](../guide/agents-overview.md#check-the-model-after-a-terminal-switch).
 
 ```json
 [
   {
     "session_id": "uuid-1",
+    "runtime_generation": 3,
+    "observed_model": {
+      "generation": 3,
+      "provider": "codex",
+      "provider_session_id": "native-session",
+      "source": "last_turn",
+      "model": "example-model"
+    },
     "cpu_usage": 12.5,
     "memory_mb": 450,
     "query_count": 5

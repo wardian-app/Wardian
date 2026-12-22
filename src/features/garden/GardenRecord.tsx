@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentConfig } from "../../types";
+import { useAgentTelemetryStore } from "../agents/useAgentTelemetryStore";
+import { observedModelFor, observedModelText } from "../../utils/observedModel";
 import type { GardenEntityRef } from "./garden.types";
 import type { GardenSkillGlyph } from "./skillGlyphs";
 import type { TerrainChangeEntry } from "./useTerrainChanges";
@@ -85,6 +87,16 @@ function FileRecord({ path, change }: { path: string; change?: TerrainChangeEntr
   </>;
 }
 
+function ModelFacts({ agent }: { agent: AgentConfig }) {
+  const observation = useAgentTelemetryStore(state =>
+    observedModelText(observedModelFor(agent, state.telemetry[agent.session_id])),
+  );
+  return <>
+    <dt>Observed model</dt><dd>{observation}</dd>
+    <dt>Saved model</dt><dd>{agent.model || "Provider default"}</dd>
+  </>;
+}
+
 export function GardenRecord({ target, agent, glyph, change, onOpenAgent, onOpenSkill, onOpenPath }: {
   target: GardenEntityRef;
   agent?: AgentConfig;
@@ -100,6 +112,6 @@ export function GardenRecord({ target, agent, glyph, change, onOpenAgent, onOpen
     {target.kind === "memory" && <MemoryRecord id={target.id} />}
     {target.kind === "skill" && <><p className="garden-record-title">{glyph?.label ?? target.id}</p><SkillRecord id={target.id} glyph={glyph} /><button onClick={() => onOpenSkill(target.id)}>Open in Library</button></>}
     {target.kind === "path" && <><FileRecord path={target.id} change={change} /><button onClick={() => onOpenPath(target.id)}>Open file</button></>}
-    {target.kind === "identity" && (agent ? <><p className="garden-record-title">{agent.session_name}</p><p>{agent.description || "No purpose recorded."}</p><dl className="garden-record-facts"><dt>Class</dt><dd>{agent.agent_class}</dd><dt>Provider</dt><dd>{agent.provider ?? "Default provider"}</dd><dt>Model</dt><dd>{agent.model ?? "Provider default"}</dd><dt>Workspace</dt><dd>{agent.git_worktree_folder ?? agent.folder}</dd></dl><details className="garden-record-disclosure"><summary>Instructions</summary><pre className="garden-record-text">{agent.append_system_prompt || "No additional system prompt configured."}</pre></details><button onClick={() => onOpenAgent(agent.session_id)}>Open agent session</button></> : <p>This agent is no longer in the current roster.</p>)}
+    {target.kind === "identity" && (agent ? <><p className="garden-record-title">{agent.session_name}</p><p>{agent.description || "No purpose recorded."}</p><dl className="garden-record-facts"><dt>Class</dt><dd>{agent.agent_class}</dd><dt>Provider</dt><dd>{agent.provider ?? "Default provider"}</dd><ModelFacts agent={agent} /><dt>Workspace</dt><dd>{agent.git_worktree_folder ?? agent.folder}</dd></dl><details className="garden-record-disclosure"><summary>Instructions</summary><pre className="garden-record-text">{agent.append_system_prompt || "No additional system prompt configured."}</pre></details><button onClick={() => onOpenAgent(agent.session_id)}>Open agent session</button></> : <p>This agent is no longer in the current roster.</p>)}
   </article>;
 }

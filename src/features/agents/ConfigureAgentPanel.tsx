@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AgentConfig, AgentClassDefinition, AgentModelSelectionUpdateResult, AgentTelemetry, ProviderReadiness, UserFacingProviderName } from "../../types";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { normalizeAgentConfig, reasoningEffortForConfig, requiresRestart, toPersistedAgentConfig, withProvider, withReasoningEffort } from "./configUtils";
+import { defaultProviderConfig, normalizeAgentConfig, reasoningEffortForConfig, requiresRestart, toPersistedAgentConfig, withReasoningEffort } from "./configUtils";
+import { observedModelFor, observedModelText } from "../../utils/observedModel";
 import { ProviderModelSelector } from "./ProviderModelSelector";
 import { AdvancedSettings } from '../../components/AdvancedSettings';
 import { useLibraryStore } from "../../store/useLibraryStore";
@@ -16,29 +17,24 @@ interface Props {
   onSaved: () => void;
 }
 
-export const ConfigureAgentPanel: React.FC<Props> = ({ 
-  agentId, 
-  agents, 
-  agentClasses, 
-  telemetry,
-  onSaved,
-}) => {
-  const [config, setConfig] = useState<AgentConfig | null>(null);
+export const ConfigureAgentPanel: React.FC<Props> = ({ agentId, agents, ...props }) => {
+  const agent = agents.find(item => item.session_id === agentId);
+  return agent ? <ConfigureAgentForm key={agentId} agent={agent} {...props} /> : null;
+};
+
+function ConfigureAgentForm({ agent, agentClasses, telemetry, onSaved }: Omit<Props, "agentId" | "agents"> & { agent: AgentConfig }) {
+  const agentId = agent.session_id;
+  // Keep only edits local so roster refreshes can still update runtime-owned fields.
+  const [edits, setEdits] = useState<Partial<AgentConfig>>({});
+  const saved = useMemo(() => normalizeAgentConfig(agent), [agent]);
+  const config = { ...saved, ...edits };
+  const observed = observedModelFor(agent, telemetry[agentId]);
   const [isSaving, setIsSaving] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [copiedLog, setCopiedLog] = useState(false);
   const [providerReadiness, setProviderReadiness] = useState<ProviderReadiness[] | null>(null);
   const [providerNote, setProviderNote] = useState<string | null>(null);
   const openLibraryAt = useLibraryStore((s) => s.openLibraryAt);
-
-  // Sync state when agentId or agents change
-  useEffect(() => {
-    const agent = agents.find(a => a.session_id === agentId);
-    if (agent) {
-      // Create a deep copy to avoid direct state mutation before save
-      setConfig(normalizeAgentConfig(JSON.parse(JSON.stringify(agent))));
-    }
-  }, [agentId, agents]);
 
   useEffect(() => {
     let cancelled = false;
@@ -61,12 +57,10 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
     [providerReadiness],
   );
 
-  if (!config) return null;
-
   const descriptionLength = config.description?.length ?? 0;
 
   const updateField = (field: keyof AgentConfig, value: AgentConfig[keyof AgentConfig]) => {
-    setConfig(prev => prev ? { ...prev, [field]: value } : null);
+    setEdits(prev => ({ ...prev, [field]: value }));
   };
 
   const currentProvider = isUserFacingProviderName(config.provider) ? config.provider : "";
@@ -78,14 +72,10 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!config) return;
     if (!selectedProviderAvailable) return;
 
-    const originalAgent = agents.find(a => a.session_id === agentId);
     const persistedConfig = toPersistedAgentConfig(config);
-    const needsRestart = originalAgent
-      ? requiresRestart(normalizeAgentConfig(originalAgent), persistedConfig)
-      : true;
+    const needsRestart = requiresRestart(saved, persistedConfig);
 
     setIsSaving(true);
     try {
@@ -109,6 +99,7 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
       } else if (result?.restart_required ?? needsRestart) {
         alert("Configuration updated! Please restart the agent for all changes (CLI parameters/arguments) to take effect.");
       }
+      setEdits(current => current === edits ? {} : current);
       onSaved();
     } catch (err) {
       console.error("Failed to update config", err);
@@ -186,7 +177,7 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
               value={currentProvider}
               onChange={(e) => {
                 const provider = e.target.value as UserFacingProviderName;
-                setConfig(prev => prev ? { ...prev, ...withProvider(prev, provider, { preserveCustomArgs: true }) } : null);
+                setEdits(prev => ({ ...prev, provider, provider_config: defaultProviderConfig(provider) }));
               }}
             >
               {providerOptions.map((option) => (
@@ -204,8 +195,12 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
               <p className="mt-1 text-[10px] text-wardian-warning">{providerNote}</p>
             )}
           </div>
+          <div className="text-xs text-muted-neutral [overflow-wrap:anywhere]">
+            <p className="font-bold">Model · {saved.provider}</p>
+            <p className="text-primary">{observedModelText(observed)}</p>
+            <p>Saved · {saved.model || "Provider default"}</p>
+          </div>
           <ProviderModelSelector
-            key={config.session_id}
             deferDiscovery={config.is_off}
             idPrefix="configure-agent"
             provider={config.provider}
@@ -214,9 +209,8 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
               reasoning_effort: reasoningEffortForConfig(config),
             }}
             onSelectionChange={(selection) => {
-              setConfig((current) => current
-                ? withReasoningEffort({ ...current, model: selection.model }, selection.reasoning_effort) as AgentConfig
-                : null);
+              const { provider_config } = withReasoningEffort(config, selection.reasoning_effort);
+              setEdits(prev => ({ ...prev, model: selection.model, provider_config }));
             }}
           />
           <div>
@@ -302,4 +296,4 @@ export const ConfigureAgentPanel: React.FC<Props> = ({
       </form>
     </div>
   );
-};
+}

@@ -5,7 +5,7 @@ import type { RemoteAgentSummary } from "../../types";
 import { formatAgentStatusLabel } from "../../utils/statusUtils";
 import { isUserFacingProviderName, providerDisplayName } from "../agents/providerOptions";
 import { remoteStatusClassFor } from "./remoteAgentStatus";
-import { remoteAgentToWatchlistAgent } from "./remoteWatchlistAdapter";
+import { remoteAgentToWatchlistAgent, remoteModelLabel } from "./remoteWatchlistAdapter";
 import { useRemoteStore } from "./useRemoteStore";
 
 const formatProviderName = (provider: string | null | undefined) => {
@@ -175,6 +175,9 @@ function RemoteWatchlistRow({
           <span className="block truncate text-[11px] text-muted-neutral">
             {formatProviderName(agent.provider)} / {agent.agent_class}
           </span>
+          {agent.observed_model && (
+            <span className="block truncate text-[11px] text-muted-neutral">{remoteModelLabel(agent)}</span>
+          )}
           {agent.latest_text && (
             <span className="mt-0.5 block truncate text-[11px] text-muted-neutral">{agent.latest_text}</span>
           )}

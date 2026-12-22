@@ -15,6 +15,7 @@ fn test_snapshot(status: &str) -> AgentSnapshot {
         conversation_logging: wardian_core::conversations::AgentConversationLoggingSetting::Default,
         capture_conversation: None,
         provider_generation: 0,
+        runtime_generation: None,
         process_id: Some(1234),
         query_count: Arc::new(Mutex::new(0)),
         init_timestamp: Arc::new(Mutex::new(None)),
@@ -92,6 +93,7 @@ fn test_snapshot_from_agent(
             .clone()
             .or(config.fresh_provider_session_id.clone()),
         provider_generation,
+        runtime_generation: agent.runtime_generation,
         process_id: agent.process_id,
         query_count: agent.query_count.clone(),
         init_timestamp: agent.init_timestamp.clone(),
@@ -392,6 +394,8 @@ async fn a_held_lifecycle_gate_defers_the_observation_instead_of_stalling_or_los
     let state = crate::state::AppState::new();
     let observation = processing_agent_that_staged_idle(&state, session_id).await;
     let mut metrics = vec![super::AgentTelemetry {
+        runtime_generation: None,
+        observed_model: None,
         session_id: session_id.to_string(),
         cpu_usage: 0.0,
         memory_mb: 0.0,
@@ -708,6 +712,8 @@ async fn terminal_status_intent_rejects_stale_idle_and_processing_snapshots() {
         super::set_snapshot_status(&snapshot, stale_status);
         let observation = snapshot.provider_status_observation(false);
         let mut metrics = vec![super::AgentTelemetry {
+            runtime_generation: None,
+            observed_model: None,
             session_id: session_id.to_string(),
             cpu_usage: 0.0,
             memory_mb: 0.0,
@@ -1162,6 +1168,8 @@ async fn replaced_codex_telemetry_snapshot_cannot_persist_idle_before_attachment
     super::set_snapshot_status(&old_snapshot, "Idle");
     let observation = old_snapshot.provider_status_observation(false);
     let mut metrics = vec![super::AgentTelemetry {
+        runtime_generation: None,
+        observed_model: None,
         session_id: session_id.to_string(),
         cpu_usage: 0.0,
         memory_mb: 0.0,

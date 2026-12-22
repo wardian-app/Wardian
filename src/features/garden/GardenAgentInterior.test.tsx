@@ -1,6 +1,8 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentConfig } from "../../types";
+import type { AgentConfig, AgentTelemetry } from "../../types";
+import { resetAgentTelemetryStore, useAgentTelemetryStore } from "../agents/useAgentTelemetryStore";
+import { GardenRecord } from "./GardenRecord";
 import { GardenAgentInterior, type GardenAgentInteriorProps } from "./GardenAgentInterior";
 import { useGardenAgentContents, type GardenMemoryRecord } from "./useGardenAgentContents";
 
@@ -82,6 +84,42 @@ describe("GardenAgentInterior", () => {
     vi.mocked(callbacks.onEnter).mockClear();
     fireEvent.keyDown(button, { key: "Enter" });
     expect(callbacks.onEnter).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates identity and record from matching model evidence without changing the saved model", () => {
+    const current = { ...agent, model: "saved", resume_session: "conversation" };
+    const callbacks = props();
+    const display = (item: AgentConfig) => <>
+      <GardenAgentInterior {...callbacks} agent={item} />
+      <GardenRecord target={{ kind: "identity", id: item.session_id }} agent={item}
+        onOpenAgent={callbacks.onOpenAgent} onOpenPath={vi.fn()} onOpenSkill={vi.fn()} />
+    </>;
+    const { rerender } = render(display(current));
+    const identity = within(screen.getByRole("region", { name: "Identity" }));
+    const record = within(screen.getByRole("article", { name: "identity record" }));
+    expect(identity.getByText("Saved · saved")).toBeVisible();
+    expect(record.getByText("Model not reported")).toBeVisible();
+    const metrics: AgentTelemetry = {
+      session_id: "a", current_status: "Idle", cpu_usage: 0, memory_mb: 0, uptime_seconds: 0,
+      query_count: 0, init_timestamp: null, log_path: null, runtime_generation: 3,
+      observed_model: { provider: "codex", provider_session_id: "conversation", model: "actual", source: "selected", generation: 3 },
+    };
+    const publish = (data: AgentTelemetry) => act(() => useAgentTelemetryStore.setState({ telemetry: { a: data } }));
+    publish(metrics);
+    expect(identity.getByText("Selected · actual")).toBeVisible();
+    expect(record.getByText("Selected · actual")).toBeVisible();
+    expect(record.getByText("saved")).toBeVisible();
+
+    for (const change of [{ provider: "pi" }, { resume_session: "different" }, { is_off: true }]) {
+      rerender(display({ ...current, ...change }));
+      expect(screen.queryAllByText(/actual/)).toHaveLength(0);
+    }
+    rerender(display(current));
+    publish({ ...metrics, runtime_generation: 4 });
+    expect(screen.queryAllByText(/actual/)).toHaveLength(0);
+    publish({ ...metrics, current_status: "Offline" });
+    expect(screen.queryAllByText(/actual/)).toHaveLength(0);
+    act(() => resetAgentTelemetryStore());
   });
 
   it("routes identity and skills with canonical refs", () => {
