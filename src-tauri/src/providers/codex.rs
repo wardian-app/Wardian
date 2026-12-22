@@ -116,6 +116,10 @@ impl CodexProvider {
         Some("Approval required".to_string())
     }
 
+    // Workspace trust is never a launch argument. Codex splits `-c` keys on every
+    // `.`, even inside quotes, so `projects."<path>"` fails for a dotted path.
+    // Each launch writes trust to its `CODEX_HOME/config.toml` instead.
+
     /// App-server owns execution policy; the attached TUI must not replace it.
     /// Reject launch forms whose semantics have not been verified for remote mode.
     pub(crate) fn shared_server_args(&self, config: &AgentConfig) -> Result<Vec<String>, String> {
@@ -179,11 +183,6 @@ impl CodexProvider {
         }
         if codex.search.unwrap_or(false) {
             set("web_search", "live");
-        }
-        if policy.trust_workspaces {
-            if let Some(project) = codex_trusted_project_override(&config.folder) {
-                args.extend(["-c".into(), project]);
-            }
         }
         Ok(args)
     }
@@ -337,13 +336,6 @@ impl CodexProvider {
             }
         }
 
-        if effective_policy.trust_workspaces {
-            if let Some(project_override) = codex_trusted_project_override(&config.folder) {
-                args.push("-c".into());
-                args.push(project_override);
-            }
-        }
-
         // `danger-full-access` plus `never` already grants a headless worker
         // unrestricted tool access. On Windows, passing those two flags alone
         // still lets Codex initialize its configured `unelevated` sandbox,
@@ -458,35 +450,6 @@ fn toml_basic_string(value: &str) -> String {
         }
     }
     format!("\"{escaped}\"")
-}
-
-fn toml_basic_string_key(value: &str) -> String {
-    let mut escaped = String::new();
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-fn codex_trusted_project_override(folder: &str) -> Option<String> {
-    let trimmed = folder.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let project_key = crate::utils::fs::codex_trusted_project_key(std::path::Path::new(trimmed));
-    Some(format!(
-        r#"projects."{}".trust_level="trusted""#,
-        toml_basic_string_key(&project_key)
-    ))
 }
 
 pub(crate) fn effective_codex_runtime_policy(
@@ -1082,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_args_can_mark_launch_workspace_trusted_for_codex() {
+    fn no_launch_form_passes_workspace_trust_as_a_config_override() {
         let p = make_provider();
         let config = AgentConfig {
             provider: "codex".into(),
@@ -1094,35 +1057,19 @@ mod tests {
             ..Default::default()
         };
 
-        let args = p.spawn_args_with_runtime_policy(&config, false, &policy);
-
-        assert!(args.windows(2).any(|pair| {
-            pair[0] == "-c"
-                && pair[1]
-                    == r#"projects."D:\\Development\\Wardian.wt\\wardian-3".trust_level="trusted""#
-        }));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn spawn_args_trust_workspace_uses_windows_native_path_key() {
-        let p = make_provider();
-        let config = AgentConfig {
-            provider: "codex".into(),
-            folder: "C:/workspace/resttrace".into(),
-            ..Default::default()
-        };
-        let policy = CodexRuntimePolicy {
-            trust_workspaces: true,
-            ..Default::default()
-        };
-
-        let args = p.spawn_args_with_runtime_policy(&config, true, &policy);
-
-        assert!(args.windows(2).any(|pair| {
-            pair[0] == "-c"
-                && pair[1] == r#"projects."C:\\workspace\\resttrace".trust_level="trusted""#
-        }));
+        let mut headless = Vec::new();
+        p.append_headless_global_args_with_policy(&mut headless, &config, &policy);
+        for args in [
+            p.spawn_args_with_runtime_policy(&config, false, &policy),
+            p.spawn_args_with_runtime_policy(&config, true, &policy),
+            p.shared_server_args_with_policy(&config, &policy).unwrap(),
+            headless,
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg.contains("projects")),
+                "Codex splits -c keys on dots inside quotes: {args:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1150,6 +1097,12 @@ mod tests {
             )),
             r"C:\workspace\resttrace"
         );
+        assert_eq!(
+            crate::utils::fs::codex_trusted_project_key(std::path::Path::new(
+                "C:/workspace/resttrace"
+            )),
+            r"C:\workspace\resttrace"
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -1161,20 +1114,6 @@ mod tests {
             )),
             r"\\server\share\resttrace"
         );
-    }
-
-    #[test]
-    fn spawn_args_do_not_trust_workspace_by_default() {
-        let p = make_provider();
-        let config = AgentConfig {
-            provider: "codex".into(),
-            folder: r#"D:\Development\Wardian.wt\wardian-3"#.into(),
-            ..Default::default()
-        };
-
-        let args = p.get_spawn_args(&config, false);
-
-        assert!(!args.iter().any(|arg| arg.contains("trust_level")));
     }
 
     #[test]

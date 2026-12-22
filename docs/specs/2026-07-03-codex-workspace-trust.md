@@ -31,21 +31,16 @@ Codex home config:
 trust_level = "trusted"
 ```
 
-Wardian also passes the same Codex config override during launch as a secondary
-path:
+Every Codex launch uses a home that Wardian writes: the per-agent home, or the
+private home of the one-time session bootstrap. The config entry is the only
+trust mechanism.
 
-```bash
-codex -c 'projects."<absolute-agent-workspace-path>".trust_level="trusted"'
-```
+**Amended 2026-12-22:** Wardian originally also passed
+`-c 'projects."<path>".trust_level="trusted"'` as a secondary path. Codex 0.175
+and later split `-c` keys on every `.`, even inside quotes, so Codex exited at
+startup for any workspace path that contained a dot. That override is removed.
 
-PowerShell:
-
-```powershell
-codex -c 'projects."<absolute-agent-workspace-path>".trust_level="trusted"'
-```
-
-Wardian generates the override for the agent's configured workspace folder and
-escapes the path as a TOML quoted key. On Windows, Wardian emits the key in the
+On Windows, Wardian writes the key in the
 native canonical path form used by Codex's trust lookup: backslash-separated
 drive or UNC path text instead of Wardian's stored cross-platform
 forward-slash path text. Wardian updates only the projected per-agent
