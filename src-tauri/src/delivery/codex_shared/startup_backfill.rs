@@ -5,8 +5,6 @@ use super::{
     MAX_BACKFILL_EXTENSION,
 };
 use crate::utils::codex_home::acquire_preparation;
-#[cfg(test)]
-use crate::utils::codex_home::preparation_turn;
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -80,12 +78,6 @@ pub(super) fn cold_home_with_turn(
         projected: projected.to_path_buf(),
         turn,
     })
-}
-
-#[cfg(test)]
-fn cold_home(wardian_home: &Path, agent_id: &str, projected: &Path) -> Option<BackfillHome> {
-    let turn = preparation_turn(wardian_home, agent_id).ok()?;
-    cold_home_with_turn(wardian_home, agent_id, projected, turn)
 }
 
 enum BackfillRow {
@@ -322,6 +314,12 @@ fn private_file(path: &Path) -> Option<(File, DatabaseIdentity)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::codex_home::preparation_turn;
+
+    fn cold_home(wardian_home: &Path, agent_id: &str, projected: &Path) -> Option<BackfillHome> {
+        let turn = preparation_turn(wardian_home, agent_id).ok()?;
+        cold_home_with_turn(wardian_home, agent_id, projected, turn)
+    }
 
     fn fixture_checkpoint(cursor: &str) -> Option<Checkpoint> {
         Some(Checkpoint {
