@@ -98,6 +98,25 @@ function renderPersistenceView(onSurfaceStateChange: ComponentProps<typeof Garde
 }
 
 describe("GardenView", () => {
+  it("keeps local selection and camera as the full roster crosses the overview threshold", () => {
+    const agents = Array.from({ length: 97 }, (_, i) =>
+      ({ session_id: `a${i + 1}`, session_name: `Sprout ${i}`, folder: "/example" } as AgentConfig));
+    const garden = (count: number) => <GardenView filteredAgents={agents.slice(0, 1)}
+      allAgents={agents.slice(0, count)} telemetry={{}} teams={[]} activeList={null} interactions={{}}
+      selectedAgentIds={new Set()} offAgentIds={new Set()} onSelectionChange={vi.fn()} />;
+    const view = render(garden(95));
+    const canvas = screen.getByTestId("garden-canvas");
+    act(() => screen.getByRole("button", { name: "Move Camera" }).click());
+    act(() => screen.getByRole("button", { name: "Select Agent" }).click());
+    const camera = canvas.getAttribute("data-camera");
+    for (const count of [96, 97, 96, 95]) {
+      view.rerender(garden(count));
+      expect(screen.getByTestId("garden-canvas")).toBe(canvas);
+      expect(canvas).toHaveAttribute("data-selected-key", "agent:a1");
+      expect(canvas).toHaveAttribute("data-camera", camera);
+    }
+  });
+
   it("persists only the final camera after 250ms without another camera update", () => {
     vi.useFakeTimers();
     const persist = vi.fn();

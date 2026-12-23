@@ -3,6 +3,7 @@ import { Activity, ArrowLeft, ArrowUpRight, CircleAlert, GitBranch, Maximize, Me
 import type { AgentTeam } from "../../layout/watchlist/types";
 import { buildAtlas, type Atlas, type AtlasAgent, type AtlasMemory, type Layer, type Member, type Plot } from "./atlasLayout";
 import { levelAt, paintAtlas, type Mark } from "./atlasPaint";
+import { landmarkCandidates, placeLandmarks } from "./atlasLandmarks";
 import { gardenAgentStatusColor } from "./gardenStatus";
 import { useAtlasCamera } from "./useAtlasCamera";
 import { useAtlasSignals } from "./useAtlasSignals";
@@ -91,6 +92,8 @@ export function GardenAtlas({ agents, visible, teams, memory, cells, remote = fa
   };
   const map = useAtlasCamera(atlas.bounds, memory, activate);
   const { camera, size, canvas, marks } = map;
+  const candidates = useMemo(() => landmarkCandidates(atlas, layer), [atlas, layer]);
+  const pins = camera && placeLandmarks(candidates, camera, size);
   useEffect(() => {
     if (!reveal || memory.revealSequence === reveal.sequence || !size.width) return;
     const member = atlas.members.get(reveal.agent_id);
@@ -194,6 +197,22 @@ export function GardenAtlas({ agents, visible, teams, memory, cells, remote = fa
         data-garden-fit={camera && [map.fit.position.x, map.fit.position.y, map.fit.scale].join(",")}
         data-camera={camera && [camera.position.x, camera.position.y, camera.scale].join(",")}
         {...map.handlers} />
+      {pins?.map(({ plot: target, left, top, width, x, above }) => {
+        const alerts = target.counts.Attention;
+        const name = target.members[0].district;
+        const label = `${target.label} · ${target.members.length} agents · ${alerts} alerts`;
+        return <button key={target.id} type="button" className="atlas-landmark"
+          title={label} aria-label={`Zoom to ${label}`} style={{ transform: `translate(${left}px, ${top}px)`, width }}
+          onPointerDown={event => map.handlers.onPointerDown(event, () => visit(target))}
+          onClick={event => { if (!event.detail) visit(target); }}>
+          <span><strong>{name}</strong>{target.label.slice(name.length)}
+            {alerts > 0 && <b style={{ color: gardenAgentStatusColor(target.statuses.has("Error") ? "Error" : "Action Required") }}>
+              <CircleAlert />{alerts}
+            </b>}
+          </span>
+          <i style={{ left: x - left, top: above ? "100%" : undefined, bottom: above ? undefined : "100%" }} />
+        </button>;
+      })}
       {!members.length && <p className="atlas-empty">No agents in this view</p>}
       {current && !directory && <div className="atlas-inspector" role="region" aria-label="Selected agent">
         <div>

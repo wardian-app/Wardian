@@ -134,7 +134,10 @@ export function GardenView(props: GardenViewProps) {
     status: deriveEffectiveStatus("", undefined, telemetry[agent.session_id]?.current_status,
       offAgentIds.has(agent.session_id) || agent.is_off),
   })), [allAgents, telemetry, offAgentIds]);
-  useEffect(() => { if (large) setOverview(value => value ?? true); }, [large]);
+  // Choose once, when a roster first opens. Churn must not remount the map.
+  useEffect(() => {
+    if (allAgents.length && props.rendererActive !== false) setOverview(value => value ?? large);
+  }, [large, allAgents.length, props.rendererActive]);
   const scoped = useMemo(() => local ? filteredAgents.filter(agent => local.ids.has(agent.session_id)) : filteredAgents,
     [local, filteredAgents]);
   const reveal = props.revealAgentRequest;

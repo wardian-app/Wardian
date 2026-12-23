@@ -92,6 +92,44 @@
 .atlas-locator span { position: absolute; border: 1px solid var(--color-wardian-accent); min-width: 4px; min-height: 4px; }
 .atlas-map canvas { display: block; width: 100%; height: 100%; position: absolute; inset: 0; touch-action: none; cursor: grab; }
 .atlas-map canvas:active { cursor: grabbing; }
+.garden-atlas .atlas-map .atlas-landmark {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 44px;
+  padding: 0;
+  background: transparent;
+  touch-action: none;
+  user-select: none;
+}
+.atlas-map .atlas-landmark span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--atlas-line);
+  border-radius: 16px;
+  background: var(--atlas-paper);
+  box-shadow: var(--shadow-wardian-card);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.atlas-map .atlas-landmark:hover span { border-color: var(--color-wardian-accent); }
+.atlas-landmark strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.atlas-landmark b { display: flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.atlas-map .atlas-landmark svg { width: 13px; height: 13px; }
+.atlas-map .atlas-landmark i {
+  position: absolute;
+  margin-left: -2px;
+  margin-block: -5px;
+  height: 18px;
+  width: 3px;
+  background: var(--color-wardian-accent);
+  border-radius: 2px;
+  pointer-events: none;
+}
 .atlas-stage :is(.atlas-directory, .atlas-inspector) {
   position: absolute;
   width: min(314px, 100% - 24px);

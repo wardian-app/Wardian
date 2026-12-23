@@ -840,6 +840,7 @@ describe("RemoteMobileApp", () => {
     expect(screen.queryByLabelText("Prompt")).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Garden" }));
+    await act(async () => { await import("./RemoteGardenView"); });
     expect(await screen.findByRole("region", { name: "Garden map" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Garden" })).toBeVisible();
   });

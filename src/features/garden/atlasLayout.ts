@@ -9,6 +9,10 @@ import { basename } from "./terrain";
 // Switch on by default at two full plots. The overview remains available below this.
 export const ATLAS_THRESHOLD = 96;
 export const PITCH = 840;
+export const SECTOR_SCALE = 22 / PITCH;
+export const SECTOR_PITCH = 5 * PITCH;
+export const LABEL_PITCH = 78;
+export const sectorAxis = (value: number) => Math.round(value / SECTOR_PITCH) * SECTOR_PITCH;
 export const GROUP_SCALE = .26;
 export const PERSON_SCALE = .68;
 const GROUP_SIZE = 12;
@@ -180,10 +184,10 @@ export function buildAtlas(agents: readonly AtlasAgent[], teams: readonly AgentT
         Communication: contacts.size > 0, Changes: count > 0 },
     };
     members.set(agent.id, member);
-    const sx = Math.round(plot.x / (PITCH * 5));
-    const sy = Math.round(plot.y / (PITCH * 5));
+    const sx = sectorAxis(plot.x);
+    const sy = sectorAxis(plot.y);
     const sectorKey = `${sx},${sy}`;
-    const sector = sectors.get(sectorKey) ?? summary(sx * PITCH * 5, sy * PITCH * 5);
+    const sector = sectors.get(sectorKey) ?? summary(sx, sy);
     sectors.set(sectorKey, sector);
     for (const level of [group, plot, sector, total]) add(level, member);
   }
