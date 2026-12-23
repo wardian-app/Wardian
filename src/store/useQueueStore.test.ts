@@ -10,6 +10,9 @@ const mockInvoke = vi.mocked(invoke);
 function resetStore() {
   useQueueStore.setState({
     items: [],
+    inboxNotificationsTruncated: false,
+    inboxNotificationsNextOffset: null,
+    loadingMoreInboxNotifications: false,
     _agentBuffers: {},
     _automationLastOutput: {},
     _readNotificationIds: [],
@@ -671,6 +674,41 @@ describe("useQueueStore - persistence", () => {
     });
   });
 
+  it("keeps verified saved members outside the recent terminal page and persists only triage state", async () => {
+    const savedAt = Date.now() - 60_000;
+    const saved = ["older-a", "older-b"].map((runId, index) => ({
+      id: runId,
+      type: "automation_completed",
+      automation_id: "sample-report",
+      automation_run_id: runId,
+      timestamp: savedAt,
+      status: "failed",
+      read: index === 0,
+      restart_recovery: { version: 1, decision_id: "sample-pass", event_id: runId, event_seq: 4 },
+    }));
+    const recent = Array.from({ length: 200 }, (_, index) => ({
+      automation_id: "sample-report",
+      run_instance_id: `newer-${index}`,
+      automation_name: "Sample report",
+      updated_at: new Date().toISOString(),
+      status: "completed",
+    }));
+    mockInvoke.mockImplementation((command) => {
+      if (command === "load_queue_items") return Promise.resolve(saved);
+      if (command === "list_automation_inbox_terminal_runs") return Promise.resolve(recent);
+      return Promise.resolve([]);
+    });
+
+    await useQueueStore.getState().loadItems();
+
+    expect(useQueueStore.getState().items.slice(200)).toEqual(saved);
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("save_queue_items", {
+        items: expect.arrayContaining(saved.map(({ restart_recovery: _evidence, ...item }) => item)),
+      });
+    });
+  });
+
   it("keeps a persisted automation completion instead of duplicating its durable run", async () => {
     const persisted = {
       id: "existing-automation-item",
@@ -848,6 +886,78 @@ describe("useQueueStore - persistence", () => {
       expect.objectContaining({ inbox_notification_id: "notice-2", read: false }),
     ]));
   });
+
+  it.each(["a newer first page", "a successful approval"])(
+    "discards an older notification page superseded by %s",
+    async (change) => {
+      const approval = {
+        id: "older-approval",
+        kind: "approval",
+        sender_session_id: "example-agent",
+        status: "awaiting_reply",
+        title: "Review sample report",
+        body: "Publish the sample report?",
+        choices: ["Approve", "Reject"],
+        created_at: "2026-01-01T00:00:00Z",
+      };
+      const staleFirstPage = notificationPage([approval], 200);
+      let releaseHistory!: () => void;
+      const history = new Promise<typeof staleFirstPage>((resolve) => {
+        releaseHistory = () => resolve(notificationPage([approval]));
+      });
+      let releaseFirstPage!: () => void;
+      const firstPage = new Promise<typeof staleFirstPage>((resolve) => {
+        releaseFirstPage = () => resolve(staleFirstPage);
+      });
+      let resolved = false;
+      let holdFirstPage = false;
+      let firstPageStarted = false;
+      mockInvoke.mockImplementation(async (command, args) => {
+        if (command === "resolve_inbox_notification") {
+          resolved = true;
+          holdFirstPage = false;
+        }
+        if (command === "list_inbox_notifications") {
+          if (args && "offset" in args) return history;
+          if (holdFirstPage) {
+            firstPageStarted = true;
+            return firstPage;
+          }
+          return resolved ? notificationPage([], 200) : staleFirstPage;
+        }
+        return [];
+      });
+      const store = useQueueStore.getState();
+      await store.loadItems();
+      const pending = useQueueStore.getState().items[0];
+      expect(pending).toEqual(expect.objectContaining({ notification_status: "awaiting_reply" }));
+      const continuation = store.loadMoreInboxNotifications();
+      if (change === "a successful approval") {
+        holdFirstPage = true;
+        const refresh = store.loadItems();
+        await vi.waitFor(() => expect(firstPageStarted).toBe(true));
+        const decision = store.resolveApprovalRequest(pending, "Approve");
+        await vi.waitFor(() => {
+          expect(useQueueStore.getState().items[0]).toEqual(expect.objectContaining({
+            notification_status: "completed", approval_decision: "Approve", read: true,
+          }));
+        });
+        releaseFirstPage();
+        await Promise.all([refresh, decision]);
+      } else {
+        resolved = true;
+        await store.loadItems();
+      }
+      expect(useQueueStore.getState().items).toHaveLength(0);
+      releaseHistory();
+      await continuation;
+      expect(useQueueStore.getState()).toMatchObject({
+        items: [],
+        inboxNotificationsNextOffset: 200,
+        loadingMoreInboxNotifications: false,
+      });
+    },
+  );
 
   it("does not reload persisted automation approval projections as legacy cards", async () => {
     mockInvoke.mockImplementation((command) => {

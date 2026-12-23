@@ -3,9 +3,9 @@ import path from "node:path";
 import { openSurface } from "../fixtures/workbench";
 import { makeWorkbenchDocument } from "../fixtures/workbenchIpcMock";
 
-async function installQueueV2IpcMock(page: Page) {
+async function installQueueV2IpcMock(page: Page, fixture?: { terminalRuns: Array<Record<string, unknown>> }) {
   const workbenchDocument = makeWorkbenchDocument();
-  await page.addInitScript((workbenchDocument) => {
+  await page.addInitScript(({ workbenchDocument, fixture }) => {
     type QueueItem = {
       id: string;
       type: "action_needed" | "agent_completed" | "automation_completed";
@@ -30,7 +30,7 @@ async function installQueueV2IpcMock(page: Page) {
     };
 
     const now = Date.now();
-    const useQueueBacklog = (window as Window & { __WARDIAN_E2E_QUEUE_BACKLOG__?: boolean })
+    const useQueueBacklog = fixture !== undefined || (window as Window & { __WARDIAN_E2E_QUEUE_BACKLOG__?: boolean })
       .__WARDIAN_E2E_QUEUE_BACKLOG__ === true;
     const useStructuredQuestion = (window as Window & { __WARDIAN_E2E_QUEUE_STRUCTURED_QUESTION__?: boolean })
       .__WARDIAN_E2E_QUEUE_STRUCTURED_QUESTION__ === true;
@@ -72,13 +72,13 @@ async function installQueueV2IpcMock(page: Page) {
     ];
     let queuePreferences = {};
     let automationApprovals: Array<Record<string, unknown>> = [];
-    const automationTerminalRuns: Array<Record<string, unknown>> = Array.isArray(
+    const automationTerminalRuns: Array<Record<string, unknown>> = fixture?.terminalRuns ?? (Array.isArray(
       (window as Window & { __WARDIAN_E2E_AUTOMATION_TERMINAL_RUNS__?: unknown })
         .__WARDIAN_E2E_AUTOMATION_TERMINAL_RUNS__,
     )
       ? (window as Window & { __WARDIAN_E2E_AUTOMATION_TERMINAL_RUNS__: Array<Record<string, unknown>> })
         .__WARDIAN_E2E_AUTOMATION_TERMINAL_RUNS__
-      : [];
+      : []);
     const submittedPrompts: Array<{ sessionId: string; prompt: string }> = [];
     let callbackId = 1;
     const callbacks = new Map<number, unknown>();
@@ -102,7 +102,7 @@ async function installQueueV2IpcMock(page: Page) {
         automation_name: payload.automation_name,
         automation_agent: payload.automation_agent,
         prompt: "Approve the release automation?",
-        created_at: new Date().toISOString(),
+        created_at: typeof payload.updated_at === "string" ? payload.updated_at : new Date().toISOString(),
       }] : [];
       const handlerId = eventHandlers.get("automation-inbox-updated");
       const handler = handlerId === undefined
@@ -240,7 +240,7 @@ async function installQueueV2IpcMock(page: Page) {
         return null;
       },
     };
-  }, workbenchDocument);
+  }, { workbenchDocument, fixture });
 }
 
 test.describe("Inbox", () => {
@@ -348,6 +348,9 @@ test.describe("Inbox", () => {
   });
 
   test("projects automation approval and completion events into Inbox", async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as Window & { __WARDIAN_E2E_QUEUE_BACKLOG__?: boolean }).__WARDIAN_E2E_QUEUE_BACKLOG__ = true;
+    });
     await installQueueV2IpcMock(page);
     await page.goto("/", { waitUntil: "domcontentloaded" });
     await page.locator('[data-testid="app-shell"]').waitFor({ timeout: 15_000 });
@@ -359,6 +362,7 @@ test.describe("Inbox", () => {
         run_instance_id: "run-42",
         automation_name: "Release approval",
         status: "awaiting_approval",
+        updated_at: new Date(Date.now() - 60_000).toISOString(),
       });
     });
     await expect(page.getByText("Release approval", { exact: true })).toBeVisible();
@@ -425,6 +429,44 @@ test.describe("Inbox", () => {
       await page.locator('[data-testid="surface-panel"][data-surface-type="inbox"]')
         .screenshot({ path: path.join(screenshots, "desktop-inbox.png"), animations: "disabled" });
     }
+  });
+
+  test("desktop Inbox groups restart evidence after search and keeps identical unrelated failures separate", async ({ page }) => {
+    const now = Date.now();
+    await page.clock.setFixedTime(now);
+    const runs = ["North", "South", "Other"].map((name, index) => ({
+      automation_id: "sample-report", run_instance_id: `run-${name.toLowerCase()}`,
+      automation_name: `Sample ${name}`, status: "failed",
+      updated_at: new Date(now - (6 + index * 3) * 60_000).toISOString(),
+      error: "automation run interrupted by application restart",
+      restart_recovery: index < 2 ? { version: 1, decision_id: "restart-1", event_id: `event-${index}`, event_seq: 7 } : undefined,
+    }));
+    await installQueueV2IpcMock(page, { terminalRuns: runs });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await openSurface(page, "inbox");
+    const search = page.getByRole("searchbox", { name: "Search Inbox" });
+    await search.fill("Sample");
+    const inbox = page.getByTestId("inbox-scroll-region");
+    const group = inbox.locator("summary").filter({ hasText: "Marked failed by the same restart recovery" });
+    await expect(group).toContainText("2 affected runs · Needs review · Oldest 9m ago");
+    await expect(inbox.getByText("Sample Other", { exact: true })).toBeVisible();
+    await expect(inbox.getByText("Sample South", { exact: true })).toBeHidden();
+    await group.click();
+    await expect(inbox.getByText("Sample South", { exact: true })).toBeVisible();
+    await inbox.getByText("Run evidence", { exact: true }).first().click();
+    const evidence = inbox.locator("details[open] > dl");
+    await expect(evidence.getByText("run-north", { exact: true })).toBeVisible();
+    await expect(evidence.getByText("7", { exact: true })).toBeVisible();
+
+    const screenshots = process.env.WARDIAN_RESTART_RECOVERY_SCREENSHOTS;
+    if (screenshots) {
+      await page.locator('[data-testid="surface-panel"][data-surface-type="inbox"]')
+        .screenshot({ path: path.join(screenshots, "desktop-restart-recovery.png"), animations: "disabled" });
+    }
+    await search.fill("Sample North");
+    await expect(group).toHaveCount(0);
+    await expect(inbox.getByText("Sample North", { exact: true })).toBeVisible();
+    await expect(inbox.getByText("Sample South", { exact: true })).toHaveCount(0);
   });
 
   test("loads older desktop Inbox history when the user scrolls to the end", async ({ page }) => {

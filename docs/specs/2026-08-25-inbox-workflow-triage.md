@@ -32,6 +32,27 @@ flight can also replace a local read mutation with an older unread snapshot.
    from bulk triage.
 5. Remote Inbox projection ignores local workflow triage markers.
 
+## Restart recovery evidence
+
+One startup recovery pass can commit a versioned decision for two or more
+failures it just wrote. Each member must be a validated Running run with its
+immutable snapshot and a settled node boundary. Unresolved message deliveries,
+worker attempts and unavailable worker evidence leave the failure individual.
+Startup keeps its existing recovery outcomes and never enrolls a terminal event
+it replayed. The decision records which failures the recovery pass wrote. The
+underlying reason for each interruption remains unknown.
+
+Each candidate terminal log event carries a provisional link with a unique event
+ID. The writer commits the decision only after its member events and checkpoints
+are written. The Inbox reader checks the version, decision ID, blueprint ID,
+run ID, sequence and event ID against the committed decision. Missing evidence
+leaves the individual failure intact. Saved read and dismiss state remains tied to
+each item and cannot establish group membership.
+
+Desktop and Remote group only the members in their current filtered window.
+Clients receive individual verified membership records. The global roster and
+count stay on disk. Each member retains its own evidence and controls.
+
 ## Verification
 
 The store regression tests cover read persistence, clear-and-reload behavior,

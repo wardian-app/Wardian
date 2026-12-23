@@ -10,6 +10,7 @@ pub mod executor;
 pub mod graph;
 pub mod interpolate;
 pub mod message_artifact;
+pub mod restart_recovery;
 pub mod state;
 pub mod store;
 

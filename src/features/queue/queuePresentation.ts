@@ -39,18 +39,27 @@ export const QUEUE_TONE_CLASSES: Record<QueueItemTone, QueueToneClasses> = {
 
 /** Event wording belongs to Inbox, not to the underlying agent/automation status. */
 export function queueItemLabel(item: QueueItem): string {
-  if (item.type === "action_needed") return "Action required";
+  if (item.type === "action_needed") {
+    if (item.provider_choice_pending) return "Delivery needs checking";
+    if (item.provider_choice_sent) return "Response recorded";
+    return "Action required";
+  }
   if (item.type === "agent_completed") return "Agent task completed";
   if (item.type === "agent_turn_ended") return "Claude turn ended";
   if (item.type === "agent_update") return "Important update";
   if (item.type === "approval_request") {
-    return item.notification_status === "expired" ? "Approval expired" : "Approval requested";
+    if (item.notification_status === "expired") return "Approval expired";
+    if (item.notification_status === "completed") return "Decision recorded";
+    return "Approval requested";
   }
   return item.status === "failed" ? "Automation failed" : "Automation completed";
 }
 
 /** Maps Inbox presentation to event outcome; violet is reserved for actual Headless agents. */
 export function queueItemTone(item: QueueItem): QueueItemTone {
+  if (item.type === "action_needed" && item.provider_choice_sent && item.read && !item.provider_choice_pending) return "neutral";
+  if (item.type === "approval_request"
+    && (item.notification_status === "expired" || item.notification_status === "completed")) return "neutral";
   if (item.type === "action_needed" || item.type === "approval_request") return "warning";
   if (item.type === "automation_completed" && item.status === "failed") return "error";
   if (item.type === "agent_update") return "processing";

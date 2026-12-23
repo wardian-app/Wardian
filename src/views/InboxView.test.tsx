@@ -1,10 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { InboxView } from "./InboxView";
 import { useQueueStore } from "../store/useQueueStore";
 import { normalizeQueuePreferences } from "../features/queue/queueFilters";
 import { publishAgentNames, useAgentNameStore } from "../features/agents/useAgentNameStore";
+import type { QueueItem } from "../types";
 
 vi.mocked(invoke).mockResolvedValue([]);
 
@@ -67,7 +68,7 @@ describe("InboxView", () => {
 
     render(<InboxView />);
 
-    expect(screen.getByRole("status")).toHaveTextContent("200 newest Inbox notifications");
+    expect(screen.getByRole("status")).toHaveTextContent("Inbox history loads 200 notifications per page.");
   });
 
   it("offers one more bounded notification page", async () => {
@@ -631,6 +632,37 @@ describe("InboxView", () => {
     expect(screen.queryByRole("button", { name: /clear item/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Release gate"));
     expect(useQueueStore.getState().items[0].read).toBe(false);
+  });
+
+  it("surfaces pending decisions above a large history and resolves only the chosen request", async () => {
+    const history: QueueItem[] = Array.from({ length: 2_000 }, (_, index) => ({
+      id: `update-${index}`, type: "agent_update", timestamp: 500 - index,
+      read: false, notification_title: `Fleet update ${index}`,
+    }));
+    const approval = (id: string, status: QueueItem["notification_status"]): QueueItem => ({
+      id, type: "approval_request", timestamp: 10, read: true,
+      inbox_notification_id: id, notification_title: id, notification_status: status,
+      approval_choices: ["Approve", "Reject"],
+    });
+    useQueueStore.setState({
+      items: [...history, approval("Pending decision A", "awaiting_reply"), approval("Pending decision B", "awaiting_reply"),
+        approval("Expired decision", "expired")],
+      preferences: normalizeQueuePreferences({ unread_only: true }),
+    });
+    const resolveApprovalRequest = vi.spyOn(useQueueStore.getState(), "resolveApprovalRequest").mockResolvedValue(undefined);
+    try {
+      render(<InboxView />);
+      const choices = screen.getAllByLabelText("Approval choices");
+      expect(choices).toHaveLength(2);
+      expect(screen.queryByText("Expired decision")).not.toBeInTheDocument();
+      expect(screen.queryByText("Fleet update 18")).not.toBeInTheDocument();
+      fireEvent.click(within(choices[0]).getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(resolveApprovalRequest).toHaveBeenCalledTimes(1));
+      expect(resolveApprovalRequest).toHaveBeenCalledWith(expect.objectContaining({ id: "Pending decision A" }), "Approve");
+      expect(within(choices[1]).getByRole("button", { name: "Approve" })).toBeEnabled();
+    } finally {
+      resolveApprovalRequest.mockRestore();
+    }
   });
 
   it("resolves automation approval projections from the Inbox", async () => {

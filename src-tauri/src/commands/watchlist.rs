@@ -733,18 +733,37 @@ pub async fn save_agent_interactions(
 
 #[tauri::command]
 pub async fn load_queue_items(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let _queue_guard = state.queue_io_lock.lock().await;
-    let items = crate::utils::queue::load_items()
-        .into_iter()
-        .filter(|item| {
-            !matches!(
-                item["type"].as_str(),
-                Some("agent_completed" | "agent_turn_ended")
-            ) || item["dismissed"].as_bool() != Some(true)
-        })
-        .collect::<Vec<_>>();
-    *state.queue_loaded_snapshot.lock().await = Some(items.clone());
-    Ok(serde_json::json!(items))
+    load_queue_items_for_state(&state).await
+}
+
+pub(crate) async fn load_queue_items_for_state(
+    state: &AppState,
+) -> Result<serde_json::Value, String> {
+    let items = {
+        let _queue_guard = state.queue_io_lock.lock().await;
+        let items = crate::utils::queue::load_items()
+            .into_iter()
+            .filter(|item| {
+                !matches!(
+                    item["type"].as_str(),
+                    Some("agent_completed" | "agent_turn_ended")
+                ) || item["dismissed"].as_bool() != Some(true)
+            })
+            .collect::<Vec<_>>();
+        *state.queue_loaded_snapshot.lock().await = Some(items.clone());
+        items
+    };
+    tokio::task::spawn_blocking(move || {
+        let cutoff = chrono::Utc::now().timestamp_millis() - crate::utils::queue::QUEUE_MAX_AGE_MS;
+        let mut recovery = wardian_core::engine::restart_recovery::RecoveryReader::default();
+        let visible = items
+            .into_iter()
+            .map(|item| crate::utils::queue::project_saved_recovery(item, cutoff, &mut recovery))
+            .collect::<Vec<_>>();
+        serde_json::Value::Array(visible)
+    })
+    .await
+    .map_err(|error| format!("queue projection task failed: {error}"))
 }
 
 #[tauri::command]

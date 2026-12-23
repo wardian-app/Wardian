@@ -4,6 +4,7 @@ use crate::remote::models::{
     RemoteTerminalSnapshot, RemoteWatchlistResponse,
 };
 use crate::state::AppState;
+use crate::utils::queue::{without_saved_recovery_evidence, QUEUE_MAX_AGE_MS};
 use crate::utils::strip_ansi_controls;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use wardian_core::control::{
     ControlRequest, InboxListResponse, InboxNotificationKind, InteractionStatus, MessageInputMode,
 };
+use wardian_core::engine::restart_recovery::RecoveryReader;
 use wardian_core::models::AgentConfig;
 
 const REMOTE_AUTOMATION_MONITOR_PAGE_SIZE: usize = 25;
@@ -538,13 +540,18 @@ fn project_remote_failure(raw_failure: Option<String>, summary: &str) -> Option<
 /// Builds the fast, durable portion of the Inbox projection. Live automation
 /// run reconciliation is refreshed separately so a filesystem-heavy run
 /// history cannot make the remote compatibility endpoint time out.
-pub async fn remote_queue_items(state: &AppState) -> Vec<serde_json::Value> {
-    let mut items = remote_durable_queue_items(state).await;
+pub async fn remote_queue_items(state: &AppState) -> Result<Vec<serde_json::Value>, String> {
+    let mut items = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        remote_durable_queue_items(state),
+    )
+    .await
+    .map_err(|_| "remote_inbox_notifications_unavailable".to_string())??;
     if let Some(runtime_items) = state.remote_inbox_runtime_items() {
-        items.extend(runtime_items);
+        merge_runtime_inbox_items(&mut items, runtime_items);
     }
     sort_remote_queue_items(&mut items);
-    items
+    Ok(items)
 }
 
 /// Returns the durable Inbox immediately and schedules one background
@@ -554,7 +561,7 @@ pub async fn remote_queue_items_for_app(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let items = remote_queue_items(state).await;
+    let items = remote_queue_items(state).await?;
     if let Some(refresh_generation) = state.try_start_remote_inbox_runtime_refresh() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -580,82 +587,37 @@ fn ensure_remote_automation_projection_available(state: &AppState) -> Result<(),
 async fn remote_queue_items_for_mutation(
     state: &AppState,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut items = remote_durable_queue_items_authoritative(state).await;
+    let mut items = remote_durable_queue_items(state).await?;
     if let Some(runtime_items) = state.remote_inbox_runtime_items() {
-        items.extend(runtime_items);
+        merge_runtime_inbox_items(&mut items, runtime_items);
     } else {
-        items.extend(remote_runtime_inbox_items(state).await?);
+        merge_runtime_inbox_items(&mut items, remote_runtime_inbox_items(state).await?);
     }
     sort_remote_queue_items(&mut items);
     Ok(items)
 }
 
-async fn remote_durable_queue_items(state: &AppState) -> Vec<serde_json::Value> {
+async fn remote_durable_queue_items(state: &AppState) -> Result<Vec<serde_json::Value>, String> {
     let cutoff = chrono::Utc::now().timestamp_millis() - QUEUE_MAX_AGE_MS;
     let queue_metadata = wardian_core::queue::load_recent_items(MAX_INBOX_SOURCE_ITEMS, 0, cutoff);
     let read_notification_ids = queue_metadata.read_notification_ids;
-    let context = InboxProjectionContext {
-        cutoff,
-        read_notification_ids: &read_notification_ids,
-        persisted_automation_runs: &queue_metadata.automation_runs,
-        types: &[],
-        sources: &[],
-        unread: false,
-        automation_snapshot: None,
-    };
-    let mut items = Vec::new();
-    if let Ok(Ok(page)) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        remote_inbox_source_page(
-            state,
-            InboxSource::Notifications,
-            0,
-            MAX_INBOX_SOURCE_ITEMS,
-            &context,
-        ),
-    )
-    .await
-    {
-        items.extend(page.items);
-    }
-    items.extend(persisted_queue_items().into_iter().filter(|item| {
-        item_timestamp(item) > cutoff
-            && is_legacy_queue_item(item)
-            && item.get("dismissed").and_then(serde_json::Value::as_bool) != Some(true)
-    }));
-    items
-}
-
-async fn remote_durable_queue_items_authoritative(state: &AppState) -> Vec<serde_json::Value> {
-    let cutoff = chrono::Utc::now().timestamp_millis() - QUEUE_MAX_AGE_MS;
-    let queue_metadata = wardian_core::queue::load_recent_items(MAX_INBOX_SOURCE_ITEMS, 0, cutoff);
-    let context = InboxProjectionContext {
-        cutoff,
-        read_notification_ids: &queue_metadata.read_notification_ids,
-        persisted_automation_runs: &queue_metadata.automation_runs,
-        types: &[],
-        sources: &[],
-        unread: false,
-        automation_snapshot: None,
-    };
-    let mut items = Vec::new();
-    if let Ok(page) = remote_inbox_source_page(
-        state,
-        InboxSource::Notifications,
-        0,
-        MAX_INBOX_SOURCE_ITEMS,
-        &context,
-    )
-    .await
-    {
-        items.extend(page.items);
-    }
-    items.extend(persisted_queue_items().into_iter().filter(|item| {
-        item_timestamp(item) > cutoff
-            && is_legacy_queue_item(item)
-            && item.get("dismissed").and_then(serde_json::Value::as_bool) != Some(true)
-    }));
-    items
+    let page = crate::commands::inbox::list_remote_inbox_notifications(state).await?;
+    let mut items = page
+        .notifications
+        .into_iter()
+        .map(|notification| project_inbox_notification(notification, &read_notification_ids))
+        .collect::<Vec<_>>();
+    items.extend(
+        persisted_queue_items()
+            .into_iter()
+            .filter(|item| {
+                item_timestamp(item) > cutoff
+                    && is_legacy_queue_item(item)
+                    && item.get("dismissed").and_then(serde_json::Value::as_bool) != Some(true)
+            })
+            .map(without_saved_recovery_evidence),
+    );
+    Ok(items)
 }
 
 async fn refresh_remote_inbox_runtime_projection(state: &AppState, generation: u64) {
@@ -668,9 +630,16 @@ async fn refresh_remote_inbox_runtime_projection(state: &AppState, generation: u
 async fn remote_runtime_inbox_items(state: &AppState) -> Result<Vec<serde_json::Value>, String> {
     let cutoff = chrono::Utc::now().timestamp_millis() - QUEUE_MAX_AGE_MS;
     let queue_metadata = wardian_core::queue::load_recent_items(MAX_INBOX_SOURCE_ITEMS, 0, cutoff);
-    let automation_snapshot = tokio::task::spawn_blocking(
-        crate::commands::automation::automation_run_summary_snapshot_for_inbox,
-    )
+    let saved_failures = queue_metadata.saved_automation_failures;
+    let (automation_snapshot, mut items) = tokio::task::spawn_blocking(move || {
+        let snapshot = crate::commands::automation::automation_run_summary_snapshot_for_inbox()?;
+        let mut recovery = RecoveryReader::default();
+        let overlays = saved_failures
+            .into_iter()
+            .filter_map(|identity| restart_recovery_overlay(identity, &mut recovery))
+            .collect::<Vec<_>>();
+        Ok::<_, String>((snapshot, overlays))
+    })
     .await
     .map_err(|_| REMOTE_AUTOMATION_INBOX_UNAVAILABLE.to_string())?
     .map_err(|_| REMOTE_AUTOMATION_INBOX_UNAVAILABLE.to_string())?;
@@ -683,7 +652,6 @@ async fn remote_runtime_inbox_items(state: &AppState) -> Result<Vec<serde_json::
         unread: false,
         automation_snapshot: Some(automation_snapshot),
     };
-    let mut items = Vec::new();
     for source in [
         InboxSource::AutomationApprovals,
         InboxSource::AutomationTerminals,
@@ -694,6 +662,45 @@ async fn remote_runtime_inbox_items(state: &AppState) -> Result<Vec<serde_json::
         items.extend(page.items);
     }
     Ok(items)
+}
+
+/// Verify the exact saved run independently of the live history page. The
+/// saved row owns its read/dismiss state and the run log owns its evidence.
+fn restart_recovery_overlay(
+    (blueprint_id, run_id): (String, String),
+    recovery: &mut RecoveryReader,
+) -> Option<serde_json::Value> {
+    let (evidence, timestamp) =
+        crate::automation::runs::exact_restart_recovery(&blueprint_id, &run_id, recovery)?;
+    Some(serde_json::json!({
+        "type": "automation_completed",
+        "automation_id": blueprint_id,
+        "automation_run_id": run_id,
+        "timestamp": timestamp,
+        "restart_recovery": evidence,
+        "restart_recovery_overlay": true,
+    }))
+}
+
+/// Refresh evidence on saved cards without replacing their read state or
+/// resurrecting a dismissed item from the runtime scan.
+fn merge_runtime_inbox_items(items: &mut Vec<serde_json::Value>, runtime: Vec<serde_json::Value>) {
+    let mut overlays = std::collections::HashMap::new();
+    for item in runtime {
+        if item["restart_recovery_overlay"] == true {
+            if let Some(key) = automation_identity(&item) {
+                overlays.insert(key, item);
+            }
+        } else {
+            items.push(item);
+        }
+    }
+    for item in items.iter_mut().filter(|item| item["status"] == "failed") {
+        if let Some(overlay) = automation_identity(item).and_then(|key| overlays.get(&key)) {
+            item["restart_recovery"] = overlay["restart_recovery"].clone();
+            item["timestamp"] = overlay["timestamp"].clone();
+        }
+    }
 }
 
 fn sort_remote_queue_items(items: &mut Vec<serde_json::Value>) {
@@ -726,7 +733,6 @@ fn sort_remote_queue_items(items: &mut Vec<serde_json::Value>) {
 /// durable-notification pagination boundary for callers that need to continue
 /// reading older events.
 const MAX_INBOX_SOURCE_ITEMS: usize = 200;
-const QUEUE_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy)]
 enum InboxSource {
@@ -983,7 +989,11 @@ async fn remote_inbox_source_page(
             },
         );
         return Ok(InboxSourcePage {
-            items: persisted.items,
+            items: persisted
+                .items
+                .into_iter()
+                .map(without_saved_recovery_evidence)
+                .collect(),
             truncated: persisted.truncated,
         });
     }
@@ -1049,6 +1059,35 @@ async fn remote_inbox_source_page(
     })
 }
 
+fn project_inbox_notification(
+    notification: crate::commands::inbox::InboxNotificationDto,
+    read_notification_ids: &std::collections::HashSet<String>,
+) -> serde_json::Value {
+    let is_approval = matches!(notification.kind, InboxNotificationKind::Approval);
+    let read = if is_approval {
+        notification.status != InteractionStatus::AwaitingReply
+    } else {
+        read_notification_ids.contains(&notification.id)
+    };
+    serde_json::json!({
+        "id": format!("notification:{}", notification.id),
+        "type": if is_approval { "approval_request" } else { "agent_update" },
+        "timestamp": queue_timestamp(&notification.created_at),
+        "read": read,
+        "agent_session_id": notification.sender_session_id,
+        "evidence_source": "interaction_store",
+        "inbox_notification_id": notification.id,
+        "notification_status": notification.status,
+        "summary": notification.body,
+        "notification_title": notification.title,
+        "proposed_action": notification.proposed_action,
+        "risk": notification.risk,
+        "approval_choices": notification.choices,
+        "approval_decision": notification.decision.map(|decision| decision.choice),
+        "expires_at": notification.expires_at,
+    })
+}
+
 async fn remote_inbox_source_page_raw(
     state: &AppState,
     source: InboxSource,
@@ -1071,25 +1110,7 @@ async fn remote_inbox_source_page_raw(
                 items: notifications
                     .into_iter()
                     .map(|notification| {
-                        let is_approval =
-                            matches!(&notification.kind, InboxNotificationKind::Approval);
-                        serde_json::json!({
-                            "id": format!("notification:{}", notification.id),
-                            "type": if is_approval { "approval_request" } else { "agent_update" },
-                            "timestamp": queue_timestamp(&notification.created_at),
-                            "read": if is_approval { notification.status != InteractionStatus::AwaitingReply } else { context.read_notification_ids.contains(notification.id.as_str()) },
-                            "agent_session_id": notification.sender_session_id,
-                            "evidence_source": "interaction_store",
-                            "inbox_notification_id": notification.id,
-                            "notification_status": notification.status,
-                            "summary": notification.body,
-                            "notification_title": notification.title,
-                            "proposed_action": notification.proposed_action,
-                            "risk": notification.risk,
-                            "approval_choices": notification.choices,
-                            "approval_decision": notification.decision.map(|decision| decision.choice),
-                            "expires_at": notification.expires_at,
-                        })
+                        project_inbox_notification(notification, context.read_notification_ids)
                     })
                     .collect(),
                 truncated,
@@ -1159,6 +1180,7 @@ async fn remote_inbox_source_page_raw(
                             "automation_run_id": run.run_instance_id,
                             "automation_name": run.automation_name,
                             "automation_agent": run.automation_agent,
+                            "restart_recovery": run.restart_recovery,
                             "status": run.status,
                             "error": run.error,
                             "summary": run.summary,
@@ -1185,6 +1207,7 @@ async fn remote_inbox_source_page_raw(
                             && item.get("dismissed").and_then(serde_json::Value::as_bool)
                                 != Some(true)
                     })
+                    .map(without_saved_recovery_evidence)
                     .collect(),
                 truncated: persisted.truncated,
             })
@@ -2408,7 +2431,9 @@ mod tests {
         .expect("queue json");
 
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
-        let items = remote_queue_items(&AppState::new()).await;
+        let items = remote_queue_items(&AppState::new())
+            .await
+            .expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(items[0]["id"], "desktop-inbox-1");
@@ -2429,7 +2454,9 @@ mod tests {
         })])
         .expect("workflow completion");
 
-        let items = remote_queue_items(&AppState::new()).await;
+        let items = remote_queue_items(&AppState::new())
+            .await
+            .expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(items[0]["id"], "workflow-completion:release:run-1");
@@ -2456,7 +2483,7 @@ mod tests {
             })],
         );
 
-        let items = remote_queue_items(&state).await;
+        let items = remote_queue_items(&state).await.expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(
@@ -2542,6 +2569,7 @@ mod tests {
         );
         assert!(remote_queue_items(&state)
             .await
+            .expect("Inbox items")
             .iter()
             .any(|item| item["id"] == approval["id"]));
         let mutation_items = remote_queue_items_for_mutation(&state)
@@ -2610,7 +2638,9 @@ mod tests {
         })])
         .expect("pending queue");
 
-        let items = remote_queue_items(&AppState::new()).await;
+        let items = remote_queue_items(&AppState::new())
+            .await
+            .expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(items[0]["provider_choice_pending"], "1");
@@ -2884,13 +2914,337 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_queue_items_projects_live_inbox_notifications() {
+    async fn restart_recovery_projects_only_committed_terminal_members() {
+        use crate::automation::runs::fail_interrupted_runs;
+        use wardian_core::engine::store::append_event;
+        use wardian_core::engine::{
+            core, driver::blueprint_hash, graph::Graph, Event, EventKind, RunState,
+        };
+        use wardian_core::temporary_workers::{
+            register_automation_worker, AutomationWorkerOrigin, RegisterAutomationWorker,
+        };
+
+        let _guard = crate::utils::wardian_test_env_lock_async().await;
+        let temp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
+        // The durable run artifacts are on disk. The worker registry only
+        // supplies admission evidence, so it can use the same SQLite schema
+        // in memory without spending the fixture's budget on database fsync.
+        wardian_core::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
+        let runs_dir = wardian_core::paths::automation_runs_dir().unwrap();
+        let blueprint = wardian_core::automation::parse::parse_str(
+            "---\nschema: 2\nid: report\nname: Sample report\nnodes:\n  - id: trigger\n    type: manual_trigger\nedges: []\n---\n",
+        ).unwrap();
+        let graph = Graph::new(&blueprint);
+        let hash = blueprint_hash(&blueprint);
+        let snapshot = serde_json::to_vec(&blueprint).unwrap();
+        let initialize = |id: &str| {
+            let root = runs_dir.join(&blueprint.id).join(id);
+            let started = Event::new(
+                0,
+                EventKind::RunStarted {
+                    run_id: Some(id.into()),
+                    blueprint_id: blueprint.id.clone(),
+                    blueprint_hash: Some(hash.clone()),
+                    schema: blueprint.schema,
+                    trigger: serde_json::json!({}),
+                    inbox_source: None,
+                },
+            );
+            let mut state = RunState::new(id, &blueprint.id);
+            core::apply(&graph, &mut state, &started).unwrap();
+            // Seed the pre-restart files. The recovery writer under test still
+            // owns the terminal append and all recovery durability boundaries.
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("blueprint.json"), &snapshot).unwrap();
+            std::fs::write(root.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            std::fs::write(
+                root.join("events.jsonl"),
+                format!("{}\n", serde_json::to_string(&started).unwrap()),
+            )
+            .unwrap();
+            root
+        };
+        let first = initialize("first");
+        initialize("second");
+        let unrelated = initialize("same-text");
+        initialize("uncertain");
+        register_automation_worker(RegisterAutomationWorker {
+            provider: "mock",
+            workspace: "synthetic-workspace",
+            runtime_session_id: "synthetic-worker",
+            origin: &AutomationWorkerOrigin {
+                blueprint_id: blueprint.id.clone(),
+                run_id: "uncertain".into(),
+                node_id: "trigger".into(),
+            },
+        })
+        .unwrap();
+        append_event(
+            &unrelated,
+            &Event::new(
+                1,
+                EventKind::RunFailed {
+                    error: "automation run interrupted by application restart".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(fail_interrupted_runs(&runs_dir).len(), 4);
+        assert_eq!(
+            wardian_core::engine::store::read_events(&unrelated)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let state = AppState::default();
+        let desktop = crate::commands::inbox::list_automation_inbox_terminal_runs_page(0)
+            .await
+            .unwrap()
+            .0;
+        let remote = remote_runtime_inbox_items(&state).await.unwrap();
+        let desktop_members = desktop
+            .iter()
+            .filter_map(|item| {
+                item.restart_recovery.as_ref().map(|proof| {
+                    (
+                        item.run_instance_id.as_str(),
+                        serde_json::to_value(proof).unwrap(),
+                    )
+                })
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(desktop.len(), 4);
+        assert_eq!(remote.len(), 4);
+        assert_eq!(desktop_members.len(), 2);
+        assert_eq!(
+            desktop_members["first"]["decision_id"],
+            desktop_members["second"]["decision_id"]
+        );
+        assert_ne!(
+            desktop_members["first"]["event_id"],
+            desktop_members["second"]["event_id"]
+        );
+        for item in &remote {
+            let id = item["automation_run_id"].as_str().unwrap();
+            assert_eq!(
+                item["restart_recovery"],
+                desktop_members.get(id).cloned().unwrap_or_default()
+            );
+        }
+
+        let decision = runs_dir.join(format!(
+            ".restart-recovery-{}.json",
+            desktop_members["first"]["decision_id"].as_str().unwrap()
+        ));
+        let committed = std::fs::read(&decision).unwrap();
+        // A crash before the atomic manifest commit leaves these same run logs.
+        std::fs::remove_file(&decision).unwrap();
+        assert!(fail_interrupted_runs(&runs_dir).is_empty());
+        let desktop_after_crash =
+            crate::commands::inbox::list_automation_inbox_terminal_runs_page(0)
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(desktop_after_crash.len(), 4);
+        assert!(desktop_after_crash
+            .iter()
+            .all(|item| item.restart_recovery.is_none()));
+        let remote_after_crash = remote_runtime_inbox_items(&state).await.unwrap();
+        assert_eq!(remote_after_crash.len(), 4);
+        assert!(remote_after_crash
+            .iter()
+            .all(|item| item["restart_recovery"].is_null()));
+
+        // A surviving manifest is also insufficient if that exact event link
+        // is absent. Changing only the nonce must leave the failure visible.
+        std::fs::write(decision, committed).unwrap();
+        let mut events = wardian_core::engine::store::read_events(&first).unwrap();
+        events
+            .last_mut()
+            .unwrap()
+            .restart_recovery
+            .as_mut()
+            .unwrap()["event_id"] = uuid::Uuid::new_v4().to_string().into();
+        let lines = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(first.join("events.jsonl"), lines).unwrap();
+        let mismatched = remote_runtime_inbox_items(&state).await.unwrap();
+        assert_eq!(mismatched.len(), 4);
+        assert_eq!(
+            mismatched
+                .iter()
+                .filter(|item| !item["restart_recovery"].is_null())
+                .count(),
+            1
+        );
+        assert_eq!(
+            mismatched
+                .iter()
+                .find(|item| !item["restart_recovery"].is_null())
+                .unwrap()["automation_run_id"],
+            "second"
+        );
+        unsafe { std::env::remove_var("WARDIAN_HOME") };
+    }
+
+    #[tokio::test]
+    async fn saved_recovery_evidence_is_independent_of_the_live_history_cap() {
+        use serde_json::json;
+        use wardian_core::engine::{Event, EventKind, RunState, RunStatus};
+
+        let _guard = crate::utils::wardian_test_env_lock_async().await;
+        let temp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
+        wardian_core::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
+        let runs_dir = wardian_core::paths::automation_runs_dir().unwrap();
+        let decision_id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let write_terminal = |run_id: &str, event: &Event| {
+            let root = runs_dir.join("sample").join(run_id);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut state = RunState::new(run_id, "sample");
+            state.status = RunStatus::Failed;
+            state.next_seq = 1;
+            state.failure = Some("Synthetic failure".into());
+            // Seed completed artifacts directly. The separate writer fixture
+            // proves durability without syncing hundreds of test files.
+            std::fs::write(root.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            std::fs::write(
+                root.join("events.jsonl"),
+                serde_json::to_vec(event).unwrap(),
+            )
+            .unwrap();
+        };
+        let mut members = serde_json::Map::new();
+        let mut saved = Vec::new();
+        for index in 0..(MAX_INBOX_SOURCE_ITEMS + 2) {
+            let run_id = format!("recovered-{index:03}");
+            let event_id = uuid::Uuid::new_v4();
+            let timestamp = if index < MAX_INBOX_SOURCE_ITEMS {
+                now
+            } else {
+                now - chrono::Duration::seconds(30)
+            };
+            let mut event = Event::at(
+                0,
+                timestamp.to_rfc3339(),
+                EventKind::RunFailed {
+                    error: "Synthetic failure".into(),
+                },
+            );
+            event.restart_recovery = Some(json!({
+                "version": 1, "decision_id": decision_id, "event_id": event_id, "event_seq": 0,
+            }));
+            write_terminal(&run_id, &event);
+            members.insert(
+                event_id.to_string(),
+                json!({
+                    "blueprint_id": "sample", "run_id": run_id, "event_seq": 0,
+                }),
+            );
+            let card = json!({
+                "id": format!("saved:{run_id}"), "type": "automation_completed",
+                "automation_id": "sample", "automation_run_id": run_id,
+                "timestamp": timestamp.timestamp_millis(), "status": "failed", "read": true,
+            });
+            saved.push(if index < MAX_INBOX_SOURCE_ITEMS {
+                automation_dismissal_marker(&card).unwrap()
+            } else {
+                card
+            });
+        }
+        let decision = json!({ "version": 1, "decision_id": decision_id, "members": members });
+        std::fs::write(
+            runs_dir.join(format!(".restart-recovery-{decision_id}.json")),
+            serde_json::to_vec(&decision).unwrap(),
+        )
+        .unwrap();
+        write_terminal(
+            "older",
+            &Event::at(
+                0,
+                (now - chrono::Duration::minutes(1)).to_rfc3339(),
+                EventKind::RunFailed {
+                    error: "Synthetic failure".into(),
+                },
+            ),
+        );
+        save_persisted_queue_items(&saved).unwrap();
+
+        let state = AppState::default();
+        let runtime = remote_runtime_inbox_items(&state).await.unwrap();
+        state.set_remote_inbox_runtime_items(0, runtime);
+        let visible = remote_queue_items(&state).await.unwrap();
+        assert_eq!(visible.len(), 3);
+        assert_eq!(
+            visible[0]["id"],
+            format!("saved:recovered-{:03}", MAX_INBOX_SOURCE_ITEMS + 1)
+        );
+        assert_eq!(visible[0]["read"], true);
+        assert_eq!(
+            visible[0]["restart_recovery"]["decision_id"],
+            decision_id.to_string()
+        );
+        assert_eq!(visible[2]["automation_run_id"], "older");
+        assert!(visible[2]["restart_recovery"].is_null());
+
+        // Without the dismissal markers, those 200 newer runtime failures
+        // fill the live page before either saved card. Exact saved lookups
+        // still attach both pieces of evidence and preserve both read flags.
+        save_persisted_queue_items(&saved[MAX_INBOX_SOURCE_ITEMS..]).unwrap();
+        let runtime = remote_runtime_inbox_items(&state).await.unwrap();
+        state.set_remote_inbox_runtime_items(0, runtime);
+        let visible = remote_queue_items(&state).await.unwrap();
+        assert_eq!(visible.len(), MAX_INBOX_SOURCE_ITEMS + 2);
+        for item in &visible[MAX_INBOX_SOURCE_ITEMS..] {
+            assert!(item["id"].as_str().unwrap().starts_with("saved:"));
+            assert_eq!(item["read"], true);
+            assert_eq!(
+                item["restart_recovery"]["decision_id"],
+                decision_id.to_string()
+            );
+        }
+
+        let (desktop_history, truncated) =
+            crate::commands::inbox::list_automation_inbox_terminal_runs_page(0)
+                .await
+                .unwrap();
+        assert!(truncated);
+        assert_eq!(desktop_history.len(), MAX_INBOX_SOURCE_ITEMS);
+        assert!(desktop_history.iter().all(|run| {
+            !saved[MAX_INBOX_SOURCE_ITEMS..]
+                .iter()
+                .any(|item| item["automation_run_id"] == run.run_instance_id)
+        }));
+        let desktop_saved = crate::commands::watchlist::load_queue_items_for_state(&state)
+            .await
+            .unwrap();
+        let desktop_saved = desktop_saved.as_array().unwrap();
+        assert_eq!(desktop_saved.len(), 2);
+        for (projected, original) in desktop_saved.iter().zip(&saved[MAX_INBOX_SOURCE_ITEMS..]) {
+            assert_eq!(projected["id"], original["id"]);
+            assert_eq!(projected["read"], original["read"]);
+            assert_eq!(
+                projected["restart_recovery"]["decision_id"],
+                decision_id.to_string()
+            );
+        }
+        unsafe { std::env::remove_var("WARDIAN_HOME") };
+    }
+
+    #[tokio::test]
+    async fn old_pending_inbox_approval_survives_the_history_limit() {
         let _guard = crate::utils::wardian_test_env_lock_async().await;
         let temp = tempfile::tempdir().expect("temp home");
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
-        wardian_core::db::init_db_at_path(&temp.path().join("state.db"))
+        wardian_core::db::init_db_at_path(std::path::Path::new(":memory:"))
             .expect("initialize state db");
-        let state = AppState::new();
+        let state = AppState::default();
         let notification = state
             .interactions
             .create_notification_durable(
@@ -2908,9 +3262,93 @@ mod tests {
             .await
             .expect("create notification");
 
-        let items = remote_queue_items(&state).await;
+        {
+            let mut records = state.interactions.records.lock().await;
+            let expired_payload = wardian_core::control::InboxNotificationPayload {
+                kind: InboxNotificationKind::Approval,
+                title: "Expired request".to_string(),
+                body: "This request is historical.".to_string(),
+                proposed_action: Some("Publish sample".to_string()),
+                risk: Some("Visible to reviewers".to_string()),
+                choices: vec!["Approve".to_string(), "Reject".to_string()],
+                expires_at: Some("2000-01-01T00:00:00Z".to_string()),
+            };
+            let expired = wardian_core::control::InteractionRecord {
+                id: "expired-approval".to_string(),
+                created_at: "2000-01-01T00:00:00Z".to_string(),
+                body_ref: wardian_core::control::InteractionBodyRef::Inline {
+                    body: serde_json::to_string(&expired_payload)
+                        .expect("expired approval payload"),
+                },
+                ..notification.clone()
+            };
+            records.insert(expired.id.clone(), expired);
+            let update_payload = wardian_core::control::InboxNotificationPayload {
+                kind: InboxNotificationKind::Update,
+                title: "Synthetic update".to_string(),
+                body: "A newer notification.".to_string(),
+                proposed_action: None,
+                risk: None,
+                choices: Vec::new(),
+                expires_at: None,
+            };
+            for index in 0..=wardian_core::limits::MAX_INBOX_NOTIFICATIONS {
+                let update = wardian_core::control::InteractionRecord {
+                    id: format!("update-{index:03}"),
+                    status: InteractionStatus::Completed,
+                    created_at: "2099-01-01T00:00:00Z".to_string(),
+                    body_ref: wardian_core::control::InteractionBodyRef::Inline {
+                        body: serde_json::to_string(&update_payload).expect("synthetic update"),
+                    },
+                    ..notification.clone()
+                };
+                records.insert(update.id.clone(), update);
+            }
+        }
+        let items = remote_queue_items(&state)
+            .await
+            .expect("Remote Inbox items");
+        let desktop =
+            crate::commands::inbox::list_inbox_notifications_for_state_with_offset(&state, 0)
+                .await
+                .expect("Desktop Inbox items");
+        let chronological =
+            crate::commands::inbox::list_inbox_notifications_for_state_with_offset_read_only(
+                &state, 0,
+            )
+            .await
+            .expect("chronological Inbox items");
+        state.set_remote_inbox_runtime_items(0, Vec::new());
+        let mutations = remote_queue_items_for_mutation(&state)
+            .await
+            .expect("Remote Inbox mutation items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
+        assert_eq!(
+            items.len(),
+            wardian_core::limits::MAX_INBOX_NOTIFICATIONS + 1
+        );
+        assert!(desktop.truncated);
+        assert_eq!(
+            desktop.next_offset,
+            Some(wardian_core::limits::MAX_INBOX_NOTIFICATIONS)
+        );
+        assert!(desktop
+            .notifications
+            .iter()
+            .any(|item| item.id == notification.id));
+        assert!(!chronological
+            .notifications
+            .iter()
+            .any(|item| item.id == notification.id));
+        assert!(!items
+            .iter()
+            .any(|item| item["inbox_notification_id"] == "expired-approval"));
+        let mutation_item =
+            current_queue_item(&mutations, &format!("notification:{}", notification.id))
+                .expect("same pending approval is addressable");
+        assert!(is_pending_approval(mutation_item));
+        assert!(validate_remote_mark_read(mutation_item).is_err());
         let item = items
             .iter()
             .find(|item| item["inbox_notification_id"] == notification.id)

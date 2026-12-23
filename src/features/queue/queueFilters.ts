@@ -1,4 +1,5 @@
 import type { QueueEventType, QueueFilterCategory, QueueItem, QueuePreferences } from "../../types";
+import { queueItemNeedsAttention } from "./queueTriage";
 
 export const QUEUE_EVENT_LABELS: Record<QueueEventType, string> = {
   action_needed: "Action required",
@@ -111,7 +112,7 @@ export function queueFilterCategoryForItem(item: QueueItem): QueueFilterCategory
 
 /** Whether an item passes the category and unread filters. */
 export function queueItemIsVisible(item: QueueItem, preferences: QueuePreferences): boolean {
-  if (preferences.unread_only && item.read) return false;
+  if (preferences.unread_only && item.read && !queueItemNeedsAttention(item)) return false;
   return preferences.visible_event_types[queueFilterCategoryForItem(item)];
 }
 
