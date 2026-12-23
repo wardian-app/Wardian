@@ -1,11 +1,12 @@
 use serde_json::{json, Value};
 
-pub(super) const NAMES: [&str; 5] = [
+pub(super) const NAMES: [&str; 6] = [
     "send_message",
     "followup_task",
     "reply",
     "interrupt_agent",
     "list_agents",
+    "query_causality",
 ];
 
 pub(super) fn definitions() -> Vec<Value> {
@@ -139,6 +140,18 @@ fn definition(name: &str) -> Value {
         "list_agents" => (
             "List Wardian agents available to this managed sender, with their identities, providers and current statuses.",
             json!({}), vec![],
+        ),
+        "query_causality" => return definition_with_schema(
+            name,
+            "Look up recorded causes, authority, and outcome for one accessible Wardian interaction or worker. Supply an exact ID you already have. Each link is independently access-scoped. This returns bounded versioned metadata and no message content.",
+            json!({
+                "kind":{"type":"string","enum":["interaction","worker"]},
+                "id":{"type":"string","minLength":1,"maxLength":wardian_core::causality::MAX_REFERENCE_BYTES},
+                "after_attempt":{"type":"string","minLength":1,"maxLength":wardian_core::causality::MAX_REFERENCE_BYTES,"description":"For interactions only. Use next_attempt from the previous response."},
+                "attempt_limit":{"type":"integer","minimum":1,"maximum":wardian_core::causality::MAX_ATTEMPT_LIMIT,"description":"For interactions only."}
+            }),
+            vec!["kind", "id"],
+            true,
         ),
         "receive_messages" => return definition_with_schema(
             name,

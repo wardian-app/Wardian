@@ -840,6 +840,15 @@ completes a request by its exact request ID, and
 supports it. Agent-facing `message receive` and `message wait` commands are
 retired; backend mailbox records remain available for diagnostics.
 
+Use `wardian message why interaction <interaction-id>` from a participating
+managed agent, or `wardian message why worker <worker-id>` from the retained
+worker's root agent. These commands query the running app and return versioned
+JSON with recorded origin, authority, status, and independently accessible
+evidence links. The output omits message bodies. For interaction attempts, pass
+`--attempt-limit` to choose a page size from 1 to 25 and `--after-attempt` with
+the prior report's `next_attempt` to continue. The managed MCP tool is
+`query_causality`.
+
 For tasks dispatched through Wardian's native Codex owner, the bound provider
 turn's final answer completes the request only with its exact accepted-input
 receipt for the current generation and root thread. An explicit `message

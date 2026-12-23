@@ -403,10 +403,16 @@ fn stdio_discovery_and_rejections_do_not_create_home_or_need_app() {
             "reply",
             "interrupt_agent",
             "list_agents",
+            "query_causality",
         ]
     );
     assert!(!names.contains(&"receive_messages"));
     assert!(!names.contains(&"wait_agent"));
+    let why = tools
+        .iter()
+        .find(|tool| tool["name"] == "query_causality")
+        .unwrap();
+    assert_eq!(why["annotations"]["readOnlyHint"], true);
     let error: Value =
         serde_json::from_str(invalid["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(error["error"]["code"], "invalid_arguments");
@@ -555,7 +561,7 @@ fn stdio_call_metadata_preserves_root_child_and_missing_thread_provenance() {
 }
 
 #[test]
-fn stdio_five_calls_use_typed_control_and_preserve_literal_body_origin_and_receipts() {
+fn stdio_calls_use_typed_control_and_preserve_literal_body_origin_and_receipts() {
     let root = tempfile::tempdir().unwrap();
     let message =
         "  \u{4e2d}\u{6587} \u{3bb}\u{1f600}\nline two\r\n\"quotes\" C:\\path\\file\t\0\u{1b}  ";
@@ -584,6 +590,17 @@ fn stdio_five_calls_use_typed_control_and_preserve_literal_body_origin_and_recei
             "list_agents",
             json!({}),
             json!({"operation":"list_agents","agents":[]}),
+        ),
+        (
+            "query_causality",
+            json!({"kind":"worker","id":"worker-1"}),
+            json!({"operation":"query_causality","report":{
+                "schema_version":1,"subject_id":"worker-1",
+                "subject":{"kind":"worker","worker_kind":"provider_child","status":"running","attempt_number":null},
+                "origin":{"kind":"provider_child"},"parent":null,"authority":null,"reply":null,
+                "supersession":{"kind":"unknown"},"evidence":[{"kind":"worker","id":"worker-1"}],
+                "attempts":[],"next_attempt":null
+            }}),
         ),
     ];
     let server = control_fixture(
@@ -621,8 +638,13 @@ fn stdio_five_calls_use_typed_control_and_preserve_literal_body_origin_and_recei
             json!({"kind":"wardian_agent","session_id":"sender-managed-uuid"})
         );
         assert_eq!(sent[index]["request"]["operation"], *name);
+        let request_fields = if *name == "query_causality" {
+            &sent[index]["request"]["query"]
+        } else {
+            &sent[index]["request"]
+        };
         for (key, value) in args.as_object().unwrap() {
-            assert_eq!(&sent[index]["request"][key], value);
+            assert_eq!(&request_fields[key], value);
         }
         let _: wardian_core::control::ControlRequest =
             serde_json::from_value(sent[index].clone()).unwrap();

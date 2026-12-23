@@ -367,6 +367,10 @@ fn invalid_arguments_and_missing_sender_never_reach_control() {
         ),
         ("interrupt_agent", json!({"target":"Peer","message":"x"})),
         ("list_agents", json!({"scope":"all"})),
+        (
+            "query_causality",
+            json!({"kind":"interaction","id":"int-x","sender":"other"}),
+        ),
     ] {
         let mut backend = Fake::default();
         let result = messaging::call(name, args, "key", None, &mut backend);
@@ -404,6 +408,7 @@ fn invalid_arguments_and_missing_sender_never_reach_control() {
             "send_message" | "followup_task" => json!({"target":"Peer","message":"x"}),
             "interrupt_agent" => json!({"target":"Peer"}),
             "reply" => json!({"request_id":"task","status":"done","message":"x"}),
+            "query_causality" => json!({"kind":"interaction","id":"int-x"}),
             _ => json!({}),
         };
         let mut backend = Fake {
@@ -417,6 +422,34 @@ fn invalid_arguments_and_missing_sender_never_reach_control() {
         );
         assert!(backend.calls.is_empty());
     }
+}
+
+#[test]
+fn causal_query_requires_the_managed_catalog_and_returns_exact_versioned_evidence() {
+    let args = json!({"kind":"worker","id":"worker-1"});
+    let mut backend = Fake {
+        response: json!({"operation":"query_causality","report":{
+            "schema_version":1,"subject_id":"worker-1",
+            "subject":{"kind":"worker","worker_kind":"provider_child","status":"running","attempt_number":null},
+            "origin":{"kind":"provider_child"},"parent":null,"authority":null,"reply":null,
+            "supersession":{"kind":"unknown"},"evidence":[{"kind":"worker","id":"worker-1"}],
+            "attempts":[],"next_attempt":null
+        }}),
+        ..Default::default()
+    };
+    let result = messaging::call("query_causality", args.clone(), "key", None, &mut backend);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["structuredContent"], backend.response);
+    assert!(
+        matches!(&backend.calls[0], AgentMessagingRequest::QueryCausality { query } if query.id == "worker-1")
+    );
+
+    backend.response["report"]["subject_id"] = "different-worker".into();
+    let result = messaging::call("query_causality", args, "key", None, &mut backend);
+    assert_eq!(
+        result["structuredContent"]["error"]["code"],
+        "invalid_receipt"
+    );
 }
 
 #[test]
@@ -559,11 +592,14 @@ fn lifecycle_lists_exactly_five_tools_with_honest_annotations() {
         );
         let listed = session.handle(list, &mut backend).unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), definitions::NAMES.len());
         for (tool, name) in tools.iter().zip(definitions::NAMES) {
             assert_eq!(tool["name"], name);
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-            assert_eq!(tool["annotations"]["readOnlyHint"], name == "list_agents");
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                matches!(name, "list_agents" | "query_causality")
+            );
         }
         assert!(!tools.iter().any(|tool| {
             matches!(
@@ -814,7 +850,7 @@ impl Backend for ConcurrentBackend {
                 "operation":"interrupt_agent","target":{"uuid":"peer","name":"Peer"},
                 "outcome":"unsupported","interrupted":false
             }),
-            _ => unreachable!("the MCP surface has five tools"),
+            _ => unreachable!("unexpected request in this test"),
         })
     }
 }

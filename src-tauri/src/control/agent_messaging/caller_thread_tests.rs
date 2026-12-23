@@ -56,6 +56,35 @@ fn origin(agent: &str, thread: Option<&str>) -> MessageOrigin {
 }
 
 #[tokio::test]
+async fn causal_query_requires_current_codex_root_provenance() {
+    let _home = TestWardianHome::new_async().await;
+    let (state, request_id, _) = fixture().await;
+    let request = Request::QueryCausality {
+        query: wardian_core::causality::CausalQuery {
+            kind: wardian_core::causality::SubjectKind::Interaction,
+            id: request_id.clone(),
+            after_attempt: None,
+            attempt_limit: None,
+        },
+    };
+    for caller in [None, Some("fork-thread")] {
+        assert_eq!(
+            handle_in_state(None, &state, request.clone(), origin(OWNER, caller))
+                .await
+                .unwrap_err()
+                .code,
+            "foreign_provider_thread"
+        );
+    }
+    let report = handle_in_state(None, &state, request, origin(OWNER, Some(ROOT)))
+        .await
+        .unwrap();
+    assert!(
+        matches!(report, Response::QueryCausality { report } if report.subject_id == request_id)
+    );
+}
+
+#[tokio::test]
 async fn fork_explicit_reply_is_rejected_and_retained_only_as_parent_progress() {
     let _home = TestWardianHome::new_async().await;
     let (state, request_id, _) = fixture().await;

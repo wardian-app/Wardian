@@ -88,6 +88,10 @@ async fn handle_in_state(
         }
     }
     match request {
+        Request::QueryCausality { .. } => Err(ControlError::coded(
+            "forbidden",
+            "Execution evidence requires a managed Wardian caller.",
+        )),
         Request::ListAgents => {
             let principal = authorize(token, resource, Scope::AgentsRead, None)?;
             let sources = {

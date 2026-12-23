@@ -101,6 +101,11 @@ Monitor shows a unified activity feed for automation schedules and runs. Use the
 tabs to switch between all activity, items needing attention, running work,
 scheduled work, and history.
 
+Open a run and select a node in **Observe**. When the node has a recorded
+message send or worker, **Why** shows the latest available origin, authority,
+status, parent, and evidence reference for that execution. Missing evidence
+appears as **Unknown**.
+
 When Wardian starts, recurring occurrences that passed while it was closed are
 skipped and the next future occurrence stays scheduled. A missed one-time
 occurrence, or a missed final specific date with no later eligible date, remains

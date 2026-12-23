@@ -88,7 +88,9 @@ const parameterHeavyBlueprint = {
 const events = [
   { seq: 0, ts: "t0", kind: "run_started", blueprint_id: "wf", schema: 2, trigger: {} },
   { seq: 1, ts: "t1", kind: "node_started", node: "plan" },
-  { seq: 2, ts: "t2", kind: "node_completed", node: "plan", output: { ok: true } },
+  { seq: 2, ts: "t2", kind: "node_completed", node: "plan", output: {
+    interaction_id: "int-synthetic-plan", run_id: "run-1", node: "plan", recipient_id: "agent-fixture", delivery_state: "provider_accepted",
+  } },
   { seq: 3, ts: "t3", kind: "node_started", node: "ship" },
   { seq: 4, ts: "t4", kind: "node_completed", node: "ship", output: { ok: true } },
   { seq: 5, ts: "t5", kind: "run_completed" },
@@ -217,6 +219,7 @@ async function installAutomationsIpcMock(
               blueprint_id: "wf",
               status: "completed",
               nodes: { plan: "completed", ship: "completed" },
+              message_deliveries: { plan: { recipient_id: "agent-fixture", artifact_path: "result.txt" } },
               registry: { nodes: { plan: { output: { ok: true } }, ship: { output: { ok: true } } }, trigger: { output: {} } },
               loop_iter: {},
               delivered: {},
@@ -226,6 +229,17 @@ async function installAutomationsIpcMock(
             },
             events: eventFixture,
             blueprint: blueprintFixture,
+          };
+        }
+        if (command === "automation_node_why") {
+          return {
+            schema_version: 1, subject_id: "int-synthetic-plan",
+            subject: { kind: "interaction", status: "completed" },
+            origin: { kind: "automation", run_id: "run-1", node_id: "plan" },
+            authority: { kind: "automation_admission", id: "int-synthetic-plan" },
+            parent: null,
+            reply: { status: "done" },
+            supersession: { kind: "unknown" },
           };
         }
 
@@ -279,6 +293,14 @@ test("unified Automations view edits, launches, observes, and returns to edit", 
   await expect(nodeById(page, "plan")).toHaveAttribute("data-status", "completed");
   await expect(nodeById(page, "ship")).toHaveAttribute("data-status", "completed");
 
+  await nodeById(page, "plan").click();
+  const why = page.getByText("Why", { exact: true });
+  await why.click();
+  await expect(page.getByText("Automation · plan")).toBeVisible();
+  await expect(page.getByText("automation admission")).toBeVisible();
+  const whyScreenshot = process.env.WARDIAN_CAUSAL_WHY_SCREENSHOT;
+  if (whyScreenshot) await page.screenshot({ path: whyScreenshot, animations: "disabled" });
+
   await page.getByTestId("automations-view").getByRole("button", { name: "Edit" }).click();
   await expect(page.getByTestId("automations-edit-mode")).toBeVisible();
   await expect(builderNodeById(page, "plan")).toHaveCount(1);
@@ -287,6 +309,10 @@ test("unified Automations view edits, launches, observes, and returns to edit", 
   const invokes = await page.evaluate(() => window.__automationsInvokes);
   expect(invokes?.some((call) => call.command === "automation_run")).toBe(true);
   expect(invokes?.some((call) => call.command === "automation_read_run")).toBe(true);
+  expect(invokes?.filter((call) => call.command === "automation_node_why")).toEqual([{
+    command: "automation_node_why",
+    args: { blueprintId: "wf", runId: "run-1", nodeId: "plan", query: { kind: "interaction", id: "int-synthetic-plan" } },
+  }]);
 });
 
 test("automation Observe exposes approval controls and records the choice", async ({ page }) => {

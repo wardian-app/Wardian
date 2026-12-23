@@ -1,6 +1,7 @@
 //! Receiver-first agent messaging. Interaction records own all message bodies;
 //! availability references and cursors only govern delivery and acknowledgement.
 
+use crate::causality::{CausalQuery, CausalReport};
 use crate::control::{InteractionKind, ReplyStatus};
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +53,9 @@ pub enum AgentMessagingRequest {
     },
     InterruptAgent {
         target: String,
+    },
+    QueryCausality {
+        query: CausalQuery,
     },
 }
 
@@ -195,6 +199,9 @@ pub fn pending_information_prompt(context: &AgentMessageContext) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum AgentMessagingResponse {
+    QueryCausality {
+        report: Box<CausalReport>,
+    },
     InterruptAgent {
         target_agent_id: String,
         generation: u64,
