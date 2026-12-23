@@ -16,6 +16,8 @@ automations, filesystem access, provider CLIs, PTYs, and telemetry.
 
 While the agent works, **Queue prompt** holds one message and its attachments in the open Chat. Keep Chat open for delivery when the agent goes idle. **Cancel queue** drops the pending send. Closing the agent or switching conversations cancels it too. You can keep editing while a send is pending. If the server cannot confirm attachment delivery, use **Check delivery status** before retrying.
 
+When you switch agents, Remote keeps the unsent draft in the current tab. Return to the same agent and conversation to continue editing. Reloading the tab or starting a new Remote session clears the drafts.
+
 ## Attach Files from Chat
 
 In an agent's Chat tab, the rounded message field contains **+** (**Attach file**)

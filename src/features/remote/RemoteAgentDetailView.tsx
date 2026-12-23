@@ -31,7 +31,7 @@ import { deriveCommittedChatRows, useCommittedChatPresentation } from "../chat/c
 import { useStableTurnWorkIds } from "../chat/turnWorkRows";
 import { qualifiedChatPreviewBridge, useChatPresentationScope } from "../chat/chatPreviewIdentity";
 import { ChatScrollBoundary, useChatScrollPositions } from "../chat/ChatScrollBoundary";
-import { RemoteAttachmentComposer } from "./RemoteAttachmentComposer";
+export { RemoteChatComposers } from "./RemoteChatComposers";
 import { RemoteAgentActions } from "./RemoteAgentActions";
 import { remoteStatusClassFor } from "./remoteAgentStatus";
 import { useRemoteStore } from "./useRemoteStore";
@@ -440,17 +440,6 @@ function applyRemoteMirrorLayout(
   scrollSurface.style.overflowY = fit.pan_y ? "auto" : "hidden";
 }
 
-function chatInputDisabledReason(status: string | null | undefined): string | null {
-  const normalized = (status ?? "").toLowerCase();
-  if (!normalized) return null;
-  if (normalized.includes("action")) return null;
-  if (normalized.includes("off")) return "Agent is off";
-  if (normalized.includes("headless")) return "Agent is headless";
-  if (normalized.includes("paused")) return "Agent is paused";
-  if (normalized.includes("error")) return "Agent is in an error state";
-  return null;
-}
-
 export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({ agent }) => {
   const activeAgentViewMode = useRemoteStore((state) => state.activeAgentViewMode);
   const terminalLoading = useRemoteStore((state) => state.terminalLoading);
@@ -470,7 +459,6 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
   const loadChatDetail = useRemoteStore((state) => state.loadActiveAgentChatDetail);
   const loadChatStepDetail = useRemoteStore((state) => state.loadActiveAgentChatStepDetail);
   const sending = useRemoteStore((state) => state.sending);
-  const composerActivation = useRemoteStore((state) => state.composerActivation);
   const closeAgent = useRemoteStore((state) => state.closeAgent);
   const setActiveAgentViewMode = useRemoteStore((state) => state.setActiveAgentViewMode);
   const refreshActiveAgentTerminal = useRemoteStore((state) => state.refreshActiveAgentTerminal);
@@ -500,11 +488,9 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
       void refreshActiveAgentTerminal();
     }
   };
-  const disabledReason = chatInputDisabledReason(agent.status);
-
   return (
     <main
-      className="wardian-chat-pane flex h-dvh overflow-hidden flex-col bg-wardian-bg text-primary"
+      className="flex h-dvh min-h-0 flex-1 flex-col overflow-hidden bg-wardian-bg text-primary"
       data-testid="remote-agent-detail"
     >
       <header className="shrink-0 border-b border-wardian-border bg-wardian-bg/95 px-3 py-3 backdrop-blur">
@@ -589,12 +575,6 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
         <TerminalPane agent={agent} loading={terminalLoading} error={terminalError} endRef={contentEndRef} />
       )}
 
-      <div hidden={activeAgentViewMode !== "chat"} className="shrink-0">
-        <RemoteAttachmentComposer key={agent.session_id} agent={agent} disabledReason={disabledReason}
-          activation={composerActivation} conversationId={scopePage?.conversation_id} sourceEpoch={scopePage?.source_epoch}
-          inactive={activeAgentViewMode !== "chat" || sending}
-          sendText={sendPromptToActiveAgent} onAccepted={() => { void refreshActiveAgentChat(); }} />
-      </div>
     </main>
   );
 };

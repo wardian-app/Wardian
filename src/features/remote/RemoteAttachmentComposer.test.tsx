@@ -130,6 +130,22 @@ describe("remote attachment composer", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Send failed");
     expect(sendText).toHaveBeenCalledOnce();
   });
+
+  it("keeps an unverified draft editable without dispatching its queued prompt", async () => {
+    const view = (conversationId: string, status: string, automaticDeliveryBlocked: boolean) => <RemoteAttachmentComposer
+      agent={{ ...agent, status }} conversationId={conversationId} automaticDeliveryBlocked={automaticDeliveryBlocked}
+      disabledReason={null} sendText={sendText} onAccepted={onAccepted} />;
+    const { rerender } = render(view("unverified", "Working", true));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Wait for the verified conversation" } });
+    fireEvent.click(screen.getByRole("button", { name: "Queue prompt" }));
+    expect(screen.getByText(/Queued until idle/)).toBeVisible();
+    rerender(view("unverified", "Idle", true));
+    expect(sendText).not.toHaveBeenCalled();
+    rerender(view('["conversation","epoch"]', "Idle", false));
+    expect(screen.queryByText(/Queued until idle/)).toBeNull();
+    expect(screen.getByRole("textbox")).toHaveValue("Wait for the verified conversation");
+    expect(sendText).not.toHaveBeenCalled();
+  });
   it("preserves an uncertain send and recovers its receipt without replay", async () => {
     vi.mocked(remoteClient.sendPrompt).mockRejectedValue(new TypeError("lost response"));
     const lookup = vi.spyOn(remoteClient, "getAttachmentSubmission").mockResolvedValue({ submission_id: "same", state: "accepted" });

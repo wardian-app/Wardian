@@ -77,6 +77,7 @@ export const RemoteMobileApp: React.FC = () => {
   const load = useRemoteStore((state) => state.load);
   const refresh = useRemoteStore((state) => state.refresh);
   const disconnectStatusStream = useRemoteStore((state) => state.disconnectStatusStream);
+  const composerSession = useRemoteStore((state) => state.composerSession);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsOpenRef = useRef(false);
   const resumeRefreshInFlightRef = useRef(false);
@@ -177,16 +178,6 @@ export const RemoteMobileApp: React.FC = () => {
     return <Suspense fallback={<RemoteSurfaceFallback />}>{pairingView}</Suspense>;
   }
 
-  if (activeAgent) {
-    if (!detail) return <RemoteSurfaceFallback />;
-    if ("error" in detail) throw detail.error;
-    return (
-      <Suspense fallback={<RemoteSurfaceFallback />}>
-        <detail.RemoteAgentDetailView agent={activeAgent} />
-      </Suspense>
-    );
-  }
-
   const openSettings = () => {
     setSettingsOpen(true);
     try {
@@ -216,36 +207,46 @@ export const RemoteMobileApp: React.FC = () => {
     setSettingsOpen(false);
   };
 
-  if (settingsOpen) {
-    return (
+  const surface = () => {
+    if (activeAgent) {
+      if (!detail) return <RemoteSurfaceFallback />;
+      if ("error" in detail) throw detail.error;
+      return <Suspense fallback={<RemoteSurfaceFallback />}>
+        <detail.RemoteAgentDetailView agent={activeAgent} />
+      </Suspense>;
+    }
+    if (settingsOpen) return (
       <Suspense fallback={<RemoteSurfaceFallback />}>
         <RemoteSettingsView onClose={closeSettings} />
       </Suspense>
     );
-  }
 
-  return (
-    <main className="flex h-dvh flex-col overflow-hidden bg-wardian-bg text-primary" data-testid="remote-mobile-app">
-      {activeRemoteTab === "watchlist" ? (
-        <RemoteWatchlistView onOpenSettings={openSettings} />
-      ) : activeRemoteTab === "automations" ? (
-        <Suspense fallback={<RemoteSurfaceFallback />}>
-          <RemoteAutomationsView />
-        </Suspense>
-      ) : activeRemoteTab === "queue" ? (
-        <Suspense fallback={<RemoteSurfaceFallback />}>
-          <RemoteInboxView />
-        </Suspense>
-      ) : activeRemoteTab === "garden" ? (
-        <Suspense fallback={<RemoteSurfaceFallback />}>
-          <RemoteGardenView memory={gardenMemory} />
-        </Suspense>
-      ) : (
-        <RemoteLibraryPlaceholder />
-      )}
-      <RemoteBottomNav />
-    </main>
-  );
+    return <main className="flex h-dvh flex-col overflow-hidden bg-wardian-bg text-primary" data-testid="remote-mobile-app">
+        {activeRemoteTab === "watchlist" ? (
+          <RemoteWatchlistView onOpenSettings={openSettings} />
+        ) : activeRemoteTab === "automations" ? (
+          <Suspense fallback={<RemoteSurfaceFallback />}>
+            <RemoteAutomationsView />
+          </Suspense>
+        ) : activeRemoteTab === "queue" ? (
+          <Suspense fallback={<RemoteSurfaceFallback />}>
+            <RemoteInboxView />
+          </Suspense>
+        ) : activeRemoteTab === "garden" ? (
+          <Suspense fallback={<RemoteSurfaceFallback />}>
+            <RemoteGardenView memory={gardenMemory} />
+          </Suspense>
+        ) : (
+          <RemoteLibraryPlaceholder />
+        )}
+        <RemoteBottomNav />
+      </main>;
+  };
+
+  return <div className={`flex h-dvh flex-col overflow-hidden${activeAgent ? " wardian-chat-pane" : ""}`}>
+    {surface()}
+    {detail && !("error" in detail) && <detail.RemoteChatComposers key={composerSession} />}
+  </div>;
 };
 
 function RemoteLibraryPlaceholder() {
