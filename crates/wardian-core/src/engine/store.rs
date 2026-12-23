@@ -22,6 +22,14 @@ pub fn append_event(root: &Path, ev: &Event) -> crate::engine::Result<()> {
     Ok(())
 }
 
+/// Flush run events before publishing evidence that refers to their tail.
+pub(super) fn sync_events(root: &Path) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(root.join(EVENTS))?
+        .sync_all()
+}
+
 /// Read all events in order from `<root>/events.jsonl` (empty if absent).
 pub fn read_events(root: &Path) -> crate::engine::Result<Vec<Event>> {
     let path = root.join(EVENTS);

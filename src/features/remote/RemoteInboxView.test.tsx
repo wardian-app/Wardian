@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QueueItem } from "../../types";
 import { publishAgentNames } from "../agents/useAgentNameStore";
@@ -224,6 +224,69 @@ describe("RemoteInboxView", () => {
     expect(sendPromptToAgent).toHaveBeenCalledWith("agent-1", "1", "action-1");
     expect(runInboxAction).toHaveBeenCalledWith("mark_read", "action-1");
     expect(runInboxAction).toHaveBeenCalledWith("resolve_approval", "approval-1", "Approve");
+  });
+
+  it("keeps filtered decisions reachable above mobile history and submits only one choice", async () => {
+    const runInboxAction = vi.fn().mockResolvedValue(undefined);
+    const history: QueueItem[] = Array.from({ length: 2_000 }, (_, index) => ({
+      id: `update-${index}`, type: "agent_update", timestamp: 500 - index,
+      read: false, notification_title: `Fleet update ${index}`,
+    }));
+    const approval = (id: string, status: QueueItem["notification_status"]): QueueItem => ({
+      id, type: "approval_request", timestamp: 10, read: status !== "awaiting_reply",
+      inbox_notification_id: id, notification_title: id, notification_status: status,
+      approval_choices: ["Approve", "Reject"],
+    });
+    useRemoteStore.setState({
+      runInboxAction,
+      remoteQueueItems: [approval("Expired decision", "expired"), ...history,
+        approval("Pending decision A", "awaiting_reply"), approval("Pending decision B", "awaiting_reply")],
+    });
+    render(<RemoteInboxView />);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Filter Inbox events" }), { target: { value: "agent_update" } });
+    expect(screen.getByRole("status")).toHaveTextContent("2 items need attention outside this filter.");
+    fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+    const choices = screen.getAllByLabelText("Approval choices");
+    expect(choices).toHaveLength(2);
+    expect(screen.getByText("Approval expired")).toBeInTheDocument();
+    expect(screen.queryByText("Fleet update 17")).not.toBeInTheDocument();
+    fireEvent.click(within(choices[1]).getByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(runInboxAction).toHaveBeenCalledTimes(1));
+    expect(runInboxAction).toHaveBeenCalledWith("resolve_approval", "Pending decision B", "Reject");
+    expect(within(choices[0]).getByRole("button", { name: "Reject" })).toBeEnabled();
+  });
+
+  it("preserves a loaded decision and its action state when another decision resolves", async () => {
+    const items: QueueItem[] = Array.from({ length: 25 }, (_, index) => ({
+      id: `approval-${index}`, type: "approval_request", timestamp: 500 - index, read: false,
+      inbox_notification_id: `approval-${index}`, notification_title: `Decision ${index}`,
+      notification_status: "awaiting_reply", approval_choices: ["Approve", "Reject"],
+    }));
+    let failHeldAction!: (error: Error) => void;
+    const heldAction = new Promise<void>((_, reject) => { failHeldAction = reject; });
+    const runInboxAction = vi.fn(async (_action: string, id?: string) => {
+      if (id === "approval-24") return heldAction;
+      useRemoteStore.setState({
+        remoteQueueItems: items.map((item) => item.id === id
+          ? { ...item, read: true, notification_status: "completed" }
+          : item),
+      });
+    });
+    useRemoteStore.setState({ remoteQueueItems: items, runInboxAction });
+    render(<RemoteInboxView />);
+    fireEvent.click(screen.getByRole("button", { name: "Load older Inbox items" }));
+    const heldCard = screen.getByText("Decision 24").closest("article")!;
+    const heldButton = within(heldCard).getByRole("button", { name: "Reject" });
+    fireEvent.click(heldButton);
+    expect(heldButton).toBeDisabled();
+
+    fireEvent.click(within(screen.getByText("Decision 0").closest("article")!).getByRole("button", { name: "Approve" }));
+    expect(screen.getByText("Decision 24").closest("article")).toBe(heldCard);
+    expect(heldButton).toBeDisabled();
+    await act(async () => failHeldAction(new Error("Could not record this decision")));
+    expect(within(heldCard).getByRole("alert")).toHaveTextContent("Could not record this decision");
+    expect(heldButton).toBeEnabled();
   });
 
   it("renders structured provider questions without numeric response buttons", () => {

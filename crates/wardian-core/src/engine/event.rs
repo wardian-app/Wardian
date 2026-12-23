@@ -21,6 +21,10 @@ pub struct InboxWorkflowSource {
 pub struct Event {
     pub seq: u64,
     pub ts: String,
+    /// Optional evidence owned by the startup recovery writer. Kept opaque to
+    /// replay so unsupported evidence cannot change the run's outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_recovery: Option<serde_json::Value>,
     #[serde(flatten)]
     pub kind: EventKind,
 }
@@ -31,12 +35,18 @@ impl Event {
         Self {
             seq,
             ts: chrono::Utc::now().to_rfc3339(),
+            restart_recovery: None,
             kind,
         }
     }
     /// Construct with an explicit timestamp (used when replaying/testing).
     pub fn at(seq: u64, ts: String, kind: EventKind) -> Self {
-        Self { seq, ts, kind }
+        Self {
+            seq,
+            ts,
+            restart_recovery: None,
+            kind,
+        }
     }
 }
 

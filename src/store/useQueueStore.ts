@@ -5,7 +5,7 @@ import { extractQueueContent, extractTerminalQueueContent } from "../utils/statu
 import { AutomationTelemetryEvent } from "../types/automation";
 import { DEFAULT_QUEUE_PREFERENCES, normalizeQueuePreferences, normalizeQueueSoundVolume } from "../features/queue/queueFilters";
 import { dispatchQueueNotification } from "../features/queue/queueNotifications";
-import { isClearableLegacyCompletion, isProviderTurnNotice, providerChoiceAcknowledgementUnresolved } from "../features/queue/queueTriage";
+import { isClearableLegacyCompletion, isProviderTurnNotice, queueItemNeedsAttention } from "../features/queue/queueTriage";
 import { parseProviderQuestionEvents } from "../features/queue/providerQuestions";
 
 export const QUEUE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days - future settings hook-in point
@@ -13,20 +13,13 @@ const SUMMARY_MAX_CHARS = 500;
 const DEDUP_WINDOW_MS = 1_000;
 let persistQueue: Promise<void> = Promise.resolve();
 let queueMutationRevision = 0;
+let inboxNotificationPageRevision = 0;
 let loadItemsInFlight: Promise<void> | null = null;
 
 type AutomationRunIdentity = {
   automation_id: string;
   automation_run_id: string;
 };
-
-function readProtected(item: QueueItem) {
-  return Boolean(
-    item.automation_approval
-      || (item.type === "approval_request" && item.notification_status === "awaiting_reply")
-      || providerChoiceAcknowledgementUnresolved(item),
-  );
-}
 
 interface QueueState {
   items: QueueItem[];
@@ -123,7 +116,7 @@ function persistItems(
 ) {
   const legacyItems = items.filter(
     (item) => !item.inbox_notification_id && !item.automation_approval && !item.dismissed,
-  );
+  ).map(({ restart_recovery: _evidence, ...item }) => item);
   const readNotificationAcknowledgements = new Set([
     ...readNotificationIds,
     ...items
@@ -239,6 +232,7 @@ interface AutomationInboxTerminalDto {
   summary?: string;
   updated_at?: string;
   automation_agent?: QueueItem["automation_agent"];
+  restart_recovery?: QueueItem["restart_recovery"];
 }
 
 async function loadAutomationApprovalItems(): Promise<QueueItem[]> {
@@ -282,6 +276,7 @@ async function loadAutomationTerminalItems(): Promise<QueueItem[]> {
       automation_run_id: run.run_instance_id,
       automation_name: run.automation_name,
       automation_agent: run.automation_agent,
+      restart_recovery: run.restart_recovery,
       status: run.status,
       error: run.error,
       summary: run.summary ? boundSummary(run.summary) : undefined,
@@ -374,6 +369,7 @@ export const useQueueStore = create<QueueState>((set, get) => ({
         const items = [...notificationResult.items, ...automationApprovals, ...reconciledTerminals, ...legacyItems]
           .sort((left, right) => right.timestamp - left.timestamp);
         if (loadRevision !== queueMutationRevision) return;
+        inboxNotificationPageRevision += 1;
         set({
           items,
           inboxNotificationsTruncated: notificationResult.truncated,
@@ -403,10 +399,15 @@ export const useQueueStore = create<QueueState>((set, get) => ({
   async loadMoreInboxNotifications() {
     const offset = get().inboxNotificationsNextOffset;
     if (offset === null || get().loadingMoreInboxNotifications) return;
+    const pageRevision = inboxNotificationPageRevision;
+    const mutationRevision = queueMutationRevision;
     set({ loadingMoreInboxNotifications: true });
     try {
       const readNotificationIds = new Set(get()._readNotificationIds);
       const page = await loadInboxNotificationItems(readNotificationIds, offset);
+      // The first page can also include older pending approvals. A late page
+      // must not reopen a decision that changed during loading.
+      if (pageRevision !== inboxNotificationPageRevision || mutationRevision !== queueMutationRevision) return;
       set((state) => {
         const existing = new Map(
           state.items
@@ -436,6 +437,7 @@ export const useQueueStore = create<QueueState>((set, get) => ({
   },
 
   async resolveApprovalRequest(item, choice) {
+    const notificationId = item.automation_approval ? undefined : item.inbox_notification_id;
     if (item.automation_approval) {
       await invoke("automation_approve", {
         blueprintId: item.automation_approval.blueprint_id,
@@ -446,9 +448,23 @@ export const useQueueStore = create<QueueState>((set, get) => ({
         actor: "user",
         note: null,
       });
-    } else if (item.inbox_notification_id) {
-      await invoke("resolve_inbox_notification", { notificationId: item.inbox_notification_id, choice });
+    } else if (notificationId) {
+      await invoke("resolve_inbox_notification", { notificationId, choice });
+    } else {
+      return get().loadItems();
     }
+
+    queueMutationRevision += 1;
+    if (notificationId) {
+      set((state) => ({
+        items: state.items.map((candidate) => candidate.inbox_notification_id === notificationId
+          ? { ...candidate, notification_status: "completed", approval_decision: choice, read: true }
+          : candidate),
+      }));
+    }
+    // A first-page request already in flight may have read the open decision.
+    // Allow it to settle, then load again after the successful mutation.
+    await loadItemsInFlight;
     await get().loadItems();
   },
 
@@ -613,7 +629,7 @@ export const useQueueStore = create<QueueState>((set, get) => ({
   dismissItem(id) {
     set((s) => {
       const item = s.items.find((candidate) => candidate.id === id);
-      if (item && readProtected(item)) return {};
+      if (item && queueItemNeedsAttention(item)) return {};
       if (item && isProviderTurnNotice(item)) {
         void persistDismissedAgentCompletions([id]).then((persisted) => {
           if (persisted) return;
@@ -661,7 +677,7 @@ export const useQueueStore = create<QueueState>((set, get) => ({
   markAllRead() {
     queueMutationRevision += 1;
     set((s) => {
-      const next = s.items.map((i) => (readProtected(i) ? i : { ...i, read: true }));
+      const next = s.items.map((i) => (queueItemNeedsAttention(i) ? i : { ...i, read: true }));
       const readNotificationIds = [...new Set([
         ...s._readNotificationIds,
         ...next

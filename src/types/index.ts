@@ -524,6 +524,13 @@ export interface QueueItem {
     automation_run_id?: string;
     automation_name?: string;
     automation_agent?: AutomationInboxAgent | null;
+    /** Verified membership in one startup recovery decision. */
+    restart_recovery?: {
+        version: number;
+        decision_id: string;
+        event_id: string;
+        event_seq: number;
+    } | null;
     status?: "completed" | "failed";
     error?: string;
     // shared

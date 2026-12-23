@@ -35,6 +35,7 @@ Old automation system commands such as `run_automation`, `stop_all_triggers`,
 - **`dismiss_agent_completions`**: Writes durable dismissal tombstones for backend-owned provider completion items.
 - **`load_queue_preferences` / `save_queue_preferences`**: Load or persist per-event-type Inbox visibility, desktop alert, and sound alert preferences.
 - **`list_inbox_notifications` / `resolve_inbox_notification`**: Read and resolve durable agent-created updates and manual approval requests from the interaction store.
+  The first interactive Inbox page includes open manual approvals that fall outside the chronological history window. Continuation offsets still count chronological history rows. The managed Inbox list keeps its chronological paging contract.
 - **`list_automation_inbox_approvals`**: Project native automation Approval nodes for Inbox while leaving automation state authoritative.
 - **`list_provider_readiness`**: Returns install/auth readiness for provider commands before spawn. This is separate from live provider input readiness, which is tracked per agent runtime generation.
 

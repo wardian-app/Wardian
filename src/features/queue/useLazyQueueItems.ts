@@ -4,18 +4,11 @@ const INITIAL_QUEUE_RENDER_LIMIT = 20;
 const QUEUE_RENDER_CHUNK_SIZE = 20;
 const QUEUE_LOAD_MORE_THRESHOLD_PX = 160;
 
-function queueItemsKey<T extends { id: string }>(items: T[]) {
-  if (items.length === 0) return "empty";
-  return `${items.length}:${items[0]?.id ?? ""}:${items[items.length - 1]?.id ?? ""}`;
-}
-
 /**
- * Keeps older Inbox entries out of the DOM until the reader reaches the end
- * of the visible history. Inbox items are newest-first, so the initial window
- * retains the updates most likely to need attention.
+ * Limits the rendered window for each filter. Status updates may reorder or
+ * remove items without resetting the window containing pending decisions.
  */
-export function useLazyQueueItems<T extends { id: string }>(items: T[]) {
-  const key = queueItemsKey(items);
+export function useLazyQueueItems<T>(items: T[], key: string) {
   const [progress, setProgress] = useState({ key, limit: INITIAL_QUEUE_RENDER_LIMIT });
   const renderLimit = progress.key === key ? progress.limit : INITIAL_QUEUE_RENDER_LIMIT;
 

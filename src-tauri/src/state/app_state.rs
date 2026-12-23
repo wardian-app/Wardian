@@ -573,6 +573,14 @@ impl Default for AppState {
     fn default() -> Self {
         let mut sys = sysinfo::System::new_all();
         sys.refresh_all();
+        Self::with_system_metrics(sys)
+    }
+}
+
+impl AppState {
+    /// Construct app state with its metrics collector. Fixtures can supply an
+    /// empty collector to exercise commands without enumerating host processes.
+    pub(crate) fn with_system_metrics(sys: sysinfo::System) -> Self {
         Self {
             workbench_io_lock: Arc::new(Mutex::new(())),
             queue_io_lock: Mutex::new(()),
