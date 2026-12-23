@@ -159,7 +159,15 @@ export function useTerrainChanges(options: TerrainChangesOptions): TerrainChange
   // waits on this: starting with the default and correcting afterwards would
   // spend a `git status` per root on a question nobody asked.
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      // We miss change notifications while hidden. An uninterrupted pan
+      // can reuse the cache, but the next visit needs fresh evidence.
+      setBaselineLoaded(false);
+      setChanges(held => held.size ? new Map() : held);
+      setErrors(held => held.size ? new Map() : held);
+      setWithoutGit(held => held.size ? new Set() : held);
+      return;
+    }
     let active = true;
     void Promise.resolve(invoke<ChangeReviewPrefs>("load_change_review_prefs"))
       .then((prefs) => {
@@ -172,14 +180,16 @@ export function useTerrainChanges(options: TerrainChangesOptions): TerrainChange
       });
     return () => {
       active = false;
+      inFlight.current = new Set();
     };
   }, [enabled]);
 
   const load = useCallback(
     async (targets: readonly string[]) => {
-      const queue = targets.filter((root) => !inFlight.current.has(root));
+      const batch = inFlight.current;
+      const queue = targets.filter((root) => !batch.has(root));
       if (queue.length === 0) return;
-      for (const root of queue) inFlight.current.add(root);
+      for (const root of queue) batch.add(root);
 
       // A fixed pool rather than `Promise.all`: each call is a `git status` on a
       // real repository, and firing thirty-seven at once is a disk-bound stall
@@ -188,12 +198,13 @@ export function useTerrainChanges(options: TerrainChangesOptions): TerrainChange
       const worker = async () => {
         for (;;) {
           const index = cursor++;
-          if (index >= queue.length) return;
+          if (batch !== inFlight.current || index >= queue.length) return;
           const root = queue[index];
           try {
             const response = await invoke<ChangeReviewLoadResponse>("load_change_review", {
               request: { cwd: root, baseline, agent_id: null },
             });
+            if (batch !== inFlight.current) return;
             if (!response) continue;
             setErrors((current) => { if (!current.has(root)) return current; const next = new Map(current); next.delete(root); return next; });
             setWithoutGit((current) => {
@@ -218,6 +229,7 @@ export function useTerrainChanges(options: TerrainChangesOptions): TerrainChange
               return next;
             });
           } catch (error) {
+            if (batch !== inFlight.current) return;
             setErrors((current) => new Map(current).set(root, String(error)));
             // A root that cannot be reviewed renders as unpainted ground. The
             // change-review spec is explicit that a failure here degrades the
@@ -229,7 +241,7 @@ export function useTerrainChanges(options: TerrainChangesOptions): TerrainChange
               return next;
             });
           } finally {
-            inFlight.current.delete(root);
+            batch.delete(root);
           }
         }
       };

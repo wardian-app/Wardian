@@ -6,6 +6,75 @@ import { GARDEN_DETAIL_WHEEL_ZOOM_STEP, GARDEN_WHEEL_ZOOM_STEP } from "../../src
 const garden = (page: Page) => surfacePanel(page, "garden");
 const agentCell = (page: Page) => garden(page).locator(`[data-garden-cell="agent:${GARDEN_AGENT}"]`);
 const breadcrumb = (page: Page) => garden(page).getByRole("navigation", { name: "Garden breadcrumb" });
+
+test("Garden overview anchors wheel zoom, exposes evidence and restores a district after exploring", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await installGardenCompositionMock(page, { extraAgents: 198 });
+  await page.goto("/");
+  const view = garden(page);
+  const map = view.getByRole("region", { name: "Garden map" });
+  const camera = async () => (await map.getAttribute("data-camera"))!.split(",").map(Number);
+  await expect(map).toHaveAttribute("data-camera", /.+/, { timeout: 30_000 });
+  await page.evaluate(() => {
+    const mock = (window as unknown as { __WARDIAN_WORKBENCH_IPC_MOCK__: {
+      agents: { session_id: string }[];
+      emit: (name: string, payload: unknown) => void;
+    } }).__WARDIAN_WORKBENCH_IPC_MOCK__;
+    mock.emit("agent-metrics", mock.agents.map(({ session_id }, index) => ({
+      session_id, current_status: index % 53 === 1 ? "Error" : index % 17 === 2 ? "Action Required" :
+        index % 3 ? "Idle" : "Processing...", cpu_usage: 0, memory_mb: 1, uptime_seconds: 1,
+      query_count: 0, init_timestamp: null, log_path: null,
+    })));
+  });
+  await expect(view.getByRole("button", { name: /Show [1-9]\d* alerts/ })).toBeVisible();
+  const image = async (name: string) => {
+    if (process.env.WARDIAN_GARDEN_ZOOM_SCREENSHOTS) {
+      await view.locator(".garden-atlas").screenshot({ path: `${process.env.WARDIAN_GARDEN_ZOOM_SCREENSHOTS}/${name}.png` });
+    }
+  };
+  await image("districts");
+  const [x, y, scale] = await camera();
+  await map.press("ArrowRight");
+  await expect.poll(async () => (await camera())[0]).toBeLessThan(x);
+  await map.press("0");
+  await expect.poll(camera).toEqual([x, y, scale]);
+  const rect = await box(map);
+  const point = { x: Math.round(rect.width * .4), y: Math.round(rect.height * .6) };
+  await page.mouse.move(rect.x + point.x, rect.y + point.y);
+  await page.mouse.wheel(0, -120);
+  await expect.poll(async () => (await camera())[2]).toBeGreaterThan(scale);
+  const [dx, dy, zoom] = await camera();
+  expect(dx + (point.x - x) * zoom / scale).toBeCloseTo(point.x, 0);
+  expect(dy + (point.y - y) * zoom / scale).toBeCloseTo(point.y, 0);
+  await view.getByRole("button", { name: "Fit Garden" }).click();
+  await map.click({ position: { x, y } });
+  await expect(view.locator(".atlas-level")).toHaveText("Groups");
+  await image("groups");
+  const [cx, cy, z] = await camera();
+  await map.click({ position: { x: cx - 160 * z, y: cy - 132 * z } });
+  await expect(view.locator(".atlas-level")).toHaveText("Agents");
+  await map.click({ position: { x: rect.width / 2 + 36 * 1.35, y: rect.height / 2 } });
+  await expect(view.getByRole("region", { name: "Selected agent" })).toBeVisible();
+  await view.getByRole("button", { name: "Back one level" }).click();
+  expect(await camera()).toEqual([cx, cy, z]);
+  await view.getByRole("button", { name: "Communication", exact: true }).click();
+  await expect(view.locator(".atlas-count")).toContainText("2 Agents in recent pairs");
+  await view.locator(".atlas-count").click();
+  await view.getByRole("button", { name: /Moss Designer/ }).click();
+  await view.getByRole("button", { name: "1 recent contact" }).click();
+  await expect(view.getByRole("button", { name: /Fern Reviewer/ })).toBeVisible();
+  await view.getByRole("button", { name: "Close directory" }).click();
+  await image("communication");
+  await view.getByRole("button", { name: "Changes", exact: true }).click();
+  await expect(view.getByText("2 attributed files", { exact: true })).toBeVisible();
+  const before = await camera();
+  await image("individual");
+  await view.getByRole("button", { name: "Explore", exact: true }).click();
+  await expect(breadcrumb(page)).toContainText("Moss Designer");
+  await view.getByRole("button", { name: "Back to overview" }).click();
+  await expect(map).toHaveAttribute("data-camera", before.join(","));
+  await expect(view.getByRole("region", { name: "Selected agent" })).toContainText("Moss Designer");
+});
 async function box(locator: Locator) {
   const value = await locator.boundingBox();
   if (!value) throw new Error("World cell has no screen bounds");

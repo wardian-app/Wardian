@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from "react";
 import { Maximize, Minus, Plus } from "lucide-react";
 import { agentMonogram } from "../garden/agentMonogram";
+import { ATLAS_THRESHOLD } from "../garden/atlasLayout";
+import { GardenAtlas } from "../garden/GardenAtlas";
 import { agentLabelWidths, districtBand, districtPopulations, WORKSTREAM_MIN_EXTENT, type DistrictPopulation } from "../garden/canvasHierarchy";
 import { canvasWorldViewport, pointInCanvasViewport, rectInCanvasViewport } from "../garden/canvasVisibility";
 import { COMMONS_DISTRICT_ID } from "../garden/districts";
@@ -30,6 +32,24 @@ function populationRing(population: DistrictPopulation): string {
 }
 
 export function RemoteGardenView({ memory }: { memory: RefObject<RemoteGardenMemory> }) {
+  const agents = useRemoteStore(state => state.agents);
+  const teams = useRemoteStore(state => state.teams);
+  const openAgent = useRemoteStore(state => state.openAgent);
+  const [overview, show] = useState(memory.current.overview);
+  const large = agents.length >= ATLAS_THRESHOLD;
+  const projected = useMemo(() => agents.map(agent => ({
+    id: agent.session_id, label: agent.session_name, status: agent.status,
+    role: agent.agent_class, folder: agent.workspace,
+  })), [agents]);
+  const toggle = (next: boolean) => show(memory.current.overview = next);
+  useLayoutEffect(() => { if (large && memory.current.overview === undefined) show(memory.current.overview = true); }, [large, memory]);
+  if (overview ?? large) return <GardenAtlas remote agents={projected} teams={teams}
+    memory={memory.current.atlas ??= {}} onOpen={id => void openAgent(id)}
+    onExit={() => toggle(false)} />;
+  return <LocalGarden memory={memory} onOverview={() => toggle(true)} />;
+}
+
+function LocalGarden({ memory, onOverview }: { memory: RefObject<RemoteGardenMemory>; onOverview: () => void }) {
   const agents = useRemoteStore((state) => state.agents);
   const teams = useRemoteStore((state) => state.teams);
   const openAgent = useRemoteStore((state) => state.openAgent);
@@ -187,6 +207,7 @@ export function RemoteGardenView({ memory }: { memory: RefObject<RemoteGardenMem
       </div>
       <header className="remote-garden-heading">
         <h1 id="remote-garden-title">Garden</h1>
+        <button type="button" className="garden-atlas-launch" onClick={onOverview}>Overview</button>
         {units.length > 0 && <p>{units.length} {units.length === 1 ? "agent" : "agents"} · {districts.size} {districts.size === 1 ? "district" : "districts"}</p>}
       </header>
       {units.length === 0 ? <p className="remote-garden-empty" role="status">No agents in this Garden.</p> : (

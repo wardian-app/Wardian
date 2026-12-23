@@ -17,6 +17,44 @@ they changed, and what evidence supports a memory or run stage.
 *Agent cells share stable workstream geography with workspace ground and
 situated routines.*
 
+## From the organization to one agent
+
+Choose **Overview** to see the whole roster. Garden starts here automatically
+at 96 agents. The top-left arrow opens the full local Garden at any size.
+That detailed map can be slow on large rosters. Each ring summarizes a district or part of a large district.
+The colored segments show status, and the small badges count agents in error
+or waiting for action. Use the alert count to find those agents at any scale.
+
+Select a ring to see its groups, then a group to see individual agents. Use
+**Find agent** to jump directly by name, team, workspace label, class or status.
+Select an agent to **Open agent**, or choose **Explore** on desktop to enter
+the existing Garden composition with nearby agents. **Back to overview** returns
+to the same spot. The map remembers its camera and selection while the surface
+is open. Overview navigation leaves the local Garden's saved layout alone.
+
+Drag to pan. Wheel or pinch around the point of interest. With the map focused,
+use the arrow keys, **+**, **−**, **0** to fit and **Escape** to step back.
+Explicit jumps respect reduced motion. The directory provides a keyboard route
+to every visible agent, including those outside the viewport.
+
+| Layer | What the count means |
+| --- | --- |
+| Activity | Agents processing, running headless or restoring. District centers show population. |
+| Attention | Agents in error or requiring action. |
+| Communication | Agents in recent pairs from Graph. Select an agent to isolate its links and list its contacts. Only pairs with both ends visible appear. |
+| Changes | Agents with attributed file changes under the workspace review baseline. Select an agent for its attributed file count. |
+
+Paired Remote offers Activity and Attention using its shared roster. Desktop
+adds Communication and Changes. Pair history can be truncated. Changes reads
+up to 32 workspaces at a time, prioritizing the selected agent, and marks
+partial coverage. An absent link or change does not establish inactivity.
+
+The overview reuses district ring slots and places up to 48 agents in a plot.
+Groups are spatial subdivisions, not additional teams. For very wide views
+nearby plots roll up into regions. A watchlist masks agents after placement,
+so switching lists keeps the same coordinates. The overview keeps these seats
+in memory. The local Garden below uses the more detailed placement rules.
+
 ## How Position Is Decided
 
 Each unit is described by **facets** taken from records Wardian already keeps —

@@ -92,6 +92,8 @@ export async function installGardenCompositionMock(page: Page, options: {
       { path: `${GARDEN_ROOT}/README.md`, content: "Unchanged workspace introduction." },
     ],
     responses: {
+      get_pair_activity: { pairs: [{ a: GARDEN_AGENT, b: "garden-reviewer", last_message_at: timestamp,
+        active_ask: false, awaiting_reply_from: null }], truncated: false },
       memory_list: options.memoryCount ? Array.from({ length: options.memoryCount }, (_, index) => index === 0 ? memory : {
         ...memory, memory_id: `dense-memory-${index}`, revision_id: `dense-revision-${index}`,
         text: `Memory ${index}: Preserve the agent geography and inspect the supporting evidence.`,

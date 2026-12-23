@@ -1,4 +1,5 @@
 import type { AgentTeam } from "../../layout/watchlist/types";
+import type { AtlasMemory } from "../garden/atlasLayout";
 import type { RemoteAgentSummary } from "../../types/remote";
 import { COMMONS_DISTRICT_ID } from "../garden/districts";
 import { entityKey, agentRef } from "../garden/entityRef";
@@ -22,6 +23,8 @@ function computeGeometry(signature: string, input: Parameters<typeof computeGard
 }
 
 export interface RemoteGardenMemory {
+  atlas?: AtlasMemory;
+  overview?: boolean;
   geometry?: ReturnType<typeof computeGeometry>;
   camera?: { transform: FitTransform; size: ViewportSize };
 }

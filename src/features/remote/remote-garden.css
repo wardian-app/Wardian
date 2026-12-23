@@ -145,6 +145,7 @@
 }
 
 .remote-garden-heading h1 { font-size: 20px; font-weight: 700; }
+.remote-garden-heading .garden-atlas-launch { position: absolute; right: 12px; top: max(10px, env(safe-area-inset-top)); min-height: 44px; }
 .remote-garden-heading p { color: var(--color-wardian-text-muted-neutral); font-size: 12px; }
 
 .remote-garden-controls {

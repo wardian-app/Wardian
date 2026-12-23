@@ -1716,7 +1716,7 @@ function AppBody() {
           revealAgentRequest={watchlistReveal?.surface_id === surface.surface_id ? watchlistReveal : null}
           state={normalizeGardenSurfaceState(restoredSurface)}
           visibility={visibility}
-          filteredAgents={filteredAgents}
+          allAgents={agents} filteredAgents={filteredAgents}
           teams={teams}
           activeList={activeList}
           interactions={agentInteractions}

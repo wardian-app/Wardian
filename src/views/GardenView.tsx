@@ -10,6 +10,9 @@ import {
   gardenLayoutSignature,
 } from "../features/garden/gardenProjection";
 import { GardenCanvas } from "../features/garden/GardenCanvas";
+import { GardenAtlas } from "../features/garden/GardenAtlas";
+import { ATLAS_THRESHOLD, type AtlasMemory } from "../features/garden/atlasLayout";
+import { deriveEffectiveStatus } from "../utils/statusUtils";
 import { unitKey, type GardenPosition, type GardenEntityRef } from "../features/garden/garden.types";
 import { enterGardenObject, gardenRecordKind, type GardenNavigationFrame, type GardenCamera, type GardenTimeLens } from "../features/garden/gardenNavigation";
 import { GardenAgentInterior } from "../features/garden/GardenAgentInterior";
@@ -98,6 +101,7 @@ function clampToDistrict(
 }
 
 export interface GardenViewProps {
+  allAgents?: AgentConfig[];
   revealAgentRequest?: AgentRevealRequest | null;
   visibility?: "visible" | "hidden";
   rendererActive?: boolean;
@@ -116,7 +120,50 @@ export interface GardenViewProps {
   onOpenAgentInGrid?: (agentId: string) => void;
 }
 
-export const GardenView: React.FC<GardenViewProps> = ({
+export function GardenView(props: GardenViewProps) {
+  const { allAgents = props.filteredAgents, filteredAgents, telemetry, offAgentIds } = props;
+  const [memory] = useState<AtlasMemory>({});
+  const [overview, setOverview] = useState<boolean>();
+  const [local, setLocal] = useState<{ ids: Set<string>; focus?: string }>();
+  const large = allAgents.length >= ATLAS_THRESHOLD;
+  const cells = useGardenStore(state => state.scene.districts.cells);
+  const visible = useMemo(() => new Set(filteredAgents.map(agent => agent.session_id)), [filteredAgents]);
+  const agents = useMemo(() => allAgents.map(agent => ({
+    id: agent.session_id, label: agent.session_name, role: agent.agent_class,
+    folder: agent.folder, git_worktree_source: agent.git_worktree_source, git_worktree_folder: agent.git_worktree_folder,
+    status: deriveEffectiveStatus("", undefined, telemetry[agent.session_id]?.current_status,
+      offAgentIds.has(agent.session_id) || agent.is_off),
+  })), [allAgents, telemetry, offAgentIds]);
+  useEffect(() => { if (large) setOverview(value => value ?? true); }, [large]);
+  const scoped = useMemo(() => local ? filteredAgents.filter(agent => local.ids.has(agent.session_id)) : filteredAgents,
+    [local, filteredAgents]);
+  const reveal = props.revealAgentRequest;
+  const newReveal = !!reveal && reveal.sequence !== memory.revealSequence;
+  useEffect(() => {
+    // Consume any scoped visit as well as the reveal, so a subsequent
+    // telemetry refresh cannot reinstate the previous composition.
+    if (newReveal || !scoped.length) setLocal(undefined);
+  }, [newReveal, scoped.length]);
+  if ((overview ?? large) && (!local || !scoped.length || newReveal)) {
+    if (props.rendererActive === false) return null;
+    return <GardenAtlas agents={agents} teams={props.teams} memory={memory} cells={cells} visible={visible}
+      reveal={reveal} onExit={() => { setLocal(undefined); setOverview(false); }}
+      onExplore={(ids, focus) => setLocal({ ids: new Set(ids), focus })}
+      onOpen={id => {
+        props.onSelectionChange(new Set([id]));
+        (props.onOpenAgent ?? props.onOpenAgentInGrid)?.(id);
+      }} />;
+  }
+  return <LocalGarden {...props} filteredAgents={scoped}
+    revealAgentRequest={local?.focus ? { agent_id: local.focus, sequence: 0 } : reveal}
+    initialSurfaceState={local ? undefined : props.initialSurfaceState}
+    onSurfaceStateChange={local ? undefined : props.onSurfaceStateChange}
+    scoped={!!local} onOverview={() => { setLocal(undefined); setOverview(true); }} />;
+}
+
+const LocalGarden: React.FC<GardenViewProps & { scoped: boolean; onOverview: () => void }> = ({
+  scoped,
+  onOverview,
   revealAgentRequest,
   filteredAgents,
   telemetry,
@@ -330,8 +377,8 @@ export const GardenView: React.FC<GardenViewProps> = ({
   const adoptSceneRef = useRef(adoptScene);
   adoptSceneRef.current = adoptScene;
   useEffect(() => {
-    adoptSceneRef.current(layout.scene, liveKeys);
-  }, [layout, liveKeys]);
+    if (!scoped) adoptSceneRef.current(layout.scene, liveKeys);
+  }, [layout, liveKeys, scoped]);
 
   // Fall back to an externally-selected single agent (e.g. chosen in Grid) when
   // there is no local Garden selection yet.
@@ -664,6 +711,7 @@ export const GardenView: React.FC<GardenViewProps> = ({
           <span className="garden-scale-badge" aria-hidden="true">{!currentFrame ? ((camera?.scale ?? 1) >= 1.15 ? "Focus" : "Habitat") : currentFrame.ref.kind === "district" ? "Workstream" : gardenRecordKind(currentFrame.ref.kind) ? "Record" : "Composition"}</span>
         </nav>
         <div className="garden-nav-actions">
+          <button className="garden-atlas-launch" onClick={onOverview}>{scoped ? "Back to overview" : "Overview"}</button>
           <details className="garden-legend">
             <summary>Legend</summary>
             <div>

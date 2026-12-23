@@ -134,6 +134,42 @@ test("Remote Garden pans, pinches around the gesture and restores the camera aft
   await expect.poll(() => camera(map)).toEqual(detailCamera);
 });
 
+test("Remote Garden overview preserves pinch focus, exceptions and return from detail", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const agents = [...sampleAgents, ...Array.from({ length: 988 }, (_, i) =>
+    agent(`seed-${i}`, `Seed ${i}`, `/example/nursery-${Math.floor(i / 40)}`, i % 3 ? "Idle" : "Processing..."))];
+  const { map, publish } = await showGarden(page, agents);
+  const read = async () => (await map.getAttribute("data-camera"))!.split(",").map(Number);
+  await expect(map).toHaveAttribute("data-camera", /.+/);
+  const [x, y, scale] = await read();
+  const rect = (await map.boundingBox())!;
+  const touch = await page.context().newCDPSession(page);
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 114, y: 285, id: 1 }, { x: 214, y: 285, id: 2 }] });
+  await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 99, y: 305, id: 1 }, { x: 249, y: 305, id: 2 }] });
+  await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await expect.poll(async () => (await read())[2]).toBeCloseTo(scale * 1.5, 4);
+  const [dx, dy, zoom] = await read();
+  expect(dx + (164 - rect.x - x) * zoom / scale + rect.x).toBeCloseTo(174, 0);
+  expect(dy + (285 - rect.y - y) * zoom / scale + rect.y).toBeCloseTo(305, 0);
+  await publish([...agents, agent("new", "Poppy", "/example/orchard", "Error")]);
+  await page.getByRole("button", { name: "Show 3 alerts" }).tap();
+  expect(await read()).toEqual([dx, dy, zoom]);
+  if (process.env.WARDIAN_REMOTE_GARDEN_SCREENSHOTS) {
+    await page.getByTestId("remote-mobile-app").screenshot({ path: path.join(process.env.WARDIAN_REMOTE_GARDEN_SCREENSHOTS, "attention.png") });
+  }
+  await page.getByRole("button", { name: /Poppy.*Error/ }).tap();
+  const close = await read();
+  await page.getByRole("button", { name: "Open agent" }).tap();
+  await expect(page.getByRole("heading", { name: "Poppy" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to remote agents" }).tap();
+  await expect(map).toHaveAttribute("data-camera", close.join(","));
+  await expect(page.getByRole("region", { name: "Selected agent" })).toContainText("Poppy");
+  await page.getByRole("button", { name: "Return to local Garden" }).tap();
+  await expect(map.getByRole("button", { name: /Zoom to Fieldwork, 8 agents/ })).toBeVisible();
+  await page.getByRole("button", { name: "Overview", exact: true }).tap();
+  await expect(map).toHaveAttribute("data-camera", close.join(","));
+});
+
 test("Remote Garden fits a crowded roster and shows a usable empty view", async ({ page }) => {
   const crowded = Array.from({ length: 64 }, (_, index) => agent(`crew-${index}`, `Crew ${index + 1}`, "/example/research"));
   const { map, publish } = await showGarden(page, crowded);

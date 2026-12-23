@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import type { ChangeReviewFileEntry } from "../../types";
+import { useAtlasSignals } from "./useAtlasSignals";
 import {
   DEFAULT_TERRAIN_BASELINE,
   terrainBaselineFor,
@@ -80,6 +81,26 @@ describe("terrainBaselineFor", () => {
 });
 
 describe("useTerrainChanges", () => {
+  it("rechecks the agent's worktree after leaving Changes and reverting a file", async () => {
+    const agents = [{ id: "a1", label: "Alpha", role: "Coder", status: "Idle",
+      folder: "/example/main", git_worktree_folder: "/example/feature" }];
+    let files = [entry()];
+    invokeMock.mockImplementation(async (command: string) =>
+      command === "load_change_review" ? response(files, true, "/example/feature") : undefined,
+    );
+    const { result, rerender } = renderHook(({ active }) =>
+      useAtlasSignals(active ? "Changes" : "Activity", agents, undefined, true), { initialProps: { active: true } });
+    await waitFor(() => expect(result.current.changes.get("a1")).toBe(1));
+    expect(invokeMock).toHaveBeenCalledWith("load_change_review", {
+      request: { cwd: "/example/feature", baseline: DEFAULT_TERRAIN_BASELINE, agent_id: null },
+    });
+    rerender({ active: false });
+    files = [];
+    rerender({ active: true });
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([name]) => name === "load_change_review")).toHaveLength(2));
+    expect(result.current.changes.size).toBe(0);
+  });
+
   it("loads one change set per root and names no agent", async () => {
     invokeMock.mockImplementation(async (command: string) =>
       command === "load_change_review" ? response([entry()]) : undefined,
