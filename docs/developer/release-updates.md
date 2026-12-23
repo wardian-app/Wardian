@@ -65,6 +65,28 @@ when the release package itself is valid. Source builds are not a substitute for
 this check because they do not carry the CI Developer ID signature or
 notarization ticket.
 
+### Releasing without macOS
+
+macOS is required by default. If notarization is unavailable, a maintainer can
+set the repository variable `WARDIAN_RELEASE_SKIP_MACOS` to `true` before the
+release run starts. That run then:
+
+- builds Windows and Linux only;
+- writes `latest.json` without the `darwin-*` entries;
+- adds a notice to the release page;
+- leaves the Homebrew cask on the last release that has macOS builds;
+- refuses to publish if the draft already has macOS files. A failed macOS run can
+  leave DMGs that were never notarized, so delete them from the draft first.
+
+Installed macOS apps find no entry for their platform. Their automatic check
+stays quiet, and a manual check in Settings reports that the platform was not
+found. Point the macOS rows in `README.md` and
+`docs/guide/getting-started.md` at the last release that has DMGs.
+
+Dry runs ignore the variable and still build and sign macOS. When notarization
+works again, delete the variable, restore the install docs, and publish a new
+version. A published release cannot be backfilled.
+
 ## Stable Channel
 
 The first implementation uses only the stable channel:
@@ -105,7 +127,8 @@ repository as an artifact. Published APT repository updates are owned by the
 separate `wardian-app/packages` workflow, which stores the real archive signing
 key, writes `CNAME`, commits the `apt/` tree, and publishes through GitHub Pages.
 
-`latest.json` must contain all stable platform keys:
+`latest.json` must contain all stable platform keys (the `darwin-*` keys are
+left out only when [releasing without macOS](#releasing-without-macos)):
 
 - `windows-x86_64`
 - `linux-x86_64`

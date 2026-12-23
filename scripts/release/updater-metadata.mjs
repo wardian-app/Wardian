@@ -1,9 +1,11 @@
 const updaterBundles = [
   {
+    macos: true,
     assetName: () => "Wardian_aarch64.app.tar.gz",
     platforms: ["darwin-aarch64", "darwin-aarch64-app"],
   },
   {
+    macos: true,
     assetName: () => "Wardian_x64.app.tar.gz",
     platforms: ["darwin-x86_64", "darwin-x86_64-app"],
   },
@@ -29,9 +31,9 @@ function releaseVersion(tag) {
   return version;
 }
 
-function bundleDescriptors(tag) {
+function bundleDescriptors(tag, skipMacos) {
   const version = releaseVersion(tag);
-  return updaterBundles.map((bundle) => {
+  return updaterBundles.filter((bundle) => !(skipMacos && bundle.macos)).map((bundle) => {
     const assetName = bundle.assetName(version);
     return {
       ...bundle,
@@ -42,20 +44,22 @@ function bundleDescriptors(tag) {
 }
 
 /** Returns the signature assets required to assemble stable updater metadata. */
-export function requiredUpdaterSignatureNames(tag) {
-  return bundleDescriptors(tag).map((bundle) => bundle.signatureName);
+export function requiredUpdaterSignatureNames(tag, { skipMacos = false } = {}) {
+  return bundleDescriptors(tag, skipMacos).map((bundle) => bundle.signatureName);
 }
 
 /**
  * Builds complete Tauri updater metadata from one release asset inventory.
  * Matrix jobs upload bundles and signatures; one post-build job calls this
- * function so no two jobs can replace latest.json concurrently.
+ * function so no two jobs can replace latest.json concurrently. `skipMacos`
+ * leaves macOS out of a release deliberately published without it.
  */
 export function buildUpdaterMetadata({
   tag,
   repository,
   assetNames,
   signatures,
+  skipMacos = false,
   pubDate = new Date().toISOString(),
 }) {
   const version = releaseVersion(tag);
@@ -69,7 +73,7 @@ export function buildUpdaterMetadata({
   }
 
   const platforms = {};
-  for (const bundle of bundleDescriptors(tag)) {
+  for (const bundle of bundleDescriptors(tag, skipMacos)) {
     if (!availableAssets.has(bundle.assetName)) {
       throw new Error(`Missing updater asset: ${bundle.assetName}`);
     }
