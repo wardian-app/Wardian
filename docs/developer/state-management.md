@@ -135,11 +135,12 @@ collection, quarantine or restore commands for this legacy store.
 
 The offline `wardian-chat-cache-admin` binary verifies an explicitly supplied
 copy without launching Tauri or constructing `AppState`. It requires an
-existing absolute `--home` and a safe `--agent-id`. Build it with the Rust
-cache launcher, then invoke it directly:
+existing absolute `--home` and a safe `--agent-id`. It is a separate workspace
+crate because Tauri bundles every binary of the app package into releases. Build
+it with the Rust cache launcher, then invoke it directly:
 
 ```bash
-npm run rust:cache -- cargo build -p Wardian --bin wardian-chat-cache-admin
+npm run rust:cache -- cargo build -p wardian-chat-cache-admin
 <rust-cache-root>/launcher-targets/<repo-key>/<worktree-key>/debug/wardian-chat-cache-admin verify-archive --home <absolute-offline-copy> --agent-id <agent-id> --dry-run
 ```
 
@@ -147,7 +148,7 @@ PowerShell:
 
 ```powershell
 $env:WARDIAN_RUST_CACHE_ROOT = '<absolute-rust-cache-root>'
-npm run rust:cache -- cargo build -p Wardian --bin wardian-chat-cache-admin
+npm run rust:cache -- cargo build -p wardian-chat-cache-admin
 & '<rust-cache-root>\launcher-targets\<repo-key>\<worktree-key>\debug\wardian-chat-cache-admin.exe' verify-archive --home '<absolute-offline-copy>' --agent-id '<agent-id>' --dry-run
 ```
 

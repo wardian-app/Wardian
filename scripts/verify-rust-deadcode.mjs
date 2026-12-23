@@ -7,9 +7,9 @@
  * every gate (#1085). Three checks close that gap; tests never count as
  * callers in any of them:
  *
- * 1. App crate (rustc). The app library has no external consumers except its
- *    own binary, so a temporary copy of the workspace rewrites every `pub`
- *    item in it to `pub(crate)`, keeps the entry points its binary calls
+ * 1. App crate (rustc). The app library has no external consumers except
+ *    workspace binaries, so a temporary copy of the workspace rewrites every `pub`
+ *    item in it to `pub(crate)`, keeps the entry points those binaries call
  *    public, and runs `cargo check` (non-test). Whatever rustc then reports as
  *    dead_code is unused in production. A reported item whose name is used in
  *    code compiled out on this platform (for example `#[cfg(unix)]` on
@@ -217,11 +217,11 @@ export function rewriteVisibility(text, keepPublic = []) {
   return result;
 }
 
-/** Library items the package's own binaries call through the crate name. */
-function externalRoots(pkg, libName) {
+/** Library items that workspace binaries call through the crate name. */
+function externalRoots(packages, libName) {
   const roots = new Set();
   const pattern = new RegExp(`\\b${libName}::(\\w+)`, "g");
-  for (const bin of pkg.bins) {
+  for (const bin of packages.flatMap((pkg) => pkg.bins)) {
     const text = readFileSync(bin.src_path, "utf8");
     for (const hit of text.matchAll(pattern)) roots.add(hit[1]);
   }
@@ -374,7 +374,7 @@ function runRustcPass(metadata, workspace, options) {
   if (!app?.lib) throw new Error(`workspace package ${APP_PACKAGE} with a library target not found`);
   const libDir = path.dirname(app.lib.src_path);
   const libName = app.lib.name;
-  const keepPublic = externalRoots(app, libName);
+  const keepPublic = externalRoots(workspace.packages, libName);
   const binFiles = new Set(app.bins.map((bin) => path.resolve(bin.src_path)));
 
   const workspaceRoot = metadata.workspace_root;

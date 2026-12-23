@@ -4,6 +4,7 @@ members = [
   "src-tauri",
   "crates/wardian-core",
   "crates/wardian-cli",
+  "crates/wardian-chat-cache-admin",
 ]
 
 [workspace.package]
