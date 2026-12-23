@@ -6048,6 +6048,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardian-chat-cache-admin"
+version = "0.6.2"
+dependencies = [
+ "Wardian",
+ "junction",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "wardian-cli"
 version = "0.6.2"
 dependencies = [

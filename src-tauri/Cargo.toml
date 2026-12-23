@@ -23,10 +23,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "Wardian"
 path = "src/main.rs"
 
-[[bin]]
-name = "wardian-chat-cache-admin"
-path = "src/bin/chat_cache_admin.rs"
-
 [features]
 adoption-throughput = []
 retained-codex-replay = []

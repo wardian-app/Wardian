@@ -1,0 +1,22 @@
+# Offline maintenance tool for developers. It lives outside `src-tauri` because
+# Tauri bundles every binary of the app package into the released app.
+[package]
+name = "wardian-chat-cache-admin"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Offline verifier for legacy Wardian Chat object data."
+publish = false
+
+[dependencies]
+Wardian = { path = "../../src-tauri" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+junction = "1"
