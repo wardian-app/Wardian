@@ -22,7 +22,13 @@ import {
   queueItemLabel,
   queueItemTone,
 } from "../features/queue/queuePresentation";
-import { isClearableLegacyCompletion, providerChoiceRecorded } from "../features/queue/queueTriage";
+import {
+  isClearableLegacyCompletion,
+  prioritizeQueueDecisions,
+  providerChoiceRecorded,
+  queueItemHasPendingApproval,
+  queueItemNeedsAttention,
+} from "../features/queue/queueTriage";
 import { useLazyQueueItems } from "../features/queue/useLazyQueueItems";
 
 function relativeTime(ts: number): string {
@@ -98,10 +104,11 @@ function QueueCard({ item, onOpenAgent, onSendAgentPrompt }: QueueCardProps) {
   const providerChoiceUncertain = Boolean(item.provider_choice_pending);
   const providerChoiceNeedsAcknowledgement = Boolean(item.provider_choice_sent && !item.read);
   const providerChoiceAlreadyRecorded = providerChoiceRecorded(item);
-  const approvalChoices = isApprovalRequest && (item.automation_approval || item.notification_status === "awaiting_reply")
+  const pendingApproval = queueItemHasPendingApproval(item);
+  const approvalChoices = isApprovalRequest && pendingApproval
     ? item.approval_choices ?? []
     : [];
-  const canAcknowledge = !item.automation_approval && !providerChoiceUncertain;
+  const canAcknowledge = !pendingApproval && !providerChoiceUncertain;
 
   const handleActionChoice = async (choice: QueueActionChoice) => {
     if (!item.agent_session_id || !onSendAgentPrompt) return;
@@ -434,34 +441,41 @@ export function InboxView({ onOpenAgent, onSendAgentPrompt }: InboxViewProps) {
     for (const item of items) counts[queueFilterCategoryForItem(item)] += 1;
     return counts;
   }, [items]);
-  const { visibleItems, hiddenUnread } = useMemo(() => {
+  const { visibleItems, hiddenUnread, hiddenAttention } = useMemo(() => {
     const visibleItems: QueueItem[] = [];
     let hiddenUnread = 0;
+    let hiddenAttention = 0;
     for (const item of items) {
       const agentId = item.automation_agent?.session_id ?? item.agent_session_id;
       const name = agentId ? agentNames[agentId] : undefined;
       if (queueItemIsVisible(item, preferences) && queueItemMatchesSearch(item, query, name)) visibleItems.push(item);
-      else if (!item.read) hiddenUnread += 1;
+      else {
+        if (!item.read) hiddenUnread += 1;
+        if (queueItemNeedsAttention(item)) hiddenAttention += 1;
+      }
     }
-    return { visibleItems, hiddenUnread };
+    return { visibleItems: prioritizeQueueDecisions(visibleItems), hiddenUnread, hiddenAttention };
   }, [items, preferences, query, agentNames]);
   const showEverything = () => { setQuery(""); showAllEvents(); };
-  const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems);
+  const filterKey = JSON.stringify([query, preferences.unread_only,
+    ...QUEUE_FILTER_CATEGORIES.map((category) => preferences.visible_event_types[category])]);
+  const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems, filterKey);
 
   return (
     <div className="queue-view flex flex-col h-full min-h-0 p-4 gap-4">
       <QueueControls hasItems={items.length > 0} hasReadItems={hasReadItems} counts={counts} markAllRead={markAllRead} clearRead={clearRead} />
       {items.length > 0 && <InboxSearch query={query} onChange={setQuery} />}
-      {hiddenUnread > 0 && (
+      {(hiddenUnread > 0 || hiddenAttention > 0) && (
         <p role="status" className="-mt-2 text-xs text-muted-neutral">
-          {hiddenUnread} unread {hiddenUnread === 1 ? "item is" : "items are"} hidden by filters.{" "}
+          {hiddenUnread > 0 && `${hiddenUnread} unread ${hiddenUnread === 1 ? "item is" : "items are"} hidden by filters. `}
+          {hiddenAttention > 0 && `${hiddenAttention} ${hiddenAttention === 1 ? "item needs" : "items need"} attention outside these filters. `}
           <button type="button" className="font-semibold underline hover:text-primary" onClick={showEverything}>Show all</button>
         </p>
       )}
 
       {inboxNotificationsTruncated && (
         <p role="status" className="text-xs text-[var(--color-wardian-warning)]">
-          <span>Showing the 200 newest Inbox notifications; pages are capped at 200.</span>{' '}
+          <span>Inbox history loads 200 notifications per page. Open approvals remain visible above history.</span>{' '}
           {inboxNotificationsNextOffset !== null && (
             <button type="button" className="font-semibold underline disabled:opacity-50" onClick={() => void loadMoreInboxNotifications()} disabled={loadingMoreInboxNotifications}>
               {loadingMoreInboxNotifications ? 'Loading…' : 'Load next 200'}

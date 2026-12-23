@@ -102,7 +102,7 @@ async function installQueueV2IpcMock(page: Page) {
         automation_name: payload.automation_name,
         automation_agent: payload.automation_agent,
         prompt: "Approve the release automation?",
-        created_at: new Date().toISOString(),
+        created_at: typeof payload.updated_at === "string" ? payload.updated_at : new Date().toISOString(),
       }] : [];
       const handlerId = eventHandlers.get("automation-inbox-updated");
       const handler = handlerId === undefined
@@ -348,6 +348,9 @@ test.describe("Inbox", () => {
   });
 
   test("projects automation approval and completion events into Inbox", async ({ page }) => {
+    await page.addInitScript(() => {
+      (window as Window & { __WARDIAN_E2E_QUEUE_BACKLOG__?: boolean }).__WARDIAN_E2E_QUEUE_BACKLOG__ = true;
+    });
     await installQueueV2IpcMock(page);
     await page.goto("/", { waitUntil: "domcontentloaded" });
     await page.locator('[data-testid="app-shell"]').waitFor({ timeout: 15_000 });
@@ -359,6 +362,7 @@ test.describe("Inbox", () => {
         run_instance_id: "run-42",
         automation_name: "Release approval",
         status: "awaiting_approval",
+        updated_at: new Date(Date.now() - 60_000).toISOString(),
       });
     });
     await expect(page.getByText("Release approval", { exact: true })).toBeVisible();

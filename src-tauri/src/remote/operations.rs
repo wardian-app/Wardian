@@ -538,13 +538,18 @@ fn project_remote_failure(raw_failure: Option<String>, summary: &str) -> Option<
 /// Builds the fast, durable portion of the Inbox projection. Live automation
 /// run reconciliation is refreshed separately so a filesystem-heavy run
 /// history cannot make the remote compatibility endpoint time out.
-pub async fn remote_queue_items(state: &AppState) -> Vec<serde_json::Value> {
-    let mut items = remote_durable_queue_items(state).await;
+pub async fn remote_queue_items(state: &AppState) -> Result<Vec<serde_json::Value>, String> {
+    let mut items = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        remote_durable_queue_items(state),
+    )
+    .await
+    .map_err(|_| "remote_inbox_notifications_unavailable".to_string())??;
     if let Some(runtime_items) = state.remote_inbox_runtime_items() {
         items.extend(runtime_items);
     }
     sort_remote_queue_items(&mut items);
-    items
+    Ok(items)
 }
 
 /// Returns the durable Inbox immediately and schedules one background
@@ -554,7 +559,7 @@ pub async fn remote_queue_items_for_app(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let items = remote_queue_items(state).await;
+    let items = remote_queue_items(state).await?;
     if let Some(refresh_generation) = state.try_start_remote_inbox_runtime_refresh() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -580,7 +585,7 @@ fn ensure_remote_automation_projection_available(state: &AppState) -> Result<(),
 async fn remote_queue_items_for_mutation(
     state: &AppState,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut items = remote_durable_queue_items_authoritative(state).await;
+    let mut items = remote_durable_queue_items(state).await?;
     if let Some(runtime_items) = state.remote_inbox_runtime_items() {
         items.extend(runtime_items);
     } else {
@@ -590,72 +595,22 @@ async fn remote_queue_items_for_mutation(
     Ok(items)
 }
 
-async fn remote_durable_queue_items(state: &AppState) -> Vec<serde_json::Value> {
+async fn remote_durable_queue_items(state: &AppState) -> Result<Vec<serde_json::Value>, String> {
     let cutoff = chrono::Utc::now().timestamp_millis() - QUEUE_MAX_AGE_MS;
     let queue_metadata = wardian_core::queue::load_recent_items(MAX_INBOX_SOURCE_ITEMS, 0, cutoff);
     let read_notification_ids = queue_metadata.read_notification_ids;
-    let context = InboxProjectionContext {
-        cutoff,
-        read_notification_ids: &read_notification_ids,
-        persisted_automation_runs: &queue_metadata.automation_runs,
-        types: &[],
-        sources: &[],
-        unread: false,
-        automation_snapshot: None,
-    };
-    let mut items = Vec::new();
-    if let Ok(Ok(page)) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        remote_inbox_source_page(
-            state,
-            InboxSource::Notifications,
-            0,
-            MAX_INBOX_SOURCE_ITEMS,
-            &context,
-        ),
-    )
-    .await
-    {
-        items.extend(page.items);
-    }
+    let page = crate::commands::inbox::list_remote_inbox_notifications(state).await?;
+    let mut items = page
+        .notifications
+        .into_iter()
+        .map(|notification| project_inbox_notification(notification, &read_notification_ids))
+        .collect::<Vec<_>>();
     items.extend(persisted_queue_items().into_iter().filter(|item| {
         item_timestamp(item) > cutoff
             && is_legacy_queue_item(item)
             && item.get("dismissed").and_then(serde_json::Value::as_bool) != Some(true)
     }));
-    items
-}
-
-async fn remote_durable_queue_items_authoritative(state: &AppState) -> Vec<serde_json::Value> {
-    let cutoff = chrono::Utc::now().timestamp_millis() - QUEUE_MAX_AGE_MS;
-    let queue_metadata = wardian_core::queue::load_recent_items(MAX_INBOX_SOURCE_ITEMS, 0, cutoff);
-    let context = InboxProjectionContext {
-        cutoff,
-        read_notification_ids: &queue_metadata.read_notification_ids,
-        persisted_automation_runs: &queue_metadata.automation_runs,
-        types: &[],
-        sources: &[],
-        unread: false,
-        automation_snapshot: None,
-    };
-    let mut items = Vec::new();
-    if let Ok(page) = remote_inbox_source_page(
-        state,
-        InboxSource::Notifications,
-        0,
-        MAX_INBOX_SOURCE_ITEMS,
-        &context,
-    )
-    .await
-    {
-        items.extend(page.items);
-    }
-    items.extend(persisted_queue_items().into_iter().filter(|item| {
-        item_timestamp(item) > cutoff
-            && is_legacy_queue_item(item)
-            && item.get("dismissed").and_then(serde_json::Value::as_bool) != Some(true)
-    }));
-    items
+    Ok(items)
 }
 
 async fn refresh_remote_inbox_runtime_projection(state: &AppState, generation: u64) {
@@ -1049,6 +1004,35 @@ async fn remote_inbox_source_page(
     })
 }
 
+fn project_inbox_notification(
+    notification: crate::commands::inbox::InboxNotificationDto,
+    read_notification_ids: &std::collections::HashSet<String>,
+) -> serde_json::Value {
+    let is_approval = matches!(notification.kind, InboxNotificationKind::Approval);
+    let read = if is_approval {
+        notification.status != InteractionStatus::AwaitingReply
+    } else {
+        read_notification_ids.contains(&notification.id)
+    };
+    serde_json::json!({
+        "id": format!("notification:{}", notification.id),
+        "type": if is_approval { "approval_request" } else { "agent_update" },
+        "timestamp": queue_timestamp(&notification.created_at),
+        "read": read,
+        "agent_session_id": notification.sender_session_id,
+        "evidence_source": "interaction_store",
+        "inbox_notification_id": notification.id,
+        "notification_status": notification.status,
+        "summary": notification.body,
+        "notification_title": notification.title,
+        "proposed_action": notification.proposed_action,
+        "risk": notification.risk,
+        "approval_choices": notification.choices,
+        "approval_decision": notification.decision.map(|decision| decision.choice),
+        "expires_at": notification.expires_at,
+    })
+}
+
 async fn remote_inbox_source_page_raw(
     state: &AppState,
     source: InboxSource,
@@ -1071,25 +1055,7 @@ async fn remote_inbox_source_page_raw(
                 items: notifications
                     .into_iter()
                     .map(|notification| {
-                        let is_approval =
-                            matches!(&notification.kind, InboxNotificationKind::Approval);
-                        serde_json::json!({
-                            "id": format!("notification:{}", notification.id),
-                            "type": if is_approval { "approval_request" } else { "agent_update" },
-                            "timestamp": queue_timestamp(&notification.created_at),
-                            "read": if is_approval { notification.status != InteractionStatus::AwaitingReply } else { context.read_notification_ids.contains(notification.id.as_str()) },
-                            "agent_session_id": notification.sender_session_id,
-                            "evidence_source": "interaction_store",
-                            "inbox_notification_id": notification.id,
-                            "notification_status": notification.status,
-                            "summary": notification.body,
-                            "notification_title": notification.title,
-                            "proposed_action": notification.proposed_action,
-                            "risk": notification.risk,
-                            "approval_choices": notification.choices,
-                            "approval_decision": notification.decision.map(|decision| decision.choice),
-                            "expires_at": notification.expires_at,
-                        })
+                        project_inbox_notification(notification, context.read_notification_ids)
                     })
                     .collect(),
                 truncated,
@@ -2408,7 +2374,9 @@ mod tests {
         .expect("queue json");
 
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
-        let items = remote_queue_items(&AppState::new()).await;
+        let items = remote_queue_items(&AppState::new())
+            .await
+            .expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(items[0]["id"], "desktop-inbox-1");
@@ -2429,7 +2397,9 @@ mod tests {
         })])
         .expect("workflow completion");
 
-        let items = remote_queue_items(&AppState::new()).await;
+        let items = remote_queue_items(&AppState::new())
+            .await
+            .expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(items[0]["id"], "workflow-completion:release:run-1");
@@ -2456,7 +2426,7 @@ mod tests {
             })],
         );
 
-        let items = remote_queue_items(&state).await;
+        let items = remote_queue_items(&state).await.expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(
@@ -2542,6 +2512,7 @@ mod tests {
         );
         assert!(remote_queue_items(&state)
             .await
+            .expect("Inbox items")
             .iter()
             .any(|item| item["id"] == approval["id"]));
         let mutation_items = remote_queue_items_for_mutation(&state)
@@ -2610,7 +2581,9 @@ mod tests {
         })])
         .expect("pending queue");
 
-        let items = remote_queue_items(&AppState::new()).await;
+        let items = remote_queue_items(&AppState::new())
+            .await
+            .expect("Inbox items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
         assert_eq!(items[0]["provider_choice_pending"], "1");
@@ -2884,7 +2857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_queue_items_projects_live_inbox_notifications() {
+    async fn old_pending_inbox_approval_survives_the_history_limit() {
         let _guard = crate::utils::wardian_test_env_lock_async().await;
         let temp = tempfile::tempdir().expect("temp home");
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
@@ -2908,9 +2881,93 @@ mod tests {
             .await
             .expect("create notification");
 
-        let items = remote_queue_items(&state).await;
+        {
+            let mut records = state.interactions.records.lock().await;
+            let expired_payload = wardian_core::control::InboxNotificationPayload {
+                kind: InboxNotificationKind::Approval,
+                title: "Expired request".to_string(),
+                body: "This request is historical.".to_string(),
+                proposed_action: Some("Publish sample".to_string()),
+                risk: Some("Visible to reviewers".to_string()),
+                choices: vec!["Approve".to_string(), "Reject".to_string()],
+                expires_at: Some("2000-01-01T00:00:00Z".to_string()),
+            };
+            let expired = wardian_core::control::InteractionRecord {
+                id: "expired-approval".to_string(),
+                created_at: "2000-01-01T00:00:00Z".to_string(),
+                body_ref: wardian_core::control::InteractionBodyRef::Inline {
+                    body: serde_json::to_string(&expired_payload)
+                        .expect("expired approval payload"),
+                },
+                ..notification.clone()
+            };
+            records.insert(expired.id.clone(), expired);
+            let update_payload = wardian_core::control::InboxNotificationPayload {
+                kind: InboxNotificationKind::Update,
+                title: "Synthetic update".to_string(),
+                body: "A newer notification.".to_string(),
+                proposed_action: None,
+                risk: None,
+                choices: Vec::new(),
+                expires_at: None,
+            };
+            for index in 0..=wardian_core::limits::MAX_INBOX_NOTIFICATIONS {
+                let update = wardian_core::control::InteractionRecord {
+                    id: format!("update-{index:03}"),
+                    status: InteractionStatus::Completed,
+                    created_at: "2099-01-01T00:00:00Z".to_string(),
+                    body_ref: wardian_core::control::InteractionBodyRef::Inline {
+                        body: serde_json::to_string(&update_payload).expect("synthetic update"),
+                    },
+                    ..notification.clone()
+                };
+                records.insert(update.id.clone(), update);
+            }
+        }
+        let items = remote_queue_items(&state)
+            .await
+            .expect("Remote Inbox items");
+        let desktop =
+            crate::commands::inbox::list_inbox_notifications_for_state_with_offset(&state, 0)
+                .await
+                .expect("Desktop Inbox items");
+        let chronological =
+            crate::commands::inbox::list_inbox_notifications_for_state_with_offset_read_only(
+                &state, 0,
+            )
+            .await
+            .expect("chronological Inbox items");
+        state.set_remote_inbox_runtime_items(0, Vec::new());
+        let mutations = remote_queue_items_for_mutation(&state)
+            .await
+            .expect("Remote Inbox mutation items");
         unsafe { std::env::remove_var("WARDIAN_HOME") };
 
+        assert_eq!(
+            items.len(),
+            wardian_core::limits::MAX_INBOX_NOTIFICATIONS + 1
+        );
+        assert!(desktop.truncated);
+        assert_eq!(
+            desktop.next_offset,
+            Some(wardian_core::limits::MAX_INBOX_NOTIFICATIONS)
+        );
+        assert!(desktop
+            .notifications
+            .iter()
+            .any(|item| item.id == notification.id));
+        assert!(!chronological
+            .notifications
+            .iter()
+            .any(|item| item.id == notification.id));
+        assert!(!items
+            .iter()
+            .any(|item| item["inbox_notification_id"] == "expired-approval"));
+        let mutation_item =
+            current_queue_item(&mutations, &format!("notification:{}", notification.id))
+                .expect("same pending approval is addressable");
+        assert!(is_pending_approval(mutation_item));
+        assert!(validate_remote_mark_read(mutation_item).is_err());
         let item = items
             .iter()
             .find(|item| item["inbox_notification_id"] == notification.id)

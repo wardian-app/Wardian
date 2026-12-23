@@ -278,11 +278,30 @@ impl InteractionState {
         offset: usize,
         limit: usize,
     ) -> (Vec<InteractionRecord>, bool) {
+        self.inbox_notification_snapshot(offset, limit, false).await
+    }
+
+    /// Include open approval requests on the first surface page even when
+    /// their notifications predate the bounded history window.
+    pub(crate) async fn inbox_surface_notifications_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<InteractionRecord>, bool) {
+        self.inbox_notification_snapshot(offset, limit, offset == 0)
+            .await
+    }
+
+    async fn inbox_notification_snapshot(
+        &self,
+        offset: usize,
+        limit: usize,
+        include_open_approvals: bool,
+    ) -> (Vec<InteractionRecord>, bool) {
         let records = self.records.lock().await;
         let mut notifications = records
             .values()
             .filter(|record| record.kind == InteractionKind::Notification)
-            .cloned()
             .collect::<Vec<_>>();
         notifications.sort_by(|left, right| {
             right
@@ -291,12 +310,24 @@ impl InteractionState {
                 .then_with(|| right.id.cmp(&left.id))
         });
         let mut page = notifications
-            .into_iter()
+            .iter()
             .skip(offset)
-            .take(limit.saturating_add(1))
+            .take(limit)
+            .map(|&record| record.clone())
             .collect::<Vec<_>>();
-        let truncated = page.len() > limit;
-        page.truncate(limit);
+        let truncated = notifications.len() > offset.saturating_add(limit);
+        if include_open_approvals {
+            let now = now_rfc3339_millis();
+            page.extend(notifications.into_iter().skip(limit).filter_map(|record| {
+                if record.status != InteractionStatus::AwaitingReply {
+                    return None;
+                }
+                let payload = notification_payload(record)?;
+                (payload.kind == InboxNotificationKind::Approval
+                    && !is_notification_expired(&payload, &now))
+                .then(|| record.clone())
+            }));
+        }
         (page, truncated)
     }
 

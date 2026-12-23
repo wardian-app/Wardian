@@ -20,16 +20,17 @@ Manual approval is intentionally exceptional. Agents should request it only for 
 
 ## Reading Inbox
 
-Press `Ctrl+P` / `Cmd+P`, select a pane's **+** button, or use the empty-pane Home state, then choose **Inbox**. Unread items appear first and increment the Inbox tab badge. Inbox is a singleton surface, so opening it again focuses the existing tab.
+Press `Ctrl+P` / `Cmd+P`, select a pane's **+** button, or use the empty-pane Home state, then choose **Inbox**. Pending approvals and provider responses that need a delivery check appear ahead of history. Unread items increment the Inbox tab badge. Inbox is a singleton surface, so opening it again focuses the existing tab.
 
 Each item shows its source, agent or automation, time, and summary. Long text is collapsed by default; use **Show details** to expand it. On a completion card, **Show details** shows the agent's full answer, not only the summary.
 
 Workflow outcomes and approvals show the first agent the run used, with the workflow name below it. If the run has yet to reach an agent, Inbox uses the first agent from the workflow blueprint. If the workflow has no agent, the workflow name is the title. Renaming an agent updates its workflow cards. After deletion, the cards show the agent's saved name. Desktop alerts use the same names, and Inbox search matches both.
 
 To keep large histories responsive, desktop and mobile Inbox initially show the
-newest 20 cards and load up to 20 older cards as you scroll near the end of the
-list or select **Load older items**. This only limits what is mounted on screen;
-it does not discard Inbox history or change filters, read state, or triage actions.
+first 20 cards and render up to 20 more as you scroll near the end of the list
+or select **Load older items**. Open manual approvals stay in the feed even
+when 200 newer notifications fill the history page. The render limit controls
+how many cards are on screen without changing read state or triage actions.
 
 Use the **Filter** dropdown to choose which items appear. Every Inbox item
 belongs to exactly one category, and each shows how many items it holds:
@@ -38,10 +39,11 @@ belongs to exactly one category, and each shows how many items it holds:
 - **Agents**: Agent completions, Agent updates, and older Claude turn-ended notices
 - **Automations**: Automation completions, Automation failures
 
-Select **Unread only** to hide items you have already read. Type in the search
+Select **Unread only** to hide reviewed notifications. Pending approvals and delivery checks
+can still appear after a card has been read. Type in the search
 field to match every word against an item's title, agent or automation name,
-summary, and error. When filters or a search hide unread items, Inbox says how
-many and offers **Show all**, so a pending approval is never silently hidden.
+summary, and error. When filters hide decisions that need attention, Inbox
+shows how many are hidden and offers **Show all**.
 
 Filter choices persist under the active Wardian home; the search does not.
 Desktop and sound alerts are set separately in **Settings > Inbox**.

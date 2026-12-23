@@ -33,6 +33,9 @@ describe("queue presentation", () => {
   it("keeps Inbox event labels distinct from lifecycle labels", () => {
     expect(queueItemLabel(item({ type: "action_needed" }))).toBe("Action required");
     expect(queueItemLabel(item({ type: "approval_request" }))).toBe("Approval requested");
+    expect(queueItemLabel(item({ type: "action_needed", provider_choice_pending: "1" }))).toBe("Delivery needs checking");
+    expect(queueItemLabel(item({ type: "action_needed", provider_choice_sent: "1" }))).toBe("Response recorded");
+    expect(queueItemLabel(item({ type: "approval_request", notification_status: "completed" }))).toBe("Decision recorded");
     expect(queueItemLabel(item({ type: "automation_completed", status: "completed" }))).toBe("Automation completed");
   });
 });

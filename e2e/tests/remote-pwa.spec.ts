@@ -57,6 +57,59 @@ test("remote Inbox shows the agent and workflow on each workflow outcome", async
   }
 });
 
+test("mobile Inbox surfaces pending decisions above history and submits only the selected choice", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const now = Date.now();
+  const history = Array.from({ length: 120 }, (_, index) => ({
+    id: `update-${index}`, type: "agent_update", timestamp: now - index,
+    read: false, notification_title: `Sample update ${index}`,
+  }));
+  const approval = (id: string, status: string) => ({
+    id, type: "approval_request", timestamp: now - 60_000, read: status !== "awaiting_reply",
+    inbox_notification_id: id, notification_title: id, notification_status: status,
+    approval_choices: ["Approve", "Reject"],
+  });
+  const choices: unknown[] = [];
+  await page.route("**/remote/api/**", async (route) => {
+    const endpoint = new URL(route.request().url()).pathname;
+    if (endpoint === "/remote/api/queue/action") {
+      choices.push(route.request().postDataJSON());
+      await route.fulfill({ json: { ok: true } });
+      return;
+    }
+    const payloads: Record<string, unknown> = {
+      "/remote/api/session": { csrf_nonce: "test-interventions", expires_at: "2099-05-21T08:05:00.000Z" },
+      "/remote/api/agents": { agents: [] },
+      "/remote/api/watchlists": { watchlists: [], teams: [] },
+      "/remote/api/queue": { items: [
+        ...history,
+        approval("Publish summary", choices.length === 0 ? "awaiting_reply" : "completed"),
+        approval("Remove sample files", "awaiting_reply"),
+        approval("Expired sample request", "expired"),
+      ] },
+    };
+    await route.fulfill({ json: payloads[endpoint] ?? {} });
+  });
+  await page.routeWebSocket("**/remote/api/**", () => {});
+  await page.goto("/remote", { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "Inbox" }).tap();
+  await page.getByRole("combobox", { name: "Filter Inbox events" }).selectOption("agent_update");
+  await expect(page.getByRole("status")).toContainText("2 items need attention outside this filter.");
+  await page.getByRole("button", { name: "Show all", exact: true }).tap();
+
+  const publish = page.getByRole("article").filter({ hasText: "Publish summary" });
+  await publish.getByRole("button", { name: "Approve", exact: true }).tap();
+  await expect.poll(() => choices).toEqual([
+    { action: "resolve_approval", item_id: "Publish summary", choice: "Approve" },
+  ]);
+  const remaining = page.getByRole("article").filter({ hasText: "Remove sample files" });
+  await expect(remaining.getByRole("button", { name: "Reject", exact: true })).toBeEnabled();
+  await page.getByRole("combobox", { name: "Filter Inbox events" }).selectOption("approval_request");
+  await expect(publish).toContainText("Decision recorded");
+  await expect(page.getByRole("article").filter({ hasText: "Expired sample request" })).toContainText("Approval expired");
+  await expect(publish.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+});
+
 function remoteActionBody(body: unknown): {
   action?: string;
   target?: string;

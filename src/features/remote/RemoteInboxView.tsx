@@ -13,7 +13,13 @@ import {
   queueItemLabel,
   queueItemTone,
 } from "../queue/queuePresentation";
-import { isClearableLegacyCompletion, providerChoiceAcknowledgementUnresolved } from "../queue/queueTriage";
+import {
+  isClearableLegacyCompletion,
+  prioritizeQueueDecisions,
+  providerChoiceAcknowledgementUnresolved,
+  queueItemHasPendingApproval,
+  queueItemNeedsAttention,
+} from "../queue/queueTriage";
 import { useLazyQueueItems } from "../queue/useLazyQueueItems";
 import { useRemoteStore } from "./useRemoteStore";
 
@@ -78,7 +84,7 @@ function RemoteInboxCard({ item, onAction, onOpenAgent, onSendAgentPrompt, onRef
   const { expandedText, isExpandable } = queueCardBodyText(item, bodyText);
   const summaryId = `remote-queue-item-summary-${item.id}`;
   const isApprovalRequest = item.type === "approval_request";
-  const isPendingApproval = Boolean(item.automation_approval || item.notification_status === "awaiting_reply");
+  const isPendingApproval = queueItemHasPendingApproval(item);
   const canOpenAgent = Boolean(item.agent_session_id);
   const actionChoices = item.type === "action_needed" && !item.provider_question ? parseQueueActionChoices(bodyText) : [];
   const approvalChoices = isApprovalRequest && isPendingApproval ? item.approval_choices ?? [] : [];
@@ -219,8 +225,16 @@ export const RemoteInboxView: React.FC = () => {
   const [filter, setFilter] = useState<RemoteInboxFilter>(storedFilter);
   const [headerAction, setHeaderAction] = useState<"mark_all_read" | "clear_read" | null>(null);
   const [headerActionError, setHeaderActionError] = useState<string | null>(null);
-  const visibleItems = useMemo(() => items.filter((item) => matchesFilter(item, filter)), [filter, items]);
-  const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems);
+  const { visibleItems, hiddenAttention } = useMemo(() => {
+    const visibleItems: QueueItem[] = [];
+    let hiddenAttention = 0;
+    for (const item of items) {
+      if (matchesFilter(item, filter)) visibleItems.push(item);
+      else if (queueItemNeedsAttention(item)) hiddenAttention += 1;
+    }
+    return { visibleItems: prioritizeQueueDecisions(visibleItems), hiddenAttention };
+  }, [filter, items]);
+  const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems, filter);
   const unreadCount = items.filter((item) => !item.read).length;
   const clearableReadCount = items.filter((item) => item.read
     && isClearableLegacyCompletion(item)
@@ -264,6 +278,12 @@ export const RemoteInboxView: React.FC = () => {
           <button type="button" aria-label="Mark all Inbox items read" disabled={headerAction !== null || unreadCount === 0} onClick={() => void runHeaderAction("mark_all_read")} className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[11px] font-semibold text-muted-neutral transition-colors hover:bg-wardian-card-bg-muted disabled:cursor-not-allowed disabled:opacity-40"><CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />{headerAction === "mark_all_read" ? "Marking…" : "Mark all read"}</button>
           <button type="button" aria-label="Clear read Inbox items" disabled={headerAction !== null || clearableReadCount === 0} onClick={() => void runHeaderAction("clear_read")} className="h-8 shrink-0 whitespace-nowrap rounded-md px-1.5 text-[11px] font-semibold text-muted-neutral transition-colors hover:bg-wardian-card-bg-muted disabled:cursor-not-allowed disabled:opacity-40">{headerAction === "clear_read" ? "Clearing…" : "Clear read"}</button>
         </div>
+        {hiddenAttention > 0 && (
+          <p role="status" className="mt-2 text-xs text-muted-neutral">
+            {hiddenAttention} {hiddenAttention === 1 ? "item needs" : "items need"} attention outside this filter.{" "}
+            <button type="button" className="font-semibold underline" onClick={() => updateFilter("all")}>Show all</button>
+          </p>
+        )}
         {(headerActionError || remoteQueueError) && <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--color-wardian-error)]"><span>{headerActionError ?? `Inbox updated, but refresh failed: ${remoteQueueError}`}</span>{remoteQueueError && !headerActionError && <button type="button" onClick={() => void refreshInbox()} className="font-semibold underline">Retry refresh</button>}</div>}
       </header>
       <div

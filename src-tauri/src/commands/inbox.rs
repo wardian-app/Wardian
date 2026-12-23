@@ -164,28 +164,43 @@ pub async fn list_inbox_notifications_for_state_with_offset(
     state: &AppState,
     offset: usize,
 ) -> Result<InboxNotificationListResult, String> {
-    list_inbox_notifications_for_state_with_offset_internal(state, offset, true).await
+    list_inbox_notifications_for_state_with_offset_internal(state, offset, true, true).await
 }
 
 /// Reads notification projections without expiring or otherwise mutating
-/// durable records. This is used by read-only agent and remote Inbox paths.
+/// durable records. Managed clients receive chronological pages.
 pub async fn list_inbox_notifications_for_state_with_offset_read_only(
     state: &AppState,
     offset: usize,
 ) -> Result<InboxNotificationListResult, String> {
-    list_inbox_notifications_for_state_with_offset_internal(state, offset, false).await
+    list_inbox_notifications_for_state_with_offset_internal(state, offset, false, false).await
+}
+
+/// Remote's interactive Inbox keeps open approvals outside the history budget.
+pub(crate) async fn list_remote_inbox_notifications(
+    state: &AppState,
+) -> Result<InboxNotificationListResult, String> {
+    list_inbox_notifications_for_state_with_offset_internal(state, 0, false, true).await
 }
 
 async fn list_inbox_notifications_for_state_with_offset_internal(
     state: &AppState,
     offset: usize,
     expire_records: bool,
+    include_open_approvals: bool,
 ) -> Result<InboxNotificationListResult, String> {
-    let (records, truncated) = state
-        .interactions
-        .inbox_notifications_page(offset, MAX_INBOX_NOTIFICATIONS)
-        .await;
-    let mut notifications = Vec::new();
+    let (records, truncated) = if include_open_approvals {
+        state
+            .interactions
+            .inbox_surface_notifications_page(offset, MAX_INBOX_NOTIFICATIONS)
+            .await
+    } else {
+        state
+            .interactions
+            .inbox_notifications_page(offset, MAX_INBOX_NOTIFICATIONS)
+            .await
+    };
+    let mut notifications = Vec::with_capacity(records.len());
     for record in records {
         let mut record = if expire_records {
             state
@@ -210,6 +225,13 @@ async fn list_inbox_notifications_for_state_with_offset_internal(
         let Some(sender_session_id) = record.sender_session_id.clone() else {
             continue;
         };
+        let decision = if matches!(payload.kind, InboxNotificationKind::Approval)
+            && record.status == InteractionStatus::Completed
+        {
+            state.interactions.notification_decision(&record.id).await
+        } else {
+            None
+        };
         notifications.push(InboxNotificationDto {
             id: record.id.clone(),
             kind: payload.kind,
@@ -222,7 +244,7 @@ async fn list_inbox_notifications_for_state_with_offset_internal(
             choices: payload.choices,
             expires_at: payload.expires_at,
             created_at: record.created_at,
-            decision: state.interactions.notification_decision(&record.id).await,
+            decision,
         });
     }
     notifications.sort_by(|left, right| right.created_at.cmp(&left.created_at));
