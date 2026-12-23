@@ -282,6 +282,29 @@ describe("release workflow contract", () => {
     );
   });
 
+  it("refuses to publish leftover macOS files when a failed release is retried without macOS", async () => {
+    const { macosReleaseAssets } = await import(/* @vite-ignore */ releasePlatformsModuleUrl);
+    const failedNotarizationDraft = [
+      "Wardian_1.2.3_aarch64.dmg",
+      "Wardian_1.2.3_x64.dmg",
+      "Wardian_aarch64.app.tar.gz",
+      "Wardian_x64.app.tar.gz.sig",
+    ];
+    const otherAssets = [
+      "Wardian_1.2.3_amd64.AppImage",
+      "Wardian_1.2.3_amd64.deb",
+      "Wardian_1.2.3_x64-setup.exe",
+      "latest.json",
+    ];
+    expect(macosReleaseAssets([...otherAssets, ...failedNotarizationDraft])).toEqual(failedNotarizationDraft);
+    expect(macosReleaseAssets(otherAssets)).toEqual([]);
+
+    const publishJob = releaseWorkflow.slice(releaseWorkflow.indexOf("\n  publish:"));
+    const guard = publishJob.indexOf("Refuse leftover macOS assets");
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(publishJob.indexOf("Publish the release"));
+  });
+
   it("removes loose updater signature assets before release validation and publication", () => {
     expect(releaseWorkflow).toContain("cleanup-updater-signatures:");
     expect(releaseWorkflow).toContain("Remove loose updater signature assets");

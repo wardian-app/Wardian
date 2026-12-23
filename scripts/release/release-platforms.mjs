@@ -27,3 +27,12 @@ const releasePlatformMatrix = [
 export function releasePlatforms({ skipMacos = false } = {}) {
   return releasePlatformMatrix.filter((platform) => !(skipMacos && platform.macos));
 }
+
+/**
+ * Returns the macOS files among release assets. A failed macOS run can leave
+ * DMGs on the draft that were never notarized, so a release without macOS must
+ * not publish while any of these are attached.
+ */
+export function macosReleaseAssets(assetNames) {
+  return assetNames.filter((name) => /\.(dmg|app\.tar\.gz)(\.sig)?$/i.test(name));
+}

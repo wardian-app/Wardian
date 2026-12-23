@@ -74,7 +74,9 @@ release run starts. That run then:
 - builds Windows and Linux only;
 - writes `latest.json` without the `darwin-*` entries;
 - adds a notice to the release page;
-- leaves the Homebrew cask on the last release that has macOS builds.
+- leaves the Homebrew cask on the last release that has macOS builds;
+- refuses to publish if the draft already has macOS files. A failed macOS run can
+  leave DMGs that were never notarized, so delete them from the draft first.
 
 Installed macOS apps find no entry for their platform. Their automatic check
 stays quiet, and a manual check in Settings reports that the platform was not

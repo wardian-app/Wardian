@@ -664,6 +664,33 @@ jobs:
     if: always() && needs.build.result == 'success' && needs.cleanup-updater-signatures.result == 'success' && ((github.event_name == 'push' && ((needs.create-release.outputs.is_prerelease == 'false' && needs.validate-updater-metadata.result == 'success') || needs.create-release.outputs.is_prerelease == 'true')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run != 'true' && ((needs.resolve-release.outputs.is_prerelease == 'false' && needs.validate-updater-metadata.result == 'success') || needs.resolve-release.outputs.is_prerelease == 'true')))
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v6
+        if: needs.plan-platforms.outputs.skip_macos == 'true'
+        with:
+          ref: ${{ github.sha }}
+      - name: Refuse leftover macOS assets
+        if: needs.plan-platforms.outputs.skip_macos == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const path = require('path');
+            const { pathToFileURL } = require('url');
+            const moduleUrl = pathToFileURL(path.join(
+              process.env.GITHUB_WORKSPACE,
+              'scripts/release/release-platforms.mjs',
+            ));
+            const { macosReleaseAssets } = await import(moduleUrl.href);
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: ${{ github.event_name == 'push' && needs.create-release.outputs.release_id || needs.resolve-release.outputs.release_id }},
+              per_page: 100,
+            });
+            const leftovers = macosReleaseAssets(assets.map((asset) => asset.name));
+            if (leftovers.length > 0) {
+              core.setFailed(`This release skips macOS, but the draft has macOS files that may not be notarized: ${leftovers.join(', ')}. Delete them from the draft and run again.`);
+            }
+
       - name: Publish the release
         uses: actions/github-script@v7
         env:
