@@ -110,6 +110,58 @@ test("mobile Inbox surfaces pending decisions above history and submits only the
   await expect(publish.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
 });
 
+test("mobile Inbox scopes restart recovery to visible members and opens exact evidence", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  const runs = ["North", "South", "Other"].map((name, index) => ({
+    id: `sample-${index}`, type: "automation_completed", status: "failed", read: false,
+    automation_id: "sample-report", automation_run_id: `run-${name.toLowerCase()}`,
+    automation_name: `Sample ${name}`, timestamp: now - (6 + index * 3) * 60_000,
+    error: "automation run interrupted by application restart",
+    restart_recovery: index < 2 ? { version: 1, decision_id: "restart-1", event_id: `event-${index}`, event_seq: 7 } : undefined,
+  }));
+  const history = Array.from({ length: 240 }, (_, index) => ({
+    id: `sample-update-${index}`, type: "agent_update", timestamp: now - index,
+    read: false, notification_title: `Sample update ${index}`,
+  }));
+  let visibleRuns = runs;
+  await page.route("**/remote/api/**", async (route) => {
+    const endpoint = new URL(route.request().url()).pathname;
+    const payloads: Record<string, unknown> = {
+      "/remote/api/session": { csrf_nonce: "test-recovery", expires_at: "2099-05-21T08:05:00.000Z" },
+      "/remote/api/agents": { agents: [] },
+      "/remote/api/watchlists": { watchlists: [], teams: [] },
+      "/remote/api/queue": { items: [...visibleRuns, ...history] },
+    };
+    await route.fulfill({ json: payloads[endpoint] ?? {} });
+  });
+  await page.routeWebSocket("**/remote/api/**", () => {});
+  await page.goto("/remote", { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "Inbox" }).tap();
+  await page.getByRole("combobox", { name: "Filter Inbox events" }).selectOption("automation_failed");
+  const inbox = page.getByTestId("remote-inbox-scroll-region");
+  const group = inbox.locator("summary").filter({ hasText: "Marked failed by the same restart recovery" });
+  await expect(group).toContainText("2 affected runs · Needs review · Oldest 9m ago");
+  await expect(inbox.getByText("Sample Other", { exact: true })).toBeVisible();
+  await group.tap();
+  const south = inbox.getByRole("article").filter({ hasText: "Sample South" });
+  await south.getByText("Run evidence", { exact: true }).tap();
+  await expect(south.getByText("run-south", { exact: true })).toBeVisible();
+  await expect(south.getByText("7", { exact: true })).toBeVisible();
+  const screenshots = process.env.WARDIAN_RESTART_RECOVERY_SCREENSHOTS;
+  if (screenshots) {
+    await page.locator("main").screenshot({ path: path.join(screenshots, "remote-restart-recovery.png"), animations: "disabled" });
+  }
+
+  visibleRuns = runs.filter((item) => item.automation_run_id !== "run-south");
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "Inbox" }).tap();
+  await expect(inbox.getByText("Sample North", { exact: true })).toBeVisible();
+  await expect(inbox.getByText("Sample South", { exact: true })).toHaveCount(0);
+  await expect(group).toHaveCount(0);
+});
+
 function remoteActionBody(body: unknown): {
   action?: string;
   target?: string;

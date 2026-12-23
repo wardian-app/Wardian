@@ -1,6 +1,43 @@
 use serde_json::Value;
 use std::collections::HashSet;
 
+pub(crate) const QUEUE_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Membership lasts only as long as the authoritative run evidence.
+pub(crate) fn without_saved_recovery_evidence(mut item: Value) -> Value {
+    if let Some(fields) = item.as_object_mut() {
+        fields.remove("restart_recovery");
+        fields.remove("restart_recovery_overlay");
+    }
+    item
+}
+
+/// Reconcile a saved desktop card with its own failed run. Historical markers
+/// remain unchanged and cannot act as recovery overlay targets.
+pub(crate) fn project_saved_recovery(item: Value, cutoff: i64) -> Value {
+    let mut item = without_saved_recovery_evidence(item);
+    if item["type"] != "automation_completed"
+        || item["status"] != "failed"
+        || item["dismissed"] == true
+        || item["timestamp"].as_i64().unwrap_or_default() <= cutoff
+    {
+        return item;
+    }
+    let (Some(blueprint_id), Some(run_id)) = (
+        item["automation_id"].as_str(),
+        item["automation_run_id"].as_str(),
+    ) else {
+        return item;
+    };
+    if let Some((evidence, timestamp)) =
+        crate::automation::runs::exact_restart_recovery(blueprint_id, run_id)
+    {
+        item["restart_recovery"] = serde_json::json!(evidence);
+        item["timestamp"] = timestamp.into();
+    }
+    item
+}
+
 pub fn load_items() -> Vec<Value> {
     let items = crate::utils::fs::get_wardian_home()
         .and_then(|home| std::fs::read_to_string(home.join("queue").join("items.json")).ok())

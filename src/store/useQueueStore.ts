@@ -116,7 +116,7 @@ function persistItems(
 ) {
   const legacyItems = items.filter(
     (item) => !item.inbox_notification_id && !item.automation_approval && !item.dismissed,
-  );
+  ).map(({ restart_recovery: _evidence, ...item }) => item);
   const readNotificationAcknowledgements = new Set([
     ...readNotificationIds,
     ...items
@@ -232,6 +232,7 @@ interface AutomationInboxTerminalDto {
   summary?: string;
   updated_at?: string;
   automation_agent?: QueueItem["automation_agent"];
+  restart_recovery?: QueueItem["restart_recovery"];
 }
 
 async function loadAutomationApprovalItems(): Promise<QueueItem[]> {
@@ -275,6 +276,7 @@ async function loadAutomationTerminalItems(): Promise<QueueItem[]> {
       automation_run_id: run.run_instance_id,
       automation_name: run.automation_name,
       automation_agent: run.automation_agent,
+      restart_recovery: run.restart_recovery,
       status: run.status,
       error: run.error,
       summary: run.summary ? boundSummary(run.summary) : undefined,

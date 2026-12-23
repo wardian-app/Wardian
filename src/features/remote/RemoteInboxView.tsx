@@ -5,6 +5,7 @@ import { useAgentNameStore } from "../agents/useAgentNameStore";
 import { QUEUE_FILTER_CATEGORIES, QUEUE_FILTER_LABELS, queueFilterCategoryForItem } from "../queue/queueFilters";
 import { parseQueueActionChoices, type QueueActionChoice } from "../queue/actionChoices";
 import { ProviderQuestionDetails } from "../queue/ProviderQuestionDetails";
+import { groupRestartRecoveryRows, RestartRecoveryEvidence, RestartRecoveryGroup } from "../queue/RestartRecoveryGroup";
 import {
   QUEUE_TONE_CLASSES,
   queueAutomationSource,
@@ -186,6 +187,7 @@ function RemoteInboxCard({ item, onAction, onOpenAgent, onSendAgentPrompt, onRef
             </div>
           )}
           {item.provider_question && <ProviderQuestionDetails question={item.provider_question} />}
+          <RestartRecoveryEvidence item={item} />
           {isApprovalRequest && (
             <dl className="mt-3 grid gap-2 text-[12px] leading-5 text-muted">
               {item.proposed_action && <div><dt className="font-semibold text-primary">Proposed action</dt><dd>{item.proposed_action}</dd></div>}
@@ -235,6 +237,9 @@ export const RemoteInboxView: React.FC = () => {
     return { visibleItems: prioritizeQueueDecisions(visibleItems), hiddenAttention };
   }, [filter, items]);
   const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems, filter);
+  const renderCard = (item: QueueItem) => (
+    <RemoteInboxCard key={item.id} item={item} onAction={runInboxAction} onOpenAgent={(sessionId) => void openAgent(sessionId)} onSendAgentPrompt={sendPromptToAgent} onRefreshInbox={refreshInbox} />
+  );
   const unreadCount = items.filter((item) => !item.read).length;
   const clearableReadCount = items.filter((item) => item.read
     && isClearableLegacyCompletion(item)
@@ -298,7 +303,11 @@ export const RemoteInboxView: React.FC = () => {
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {renderedItems.map((item) => <RemoteInboxCard key={item.id} item={item} onAction={runInboxAction} onOpenAgent={(sessionId) => void openAgent(sessionId)} onSendAgentPrompt={sendPromptToAgent} onRefreshInbox={refreshInbox} />)}
+            {groupRestartRecoveryRows(renderedItems).map((row) => (
+              "item" in row ? renderCard(row.item) : (
+                <RestartRecoveryGroup key={row.id} members={row.members} renderCard={renderCard} relativeTime={relativeTime} />
+              )
+            ))}
             {hasMore && (
               <button
                 type="button"

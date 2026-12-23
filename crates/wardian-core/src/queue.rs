@@ -10,6 +10,9 @@ pub struct QueueProjection {
     pub items: Vec<Value>,
     pub read_notification_ids: HashSet<String>,
     pub automation_runs: HashSet<(String, String)>,
+    /// Saved failed cards that can receive fresh evidence. Dismissal markers
+    /// suppress a projection but do not provide a card to enrich.
+    pub saved_automation_failures: HashSet<(String, String)>,
     pub truncated: bool,
 }
 
@@ -106,7 +109,13 @@ where
                 // automation completions follow the legacy queue retention
                 // window, so an expired completion must not suppress a fresh
                 // checkpoint projection.
-                if dismissed || is_recent(&item, self.cutoff) {
+                let recent = is_recent(&item, self.cutoff);
+                if recent && !dismissed && item["status"] == "failed" {
+                    projection
+                        .saved_automation_failures
+                        .insert(automation_run.clone());
+                }
+                if dismissed || recent {
                     projection.automation_runs.insert(automation_run);
                 }
             }

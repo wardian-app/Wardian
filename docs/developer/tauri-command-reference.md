@@ -130,8 +130,11 @@ diagnostic. This does not change the frontend interaction DTOs. See
 - `list_inbox_notifications`
 - `resolve_inbox_notification`
 - `list_automation_inbox_approvals`
+- `list_automation_inbox_terminal_runs`
 
 Agent-created updates and approvals are durable `InteractionKind::Notification` records in SQLite. Approval resolution writes a child reply record; it never impersonates a user as an agent or injects free text into a provider terminal. `list_automation_inbox_approvals` is a read projection of native automation Approval nodes; `automation_approve` remains the automation engine's authoritative transition.
+
+An automation failure may carry `restart_recovery` with `version`, `decision_id`, `event_id`, and `event_seq`. These fields identify the verified terminal member of one committed startup recovery decision. Desktop gets that evidence from `list_automation_inbox_terminal_runs` for recent runs and `load_queue_items` for saved cards. Remote gets it on the corresponding Inbox card. Both surfaces verify saved cards by exact run independent of the terminal history page. Each view derives the affected count from the members it can show. Older clients can ignore the optional evidence.
 
 `load_agent_interactions` and `save_agent_interactions` preserve the existing lightweight graph interaction projection. They are separate from the backend interaction control plane records used by structured `ask` and `reply`.
 

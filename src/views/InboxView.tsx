@@ -14,6 +14,7 @@ import {
 } from "../features/queue/queueFilters";
 import { parseQueueActionChoices, type QueueActionChoice } from "../features/queue/actionChoices";
 import { ProviderQuestionDetails } from "../features/queue/ProviderQuestionDetails";
+import { groupRestartRecoveryRows, RestartRecoveryEvidence, RestartRecoveryGroup } from "../features/queue/RestartRecoveryGroup";
 import {
   QUEUE_TONE_CLASSES,
   queueAutomationSource,
@@ -207,6 +208,7 @@ function QueueCard({ item, onOpenAgent, onSendAgentPrompt }: QueueCardProps) {
             </div>
           )}
           {item.provider_question && <ProviderQuestionDetails question={item.provider_question} />}
+          <RestartRecoveryEvidence item={item} />
           {isApprovalRequest && (
             <dl className="mt-3 grid gap-2 text-[12px] leading-5 text-muted">
               <div><dt className="font-semibold text-primary">Proposed action</dt><dd>{item.proposed_action}</dd></div>
@@ -460,6 +462,9 @@ export function InboxView({ onOpenAgent, onSendAgentPrompt }: InboxViewProps) {
   const filterKey = JSON.stringify([query, preferences.unread_only,
     ...QUEUE_FILTER_CATEGORIES.map((category) => preferences.visible_event_types[category])]);
   const { hasMore, loadMore, loadMoreOnScroll, renderedItems } = useLazyQueueItems(visibleItems, filterKey);
+  const renderCard = (item: QueueItem) => (
+    <QueueCard key={item.id} item={item} onOpenAgent={onOpenAgent} onSendAgentPrompt={onSendAgentPrompt} />
+  );
 
   return (
     <div className="queue-view flex flex-col h-full min-h-0 p-4 gap-4">
@@ -510,13 +515,10 @@ export function InboxView({ onOpenAgent, onSendAgentPrompt }: InboxViewProps) {
           data-testid="inbox-scroll-region"
           onScroll={loadMoreOnScroll}
         >
-          {renderedItems.map((item) => (
-            <QueueCard
-              key={item.id}
-              item={item}
-              onOpenAgent={onOpenAgent}
-              onSendAgentPrompt={onSendAgentPrompt}
-            />
+          {groupRestartRecoveryRows(renderedItems).map((row) => (
+            "item" in row ? renderCard(row.item) : (
+              <RestartRecoveryGroup key={row.id} members={row.members} renderCard={renderCard} relativeTime={relativeTime} />
+            )
           ))}
           {hasMore && (
             <button

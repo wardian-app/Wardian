@@ -573,6 +573,18 @@ impl Default for AppState {
     fn default() -> Self {
         let mut sys = sysinfo::System::new_all();
         sys.refresh_all();
+        Self::with_system_metrics(sys)
+    }
+}
+
+impl AppState {
+    /// Exercise the command path without enumerating the host's processes.
+    #[cfg(test)]
+    pub(crate) fn new_without_system_metrics() -> Self {
+        Self::with_system_metrics(sysinfo::System::new())
+    }
+
+    fn with_system_metrics(sys: sysinfo::System) -> Self {
         Self {
             workbench_io_lock: Arc::new(Mutex::new(())),
             queue_io_lock: Mutex::new(()),

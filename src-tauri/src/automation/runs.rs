@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tauri::Emitter;
 use wardian_core::automation::Blueprint;
 use wardian_core::engine::event::{Event, EventKind, InboxAgent};
+use wardian_core::engine::restart_recovery::{self, RecoveryEvidence, RecoveryPass};
 use wardian_core::engine::store::{
     append_event, read_blueprint_snapshot, read_checkpoint, read_events, write_checkpoint,
 };
@@ -59,6 +60,8 @@ pub struct AutomationInboxUpdate {
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_recovery: Option<RecoveryEvidence>,
 }
 
 pub const AUTOMATION_INBOX_UPDATED_EVENT: &str = "automation-inbox-updated";
@@ -112,11 +115,12 @@ pub fn automation_inbox_update_with_name(
     let (status, error) = match state.status {
         RunStatus::AwaitingApproval => ("awaiting_approval", None),
         RunStatus::Completed => ("completed", None),
-        RunStatus::Failed => ("failed", state.failure),
+        RunStatus::Failed => ("failed", state.failure.clone()),
         RunStatus::Running => return None,
     };
 
     let events = read_events(run_root).unwrap_or_default();
+    let restart_recovery = restart_recovery::verified_evidence(run_root, &state, &events);
     let summary = events.iter().rev().find_map(|event| match &event.kind {
         EventKind::NodeCompleted { output, .. } | EventKind::DecisionCompleted { output, .. } => {
             output
@@ -153,7 +157,20 @@ pub fn automation_inbox_update_with_name(
         summary,
         updated_at,
         approval_prompt,
+        restart_recovery,
     })
+}
+
+/// Verify evidence for a saved Inbox card by exact run identity, independently
+/// of the terminal history page. The card keeps its own read and dismiss state.
+pub(crate) fn exact_restart_recovery(
+    blueprint_id: &str,
+    run_id: &str,
+) -> Option<(RecoveryEvidence, i64)> {
+    let root = wardian_core::paths::automation_run_dir(blueprint_id, run_id)?;
+    let update = automation_inbox_update_with_name("", &root)?;
+    let timestamp = chrono::DateTime::parse_from_rfc3339(update.updated_at.as_deref()?).ok()?;
+    Some((update.restart_recovery?, timestamp.timestamp_millis()))
 }
 
 pub(crate) fn automation_approval_prompt(node: &wardian_core::automation::Node) -> &str {
@@ -238,6 +255,7 @@ pub fn mark_run_failed(run_root: &Path, message: impl Into<String>) -> Result<Ru
 
 pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
     let mut interrupted = Vec::new();
+    let mut recovery = RecoveryPass::new();
     let Ok(blueprints) = std::fs::read_dir(runs_dir) else {
         return interrupted;
     };
@@ -259,7 +277,9 @@ pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
             let Ok(events) = read_events(&run_root) else {
                 continue;
             };
-            let Some(mut state) = recover_interrupted_state(&checkpoint, &run_root, &events) else {
+            let Some((mut state, has_snapshot)) =
+                recover_interrupted_state(&checkpoint, &run_root, &events)
+            else {
                 // Do not rewrite a run whose event log cannot be validated or
                 // whose immutable graph snapshot cannot be recovered.
                 continue;
@@ -276,16 +296,24 @@ pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
                     EventKind::RunFailed { error } if error == &message
                 )
             });
+            let mut evidence = None;
             if !already_recorded {
                 let Ok(event_next_seq) = Engine::validate_event_sequence(&events) else {
                     continue;
                 };
-                let event = Event::new(
+                let mut event = Event::new(
                     event_next_seq,
                     EventKind::RunFailed {
                         error: message.clone(),
                     },
                 );
+                if has_snapshot
+                    && state.next_seq == event_next_seq
+                    && checkpoint.next_seq <= event_next_seq
+                    && can_link_restart_failure(&run_root, &checkpoint, &state, &events)
+                {
+                    evidence = recovery.link(&mut event);
+                }
                 if append_event(&run_root, &event).is_err() {
                     continue;
                 }
@@ -301,27 +329,78 @@ pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
             if write_checkpoint(&run_root, &state).is_err() {
                 continue;
             }
+            if let Some(evidence) = evidence {
+                recovery.record(&run_root, &state, evidence);
+            }
             interrupted.push((state.blueprint_id, state.run_id));
         }
     }
 
+    if recovery.commit(runs_dir).is_err() {
+        crate::utils::logging::log_debug(
+            "[automation] restart recovery evidence could not be committed",
+        );
+    }
     interrupted
+}
+
+fn can_link_restart_failure(
+    root: &Path,
+    checkpoint: &RunState,
+    state: &RunState,
+    events: &[Event],
+) -> bool {
+    use wardian_core::engine::NodeStatus;
+
+    let Some(EventKind::RunStarted {
+        run_id: Some(run_id),
+        blueprint_id,
+        blueprint_hash: Some(hash),
+        ..
+    }) = events.first().map(|event| &event.kind)
+    else {
+        return false;
+    };
+    // Certify only snapshot-owned runs at a settled node boundary. A dispatch
+    // or worker with uncertain state stays an individual failure. Worker
+    // evidence is read-only and failure to read it never changes the outcome.
+    state.status == RunStatus::Running
+        && state.run_id == *run_id
+        && state.blueprint_id == *blueprint_id
+        && state.blueprint_hash.as_ref() == Some(hash)
+        && checkpoint.blueprint_hash.as_ref() == Some(hash)
+        && restart_recovery::matches_root(root, state)
+        && restart_recovery::matches_root(root, checkpoint)
+        && !state
+            .nodes
+            .values()
+            .any(|status| *status == NodeStatus::Running)
+        && state
+            .message_deliveries
+            .keys()
+            .all(|node| state.node_status(node) == Some(NodeStatus::Completed))
+        && wardian_core::temporary_workers::list_for_run(blueprint_id, run_id)
+            .is_ok_and(|workers| workers.iter().all(|worker| worker.state.is_terminal()))
 }
 
 fn recover_interrupted_state(
     checkpoint: &wardian_core::engine::RunState,
     run_root: &Path,
     events: &[Event],
-) -> Option<wardian_core::engine::RunState> {
+) -> Option<(RunState, bool)> {
     if let Ok(Some(snapshot)) = read_blueprint_snapshot(run_root) {
-        return Engine::replay(&snapshot, run_root).ok();
+        return Engine::replay(&snapshot, run_root)
+            .ok()
+            .map(|state| (state, true));
     }
     if run_root.join("blueprint.json").exists() {
         return None;
     }
     if let Some(path) = wardian_core::automation::resolve_blueprint_path(&checkpoint.blueprint_id) {
         if let Ok(blueprint) = wardian_core::automation::parse_file(&path) {
-            return Engine::replay(&blueprint, run_root).ok();
+            return Engine::replay(&blueprint, run_root)
+                .ok()
+                .map(|state| (state, false));
         }
         return None;
     }
@@ -335,7 +414,7 @@ fn recover_interrupted_state(
     }
     let mut state = checkpoint.clone();
     state.next_seq = event_next_seq;
-    Some(state)
+    Some((state, false))
 }
 
 pub fn live_executor_with_catalog_and_assignments(

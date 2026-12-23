@@ -26,6 +26,8 @@ Each item shows its source, agent or automation, time, and summary. Long text is
 
 Workflow outcomes and approvals show the first agent the run used, with the workflow name below it. If the run has yet to reach an agent, Inbox uses the first agent from the workflow blueprint. If the workflow has no agent, the workflow name is the title. Renaming an agent updates its workflow cards. After deletion, the cards show the agent's saved name. Desktop alerts use the same names, and Inbox search matches both.
 
+When startup recovery records new failures for several verified runs, Desktop and Remote Inbox can show them under **Marked failed by the same restart recovery**. The group describes Wardian's recovery decision. The reason each run was interrupted remains unknown. The header shows the number of members in the current view, their review status, and the oldest wait. Open the group and select **Run evidence** on a card to see its blueprint, run, and exact failure event. Failures without matching recovery evidence appear individually. Approvals still require a decision on each request.
+
 To keep large histories responsive, desktop and mobile Inbox initially show the
 first 20 cards and render up to 20 more as you scroll near the end of the list
 or select **Load older items**. Open manual approvals stay in the feed even

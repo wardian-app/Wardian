@@ -674,6 +674,41 @@ describe("useQueueStore - persistence", () => {
     });
   });
 
+  it("keeps verified saved members outside the recent terminal page and persists only triage state", async () => {
+    const savedAt = Date.now() - 60_000;
+    const saved = ["older-a", "older-b"].map((runId, index) => ({
+      id: runId,
+      type: "automation_completed",
+      automation_id: "sample-report",
+      automation_run_id: runId,
+      timestamp: savedAt,
+      status: "failed",
+      read: index === 0,
+      restart_recovery: { version: 1, decision_id: "sample-pass", event_id: runId, event_seq: 4 },
+    }));
+    const recent = Array.from({ length: 200 }, (_, index) => ({
+      automation_id: "sample-report",
+      run_instance_id: `newer-${index}`,
+      automation_name: "Sample report",
+      updated_at: new Date().toISOString(),
+      status: "completed",
+    }));
+    mockInvoke.mockImplementation((command) => {
+      if (command === "load_queue_items") return Promise.resolve(saved);
+      if (command === "list_automation_inbox_terminal_runs") return Promise.resolve(recent);
+      return Promise.resolve([]);
+    });
+
+    await useQueueStore.getState().loadItems();
+
+    expect(useQueueStore.getState().items.slice(200)).toEqual(saved);
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("save_queue_items", {
+        items: expect.arrayContaining(saved.map(({ restart_recovery: _evidence, ...item }) => item)),
+      });
+    });
+  });
+
   it("keeps a persisted automation completion instead of duplicating its durable run", async () => {
     const persisted = {
       id: "existing-automation-item",
