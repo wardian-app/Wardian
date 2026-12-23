@@ -9,6 +9,8 @@ pub(super) struct AgentRoot {
     pub session: String,
     pub pid: Option<u32>,
     pub generation: Option<u64>,
+    /// The original PTY child still owned this PID at the start of the pass.
+    pub managed: bool,
 }
 
 /// Each AppState has one sampler. The display cache stays readable even if the
@@ -62,6 +64,55 @@ struct Inventory {
     starts: HashMap<u32, u64>,
     tracked: Vec<Pid>,
     retired: HashSet<String>,
+}
+
+impl Inventory {
+    /// Unix can reparent children to a subreaper before the next walk. Keep
+    /// the logical ownership edge only while the same descendant survives.
+    fn retain_survivors(
+        &self,
+        agent: &AgentRoot,
+        children: &mut HashMap<u32, Vec<u32>>,
+        start: impl Fn(u32) -> Option<u64>,
+    ) {
+        let Some(pid) = agent.pid else { return };
+        if self.retired.contains(&agent.session)
+            || start(pid).is_some_and(|birth| {
+                !agent.managed || birth == 0 || self.starts.get(&pid) != Some(&birth)
+            })
+        {
+            return;
+        }
+        // The handle can change from running to exited without replacing
+        // the runtime. The other three fields must still match.
+        if self
+            .key
+            .binary_search_by(|old| {
+                (&old.session, old.pid, old.generation).cmp(&(
+                    &agent.session,
+                    agent.pid,
+                    agent.generation,
+                ))
+            })
+            .is_err()
+        {
+            return;
+        }
+        let mut linked = collect_related_pids(Some(pid), &[], children);
+        for id in collect_related_pids(Some(pid), &[], &self.children) {
+            if linked.contains(&id) {
+                continue;
+            }
+            if self
+                .starts
+                .get(&id)
+                .is_some_and(|&birth| birth != 0 && start(id) == Some(birth))
+            {
+                children.entry(pid).or_default().push(id);
+                collect_descendant_pids(id, children, &mut linked);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -170,7 +221,12 @@ impl Collector {
         let mut retired = HashSet::new();
         for agent in key {
             let Some(pid) = agent.pid else { continue };
-            let current = start(pid).filter(|time| *time != 0);
+            let observed = start(pid);
+            let current = observed.filter(|time| *time != 0);
+            if observed.is_some() && !agent.managed {
+                retired.insert(agent.session.clone());
+                continue;
+            }
             if let Some(born) = self.roots.get(agent).copied().or(current) {
                 bindings.insert(agent.clone(), born);
                 if current.is_some_and(|observed| observed != born) {
@@ -187,6 +243,15 @@ impl Collector {
         sessions: &[String],
         agents: &[AgentRoot],
     ) -> Option<SystemProcessSnapshot> {
+        self.refresh_with(sessions, agents, Self::discover)
+    }
+
+    fn refresh_with(
+        &mut self,
+        sessions: &[String],
+        agents: &[AgentRoot],
+        mut rebuild: impl FnMut(&mut Self, Vec<AgentRoot>, &[String], bool) -> Option<()>,
+    ) -> Option<SystemProcessSnapshot> {
         let started = Instant::now();
         let mut key = agents.to_vec();
         key.sort_unstable();
@@ -199,10 +264,25 @@ impl Collector {
         });
         #[cfg(not(windows))]
         let discover = false;
-        if due || discover {
-            self.discover(key, sessions, discover)?;
+        let fresh = due || discover;
+        if fresh {
+            rebuild(self, key.clone(), sessions, discover)?;
         }
+        let (mut sample, mut next) = self.sample()?;
+        // A root may have spawned a child after the cached walk and then
+        // exited. Confirm all empty trees together, under the original permit
+        // and deadline. Only commit counters from the final scoped read.
+        if sample.qualify(self.inventory.as_ref()?, fresh) {
+            rebuild(self, key, sessions, false)?;
+            (sample, next) = self.sample()?;
+            sample.qualify(self.inventory.as_ref()?, true);
+        }
+        self.baselines = next;
+        sample.sys_refresh = started.elapsed();
+        Some(sample)
+    }
 
+    fn sample(&mut self) -> Option<(SystemProcessSnapshot, HashMap<u32, Counter>)> {
         let inventory = self.inventory.as_ref()?;
         // On Windows sysinfo retains the old process handle for a reused PID.
         // Reopen the scoped set on every sample. CPU baselines live separately.
@@ -254,16 +334,17 @@ impl Collector {
                 },
             );
         }
-        self.baselines = next;
-        Some(SystemProcessSnapshot {
+        let snapshot = SystemProcessSnapshot {
             logical_cpu_count: self.logical_cpus,
             children_map: inventory.children.clone(),
             retired: inventory.retired.clone(),
             processes: Arc::new(samples),
-            sys_refresh: started.elapsed(),
+            sys_refresh: Duration::ZERO,
             #[cfg(windows)]
             session_roots: self.markers.as_ref()?.roots.clone(),
-        })
+            uncertain: HashSet::new(),
+        };
+        Some((snapshot, next))
     }
 
     fn discover(&mut self, key: Vec<AgentRoot>, sessions: &[String], discover: bool) -> Option<()> {
@@ -311,6 +392,13 @@ impl Collector {
             }
         }
         let retired = self.bind_roots(&key, start);
+        if let Some(old) = &self.inventory {
+            for agent in &key {
+                if !retired.contains(&agent.session) {
+                    old.retain_survivors(agent, &mut children, start);
+                }
+            }
+        }
         let mut tracked = collect_related_pids(Some(app), &[], &children);
         for agent in &key {
             if !retired.contains(&agent.session) {
@@ -343,6 +431,34 @@ impl Collector {
             tracked: tracked.into_iter().map(Pid::from_u32).collect(),
         });
         Some(())
+    }
+}
+
+impl SystemProcessSnapshot {
+    /// Return whether a warm read lost its last evidence of a tree. A fresh
+    /// structural row missing from the numeric read is a race, not proof of exit.
+    fn qualify(&mut self, inventory: &Inventory, fresh: bool) -> bool {
+        for root in &inventory.key {
+            let Some(pid) = root.pid else { continue };
+            if self.retired.contains(&root.session) || inventory.starts.get(&pid) == Some(&0) {
+                self.uncertain.insert(root.session.clone());
+                continue;
+            }
+            let related = self.related(root.pid, &root.session);
+            let alive = related.iter().any(|id| self.processes.contains_key(id));
+            let missing = related
+                .iter()
+                .any(|id| inventory.starts.contains_key(id) && !self.processes.contains_key(id));
+            if !alive && !fresh && (missing || root.managed) {
+                return true;
+            }
+            // Don't repeat a previous negative from cache or force a new
+            // discovery every tick for a tree already known to be empty.
+            if missing || (!alive && (root.managed || !fresh)) {
+                self.uncertain.insert(root.session.clone());
+            }
+        }
+        false
     }
 }
 
@@ -384,13 +500,205 @@ mod tests {
             session: "agent".into(),
             pid: Some(7),
             generation: Some(1),
+            managed: true,
         }];
+        assert!(collector.bind_roots(&root, |_| None).is_empty());
+        // The original child exited before we ever observed a start time.
+        // A later PID hit alone cannot become the new baseline.
+        root[0].managed = false;
+        assert!(collector.bind_roots(&root, |_| Some(42)).contains("agent"));
+        assert!(collector.roots.is_empty());
+        root[0].managed = true;
         for start in [None, Some(0), Some(42), None, Some(42)] {
             assert!(collector.bind_roots(&root, |_| start).is_empty());
         }
         assert!(collector.bind_roots(&root, |_| Some(43)).contains("agent"));
         root[0].generation = Some(2);
         assert!(collector.bind_roots(&root, |_| Some(43)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn warm_empty_trees_share_one_check_before_persisting_off() {
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = AppState::new();
+        let late = u32::MAX;
+        let empty = late - 1;
+        for (session_id, pid) in [("late", late), ("empty", empty)] {
+            wardian_core::db::upsert_agent(&wardian_core::db::AgentUpsert {
+                session_id,
+                session_name: session_id,
+                description: "",
+                agent_class: "Coder",
+                provider: "mock",
+                workspace: None,
+                project: None,
+                is_off: false,
+                created_at: None,
+            })
+            .unwrap();
+            let agent = super::super::tests::test_active_agent(
+                session_id,
+                "mock",
+                "Processing...",
+                Some(pid),
+            );
+            wardian_core::db::update_agent_status(session_id, "Processing...", Some(pid)).unwrap();
+            state.agents.lock().await.insert(session_id.into(), agent);
+        }
+        let (metrics, follow_up) =
+            collect_agent_metrics_with_sampler(&state, move |sampler, sessions, mut roots| {
+                let mut collector = sampler.collector.try_lock().unwrap();
+                roots
+                    .iter_mut()
+                    .find(|root| root.pid == Some(late))
+                    .unwrap()
+                    .managed = true;
+                roots.sort_unstable();
+                // Only the test process has a real resource row. The second
+                // structural view reveals it as a surviving child of "late".
+                let app = Pid::from_u32(std::process::id());
+                let mut system = System::new();
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[app]),
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                let birth = system.process(app).unwrap().start_time();
+                collector.logical_cpus = 1;
+                collector.inventory = Some(Inventory {
+                    key: roots.clone(),
+                    refreshed: Instant::now(),
+                    children: Arc::default(),
+                    starts: HashMap::from([(app.as_u32(), birth), (late, 1), (empty, 1)]),
+                    tracked: vec![app, Pid::from_u32(late), Pid::from_u32(empty)],
+                    retired: HashSet::new(),
+                });
+                #[cfg(windows)]
+                {
+                    collector.markers = Some(Markers {
+                        sessions: sessions.clone(),
+                        refreshed: Instant::now(),
+                        roots: HashMap::new(),
+                    });
+                }
+                let mut walks = 0;
+                let sample =
+                    collector.refresh_with(&sessions, &roots, |collector, _, _, markers| {
+                        assert!(!markers);
+                        walks += 1;
+                        let inventory = collector.inventory.as_mut()?;
+                        inventory.starts.retain(|&pid, _| pid == app.as_u32());
+                        inventory.children = Arc::new(HashMap::from([(late, vec![app.as_u32()])]));
+                        Some(())
+                    });
+                assert_eq!(walks, 1);
+                assert!(sample.as_ref().unwrap().uncertain.is_empty());
+                sample
+            })
+            .await;
+        for agent in state.agents.lock().await.values_mut() {
+            agent.process_id = None;
+        }
+        assert!(follow_up.deferred.is_empty());
+        for (session, status, pid) in [
+            ("late", "Processing...", Some(i64::from(late))),
+            ("empty", "Off", None),
+        ] {
+            assert_eq!(
+                metrics
+                    .iter()
+                    .find(|row| row.session_id == session)
+                    .unwrap()
+                    .current_status,
+                status
+            );
+            let persisted = wardian_core::db::get_db_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT last_status, last_pid FROM agents WHERE session_id = ?1",
+                    [session],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )?)
+            })
+            .unwrap();
+            assert_eq!(persisted, (status.to_owned(), pid));
+        }
+    }
+
+    #[test]
+    fn unix_reparenting_keeps_only_the_same_runtimes_surviving_descendants() {
+        let mut root = AgentRoot {
+            session: "owner".into(),
+            pid: Some(7),
+            generation: Some(1),
+            managed: true,
+        };
+        let old = Inventory {
+            key: vec![root.clone()],
+            refreshed: Instant::now(),
+            children: Arc::new(HashMap::from([(7, vec![8]), (8, vec![9, 10])])),
+            starts: HashMap::from([(7, 40), (8, 41), (9, 42), (10, 43)]),
+            tracked: vec![],
+            retired: HashSet::new(),
+        };
+        // The intermediate exits first. A subreaper adopts 9, but 10 is reused.
+        let start = |pid| match pid {
+            9 => Some(42),
+            10 => Some(50),
+            _ => None,
+        };
+        let mut children = HashMap::from([(1, vec![9, 10])]);
+        old.retain_survivors(&root, &mut children, |pid| {
+            if pid == 7 {
+                Some(40)
+            } else {
+                start(pid)
+            }
+        });
+        assert_eq!(children[&7], vec![9]);
+        let old = Inventory {
+            children: Arc::new(children),
+            starts: HashMap::from([(7, 40), (9, 42)]),
+            ..old
+        };
+        // A second rebuild after the root exits must still include 9.
+        root.managed = false;
+        let mut children = HashMap::from([(1, vec![9, 10])]);
+        old.retain_survivors(&root, &mut children, start);
+        assert_eq!(children[&7], vec![9]);
+        let mut snapshot = SystemProcessSnapshot {
+            children_map: Arc::new(children.clone()),
+            retired: HashSet::new(),
+            uncertain: HashSet::new(),
+            processes: Arc::new(HashMap::from([(
+                9,
+                ProcessSample {
+                    cpu_usage: None,
+                    memory: 1,
+                    run_time: 1,
+                },
+            )])),
+            logical_cpu_count: 1,
+            sys_refresh: Duration::ZERO,
+            #[cfg(windows)]
+            session_roots: HashMap::new(),
+        };
+        let rebuilt = Inventory {
+            key: vec![root.clone()],
+            children: snapshot.children_map.clone(),
+            starts: HashMap::from([(9, 42)]),
+            ..old
+        };
+        assert!(!snapshot.qualify(&rebuilt, true));
+        assert!(!snapshot.uncertain.contains(&root.session));
+        assert!(snapshot.related(root.pid, &root.session).contains(&9));
+        assert_eq!(
+            collect_app_process_pids(1, &[7], &children),
+            BTreeSet::from([1, 10])
+        );
+        root.generation = Some(2);
+        children.remove(&7);
+        rebuilt.retain_survivors(&root, &mut children, start);
+        assert!(!children.contains_key(&7));
     }
 
     #[test]
@@ -471,6 +779,7 @@ mod tests {
             session: sessions[0].clone(),
             pid: Some(app),
             generation: Some(1),
+            managed: true,
         };
         let second = collector
             .refresh(&sessions, std::slice::from_ref(&root))

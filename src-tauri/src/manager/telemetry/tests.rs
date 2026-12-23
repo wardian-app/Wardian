@@ -504,7 +504,7 @@ async fn ready_transition_is_reported_for_wakeup_instead_of_delivered_inline() {
 
 #[tokio::test]
 async fn current_runtime_telemetry_status_commit_persists_and_records_watch_event() {
-    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
     let session_id = "agent-1";
     wardian_core::db::upsert_agent(&wardian_core::db::AgentUpsert {
         session_id,

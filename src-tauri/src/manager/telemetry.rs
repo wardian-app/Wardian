@@ -720,6 +720,7 @@ struct ProcessMarkerSnapshot {
 
 #[derive(Debug, Clone)]
 struct SystemProcessSnapshot {
+    uncertain: HashSet<String>,
     logical_cpu_count: usize,
     retired: HashSet<String>,
     children_map: Arc<HashMap<u32, Vec<u32>>>,
@@ -727,6 +728,24 @@ struct SystemProcessSnapshot {
     sys_refresh: std::time::Duration,
     #[cfg(windows)]
     session_roots: HashMap<String, Vec<u32>>,
+}
+
+impl SystemProcessSnapshot {
+    fn related(&self, pid: Option<u32>, session: &str) -> BTreeSet<u32> {
+        #[cfg(windows)]
+        let discovered = self
+            .session_roots
+            .get(session)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        #[cfg(not(windows))]
+        let discovered = &[];
+        collect_related_pids(
+            pid.filter(|_| !self.retired.contains(session)),
+            discovered,
+            &self.children_map,
+        )
+    }
 }
 
 struct TelemetryAgentWorkGuard {

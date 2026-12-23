@@ -8,6 +8,7 @@ fn live_sample(
     Some(SystemProcessSnapshot {
         logical_cpu_count: 2,
         retired: HashSet::new(),
+        uncertain: HashSet::new(),
         children_map: Arc::new(HashMap::new()),
         processes: Arc::new(
             roots
@@ -65,6 +66,16 @@ async fn cold_and_missing_cpu_do_not_turn_quiet_processing_into_idle() {
     assert_eq!(cold[0].current_status, "Processing...");
     let (gap, _) = collect_agent_metrics_with_sampler(&state, missing_sample).await;
     assert_eq!(gap[0].current_status, "Processing...");
+    let (unconfirmed, _) = collect_agent_metrics_with_sampler(&state, |sys, ids, roots| {
+        let mut sample = live_sample(sys, ids, roots)?;
+        sample.uncertain.insert("cold".into());
+        Arc::make_mut(&mut sample.processes)
+            .get_mut(&1234)?
+            .cpu_usage = Some(0.0);
+        Some(sample)
+    })
+    .await;
+    assert_eq!(unconfirmed[0].current_status, "Processing...");
     let (warm, _) = collect_agent_metrics_with_sampler(&state, |sys, ids, roots| {
         let mut sample = live_sample(sys, ids, roots)?;
         Arc::make_mut(&mut sample.processes)
@@ -128,6 +139,7 @@ async fn ordinary_collection_publication_retains_resources_and_resumes_after_gap
         Some(SystemProcessSnapshot {
             logical_cpu_count: 2,
             retired: HashSet::new(),
+            uncertain: HashSet::new(),
             children_map: Arc::new(HashMap::new()),
             processes: Arc::new(HashMap::new()),
             sys_refresh: std::time::Duration::ZERO,
