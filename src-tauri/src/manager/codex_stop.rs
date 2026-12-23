@@ -338,17 +338,29 @@ pub(crate) fn matching_pi_stop(
 /// Captured/running stops wait; failed stops remain fenced and return their error.
 /// No stop is implicitly retried, and no native message or provider work is replayed.
 pub(crate) async fn await_quiescent(home: &Path, agent_id: &str) -> Result<(), String> {
-    let key = key(home, agent_id)?;
-    loop {
-        let entries = entries(&key);
-        if entries.is_empty() {
-            return Ok(());
+    quiescence_check(home, agent_id)?.wait().await
+}
+
+pub(crate) struct QuiescenceCheck(Key);
+
+/// Resolve the filesystem identity before polling the in-memory stop registry.
+pub(crate) fn quiescence_check(home: &Path, agent_id: &str) -> Result<QuiescenceCheck, String> {
+    key(home, agent_id).map(QuiescenceCheck)
+}
+
+impl QuiescenceCheck {
+    pub(crate) async fn wait(self) -> Result<(), String> {
+        loop {
+            let entries = entries(&self.0);
+            if entries.is_empty() {
+                return Ok(());
+            }
+            for entry in entries {
+                wait(&entry).await?;
+                release(&entry);
+            }
+            // Re-read after waiting so another captured incarnation is not erased.
         }
-        for entry in entries {
-            wait(&entry).await?;
-            release(&entry);
-        }
-        // Re-read after waiting so another captured incarnation is not erased.
     }
 }
 

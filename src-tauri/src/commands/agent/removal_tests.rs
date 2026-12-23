@@ -341,10 +341,14 @@ fn removal_compact_cleanup_failure_retains_mapping_and_backup() {
 fn removal_preparation_lock_blocks_cleanup_and_survives_agent_deletion() {
     let temp = tempfile::tempdir().expect("temp dir");
     let profile = temp.path().join("agents/agent-locked");
-    std::fs::create_dir_all(profile.join("habitat/.codex")).unwrap();
-    std::fs::write(profile.join("AGENTS.md"), "retain").unwrap();
     let guard = crate::utils::codex_home::acquire_preparation(temp.path(), "agent-locked")
         .expect("preparation lock");
+    let error = super::cleanup_removed_agent_directory(temp.path(), "agent-locked", Ok(()))
+        .expect_err("a writer may hold the lock before it creates the profile");
+    assert!(error.contains("busy"), "{error}");
+    assert!(!profile.exists());
+    std::fs::create_dir_all(profile.join("habitat/.codex")).unwrap();
+    std::fs::write(profile.join("AGENTS.md"), "retain").unwrap();
     let error = super::cleanup_removed_agent_directory(temp.path(), "agent-locked", Ok(()))
         .expect_err("concurrent preparation must block cleanup");
     assert!(error.contains("busy"), "{error}");

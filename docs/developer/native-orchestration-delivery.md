@@ -56,6 +56,18 @@ Provider and provider-session identifiers in capability or evidence output are
 diagnostics. Address all operations with Wardian agent UUIDs or names and
 Wardian interaction IDs.
 
+Cold Codex owner startup prepares the complete private home before launching the
+daemon. Home preparation runs on a bounded blocking worker and shares the
+original preparation deadline with the wait for the previous owner. Stop can
+cancel startup while filesystem work is in progress. That work retains its
+preparation turn and worker slot until it returns. Replacement startup waits
+for the turn before reusing the home.
+
+The owner checks cancellation and the preparation deadline again at process
+creation. Socket and initialization waits start only after the corresponding
+boundary. A socket timeout identifies a pre-bind failure while the cause of the
+provider's delayed bind remains unknown.
+
 Automatic dispatch uses durable claim ownership. If a native connection is
 unavailable, an existing idle surface route is used only with a provider turn
 receipt. An uncertain submission is never replayed through another route.

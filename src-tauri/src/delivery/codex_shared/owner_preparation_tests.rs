@@ -1,9 +1,187 @@
 //! Filesystem fixtures for the gated owner's preprojection recovery boundary.
-use super::{prepare_owner_habitat, OwnerStartTimings};
+use super::{CodexSharedError, OwnerStartTimings};
 use crate::delivery::codex_shared::launch_config::prepare_launch_config;
 use crate::utils::fs::{habitat_codex_home, prepare_habitat_workspace, prepare_provider_habitat};
 use crate::utils::{codex_home::TEST_ROOTS, codex_messaging::TEST_NATIVE_HOME};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+pub(super) struct WorkerFixtureInputs {
+    native_home: Option<PathBuf>,
+    roots: Option<Vec<PathBuf>>,
+}
+
+impl WorkerFixtureInputs {
+    pub(super) fn capture() -> Self {
+        Self {
+            native_home: TEST_NATIVE_HOME.with(|value| value.borrow().clone()),
+            roots: TEST_ROOTS.with(|value| value.borrow().clone()),
+        }
+    }
+
+    pub(super) fn install(self) -> RestoreWorkerFixtureInputs {
+        RestoreWorkerFixtureInputs(Self {
+            native_home: TEST_NATIVE_HOME.with(|value| value.replace(self.native_home)),
+            roots: TEST_ROOTS.with(|value| value.replace(self.roots)),
+        })
+    }
+}
+
+pub(super) struct RestoreWorkerFixtureInputs(WorkerFixtureInputs);
+
+impl Drop for RestoreWorkerFixtureInputs {
+    fn drop(&mut self) {
+        TEST_NATIVE_HOME.with(|value| value.replace(self.0.native_home.take()));
+        TEST_ROOTS.with(|value| value.replace(self.0.roots.take()));
+    }
+}
+
+fn prepare_owner_habitat(
+    workspace: &Path,
+    class_name: &str,
+    agent_id: &str,
+    timings: &mut OwnerStartTimings,
+    codex_launch_context: Option<&crate::utils::codex_home::CodexLaunchContext>,
+) -> Result<(PathBuf, PathBuf), CodexSharedError> {
+    super::prepare_owner_habitat(
+        workspace,
+        class_name,
+        agent_id,
+        timings,
+        codex_launch_context,
+        &AtomicBool::new(false),
+    )
+}
+
+fn fixture_turn(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let home = crate::utils::get_wardian_home().unwrap();
+    crate::utils::codex_home::preparation_turn(&home, agent_id).unwrap()
+}
+
+fn fixture_habitat(fixture: &Fixture) -> super::OwnerHabitat<'_> {
+    super::OwnerHabitat {
+        workspace: &fixture.workspace,
+        class_name: "",
+        agent_id: "agent",
+    }
+}
+
+const PRE_BIND_FIXTURE_ENV: &str = "WARDIAN_TEST_PRE_BIND_OWNER";
+
+#[test]
+fn pre_bind_owner_child() {
+    if let Some(entered) = std::env::var_os(PRE_BIND_FIXTURE_ENV) {
+        use std::io::Read;
+        std::fs::write(entered, b"waiting").unwrap();
+        let _ = std::io::stdin().read_exact(&mut [0]);
+    }
+}
+
+#[tokio::test]
+async fn delayed_child_exit_before_socket_is_a_pre_bind_failure() {
+    use std::future::Future;
+    use std::process::Stdio;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("control.sock");
+    let entered = root.path().join("entered");
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "delivery::codex_shared::owner::preparation_tests::pre_bind_owner_child",
+        ])
+        .current_dir(root.path())
+        .env(PRE_BIND_FIXTURE_ENV, &entered)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the child enters its controlled pre-bind wait");
+    let observing = super::observe_socket_wait(
+        &socket,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        std::future::pending(),
+        || super::observe_child_liveness(&mut child),
+        |_| false,
+    );
+    tokio::pin!(observing);
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(observing.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    drop(input);
+    let diagnostic = observing.await;
+    let evidence = diagnostic.as_log_value();
+    assert_eq!(evidence["outcome"], "child_exited");
+    assert_eq!(evidence["socket_presence"], "missing");
+    assert!(
+        !diagnostic
+            .outcome
+            .into_result()
+            .unwrap_err()
+            .provider_boundary_crossed
+    );
+}
+
+#[tokio::test]
+async fn cancelled_start_releases_observer_while_running_preparation_keeps_its_turn() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::{sync::oneshot, time::Instant};
+
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let start = tokio::spawn(super::run_owner_preparation(
+        &SLOT,
+        Some(turn.clone()),
+        Instant::now() + super::STARTUP_TIMEOUT,
+        async {
+            let _ = cancel_rx.await;
+        },
+        move |_| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    cancel_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), start)
+        .await
+        .expect("the startup observer does not wait for the parked filesystem call")
+        .unwrap()
+        .unwrap_err();
+    assert!(outcome
+        .message
+        .contains("cancelled during home preparation"));
+    assert!(turn.clone().try_lock_owned().is_err());
+    assert_eq!(SLOT.available_permits(), 0);
+    release_tx.send(()).unwrap();
+    let _replacement = tokio::time::timeout(Duration::from_secs(2), turn.lock_owned())
+        .await
+        .expect("replacement can prepare after the original job releases its turn");
+    let _slot = tokio::time::timeout(Duration::from_secs(2), SLOT.acquire())
+        .await
+        .expect("the finished job returns its worker slot")
+        .unwrap();
+}
 
 #[tokio::test]
 async fn startup_observation_initialized_home_waits_before_owner_preparation() {
@@ -28,9 +206,8 @@ async fn startup_observation_initialized_home_waits_before_owner_preparation() {
         .unwrap();
     let mut timings = OwnerStartTimings::default();
     let startup = super::prepare_owner_habitat_after_observation(
-        &fixture.workspace,
-        "",
-        "agent",
+        fixture_habitat(&fixture),
+        fixture_turn("agent"),
         &mut timings,
         tokio::time::Instant::now() + super::STARTUP_TIMEOUT,
         std::future::pending(),
@@ -55,9 +232,8 @@ async fn startup_observation_genuine_competing_owner_still_fails_closed() {
     let _foreign = crate::utils::codex_home::acquire_preparation(&home, "agent").unwrap();
     let mut timings = OwnerStartTimings::default();
     let error = super::prepare_owner_habitat_after_observation(
-        &fixture.workspace,
-        "",
-        "agent",
+        fixture_habitat(&fixture),
+        fixture_turn("agent"),
         &mut timings,
         tokio::time::Instant::now() + super::STARTUP_TIMEOUT,
         std::future::pending(),
@@ -84,9 +260,8 @@ async fn startup_observation_deadline_and_cancellation_do_not_prepare_or_reserve
     let mut timings = OwnerStartTimings::default();
     let error = {
         let startup = super::prepare_owner_habitat_after_observation(
-            &fixture.workspace,
-            "",
-            "agent",
+            fixture_habitat(&fixture),
+            turn.clone(),
             &mut timings,
             tokio::time::Instant::now() + super::STARTUP_TIMEOUT,
             std::future::pending(),
@@ -105,9 +280,8 @@ async fn startup_observation_deadline_and_cancellation_do_not_prepare_or_reserve
     let error = {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let startup = super::prepare_owner_habitat_after_observation(
-            &fixture.workspace,
-            "",
-            "agent",
+            fixture_habitat(&fixture),
+            turn.clone(),
             &mut timings,
             tokio::time::Instant::now() + super::STARTUP_TIMEOUT,
             async {

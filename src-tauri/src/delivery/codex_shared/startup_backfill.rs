@@ -4,7 +4,9 @@ use super::{
     observe_socket_wait, ChildLiveness, SocketWaitDiagnostic, SocketWaitOutcome,
     MAX_BACKFILL_EXTENSION,
 };
-use crate::utils::codex_home::{acquire_preparation, preparation_turn};
+use crate::utils::codex_home::acquire_preparation;
+#[cfg(test)]
+use crate::utils::codex_home::preparation_turn;
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -31,6 +33,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PROGRESS_WINDOW: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct BackfillHome {
     wardian_home: PathBuf,
     agent_id: String,
@@ -57,10 +60,11 @@ impl BackfillHome {
 
 /// Qualify before spawn, under the owner gate. Existing or inaccessible state
 /// cannot be attributed to this launch, so it keeps the ordinary socket budget.
-pub(super) fn cold_home(
+pub(super) fn cold_home_with_turn(
     wardian_home: &Path,
     agent_id: &str,
     projected: &Path,
+    turn: Arc<Mutex<()>>,
 ) -> Option<BackfillHome> {
     if ![DATABASE, WAL, SHM]
         .iter()
@@ -74,8 +78,14 @@ pub(super) fn cold_home(
         wardian_home: wardian_home.to_path_buf(),
         agent_id: agent_id.to_owned(),
         projected: projected.to_path_buf(),
-        turn: preparation_turn(wardian_home, agent_id).ok()?,
+        turn,
     })
+}
+
+#[cfg(test)]
+fn cold_home(wardian_home: &Path, agent_id: &str, projected: &Path) -> Option<BackfillHome> {
+    let turn = preparation_turn(wardian_home, agent_id).ok()?;
+    cold_home_with_turn(wardian_home, agent_id, projected, turn)
 }
 
 enum BackfillRow {
@@ -419,8 +429,11 @@ mod tests {
                 ])
                 .kill_on_drop(true);
             let (mut child, job) =
-                crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(&mut command)
-                    .unwrap();
+                crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
+                    &mut command,
+                    || Ok(()),
+                )
+                .unwrap();
             let (cancel, cancelled) = oneshot::channel::<()>();
             let startup = async {
                 let _held = held;
