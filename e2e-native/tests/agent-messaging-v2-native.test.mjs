@@ -10,7 +10,7 @@ import { startStdioRpc } from "../lib/stdio-json-rpc.mjs";
 import { createNativeHarness, ensureNativeAppBuilt, prepareIsolatedHome, startNativeSession, waitForAppShell, invokeTauri } from "../lib/harness.mjs";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const TOOLS = ["followup_task", "interrupt_agent", "list_agents", "reply", "send_message"];
+const TOOLS = ["followup_task", "interrupt_agent", "list_agents", "query_causality", "reply", "send_message"];
 
 function receipt(result) {
   const item = result?.content?.find((entry) => entry.type === "text");
