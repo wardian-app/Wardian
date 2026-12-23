@@ -44,6 +44,21 @@ a prompt is recorded as committed only after its Inbox item is persisted.
 - A canonical Head may publish a separately authenticated packed recent page, capped at 80 headers and 256 KiB. Initial recent reads validate that page and the current canonical root instead of opening every header file. Existing Heads without the optional reference use the tree; a referenced but invalid pack fails closed. Older and detail continue validating their original objects. The generic object limit and aggregate read/write budgets remain unchanged.
 - Provider delivery profiles are responsible for translating Wardian input into the provider's native submit behavior, including short prompts, pasted multiline prompts, long prompts, slash-command-shaped text, and inputs that already end with a newline.
 - Delivery recognizers must fail closed. If Wardian cannot recognize that a provider prompt is ready, that a paste bracket has settled, or that a command was submitted, it should avoid sending more input instead of guessing and corrupting the provider TUI state.
+- Prompt and task routing check conversation ownership and provider readiness
+  before choosing a transport. A lease or an unreadable lease store fences
+  provider input. Native protocol acknowledgement, observed turn start, and
+  completion are distinct receipts. A headless launch refusal is retry-safe
+  only before process start. After process start, Wardian preserves failures
+  and uncertain outcomes without replaying the prompt.
+- Headless process fallback reserves the canonical interaction before launch.
+  Repeating its orchestration key returns the prior process receipt. Evidence
+  that the native attempt never submitted cannot reset the process reservation.
+  Remote operation reads also recover process completion if the app exited
+  after storing the completion receipt and before updating the outbox.
+- A retained native stream owns its child through protocol bootstrap and
+  shutdown. On Windows the child starts in a job that also contains its
+  descendants. The broker waits for that job to be empty before releasing
+  process ownership after a protocol bootstrap failure or shutdown.
 - Approval prompt state must be fresh. A stale recognizer hit, old transcript event, or previous terminal buffer line must not keep an agent in `action_required` or trigger a delivery retry for a new turn.
 - On Windows, provider adapters should prefer direct native executables or a
   direct `node <script.js>` launch resolved from an npm shim. Shell-wrap only

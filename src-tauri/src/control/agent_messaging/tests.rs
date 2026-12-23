@@ -2463,6 +2463,164 @@ struct MockScriptGuard {
     release: std::path::PathBuf,
 }
 
+#[tokio::test]
+async fn interrupted_automation_expires_only_unclaimed_live_work() {
+    let home = TestWardianHome::new_async().await;
+    let runs = home.path().join("runs");
+    let run_root = runs.join("workflow").join("interrupted");
+    let mut run = wardian_core::engine::RunState::new("interrupted", "workflow");
+    run.status = wardian_core::engine::RunStatus::Running;
+    wardian_core::engine::store::write_checkpoint(&run_root, &run).unwrap();
+    let state = AppState::new();
+    agent(&state, "receiver", "Receiver").await;
+    let first = state
+        .interactions
+        .admit_host_automation_task("interrupted", "first", "receiver", "first prompt", || {})
+        .await
+        .unwrap()
+        .record;
+    let pending = state
+        .interactions
+        .admit_host_automation_task("interrupted", "second", "receiver", "second prompt", || {})
+        .await
+        .unwrap()
+        .record;
+    // A stopped/retained recipient takes the real background worker path. Its
+    // live automation prompts cannot acquire a headless owner there.
+    dispatch_pending_queue(None, &state, "receiver")
+        .await
+        .unwrap();
+    assert_eq!(owner(&first.id), "pending");
+    assert_eq!(owner(&pending.id), "pending");
+    let claim = state
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.id, first.id);
+    state
+        .interactions
+        .finish_agent_task(&claim, "uncertain")
+        .await
+        .unwrap();
+    drop(state);
+
+    // A failed cleanup must leave the checkpoint retryable independently of
+    // its terminal state. The new worker has no permission to re-claim the row.
+    store::with_db(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fixture_reject_expiry BEFORE UPDATE ON agent_message_delivery
+            WHEN NEW.owner='failed' BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        crate::automation::runs::fail_interrupted_runs(&runs),
+        vec![("workflow".into(), "interrupted".into())]
+    );
+    let restarted = AppState::new();
+    assert_eq!(owner(&first.id), "uncertain");
+    assert_eq!(owner(&pending.id), "pending");
+    assert!(restarted
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(receive(&restarted, "receiver").await.messages.is_empty());
+    store::with_db(|conn| {
+        conn.execute_batch("DROP TRIGGER fixture_reject_expiry")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(crate::automation::runs::fail_interrupted_runs(&runs).is_empty());
+    assert_eq!(owner(&pending.id), "failed");
+    assert!(restarted
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .is_none());
+    restarted
+        .interactions
+        .reply_agent_message("receiver", &first.id, ReplyStatus::Done, "reconciled")
+        .await
+        .unwrap();
+    assert!(restarted
+        .interactions
+        .structured_reply(&pending.id)
+        .await
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_automation_cancellation_and_generation_fence_the_durable_claim() {
+    use crate::delivery::admission::AutomationTaskFence;
+    let home = TestWardianHome::new_async().await;
+    let state = AppState::new();
+    let cancellation = home.path().join("cancel.marker");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let fenced = state
+        .interactions
+        .admit_host_automation_task_for_run(
+            "synthetic",
+            "cancelled",
+            "receiver",
+            "work",
+            AutomationTaskFence::new(0, deadline, Some(cancellation.clone())),
+            || {},
+        )
+        .await
+        .unwrap();
+    std::fs::write(&cancellation, "cancelled").unwrap();
+    assert!(state
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(owner(&fenced.record.id), "pending");
+
+    let pinned = state
+        .interactions
+        .admit_host_automation_task_for_run(
+            "synthetic",
+            "before-clear",
+            "receiver",
+            "work",
+            AutomationTaskFence::new(0, deadline, None),
+            || {},
+        )
+        .await
+        .unwrap();
+    let peer = state
+        .interactions
+        .admit_agent_message(store::Admission {
+            sender: "sender",
+            recipient: "receiver",
+            message: "peer work",
+            idempotency_key: None,
+            task: true,
+            generation: 0,
+        })
+        .await
+        .unwrap();
+    let new_runtime = state
+        .interactions
+        .start_provider_input_generation("receiver", ProviderInputReadiness::Ready, None)
+        .await;
+    let claim = state
+        .interactions
+        .claim_agent_task("receiver", new_runtime.generation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.id, peer.record.id);
+    assert_eq!(owner(&pinned.record.id), "pending");
+}
+
 impl Drop for MockScriptGuard {
     fn drop(&mut self) {
         // Release this test's child barrier even if an assertion panics.

@@ -223,6 +223,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_writer_rejects_an_automation_permit_closed_after_actor_admission() {
+        use crate::delivery::admission::AutomationTaskFence;
+        use crate::state::terminal_session::NativeTerminalWriteError;
+        let broker = Arc::new(TerminalSessionBroker::default());
+        let (input_tx, mut input_rx) = mpsc::channel(1);
+        let master: SharedPtyMaster = Arc::new(Mutex::new(Box::new(ResizeProbeMaster {
+            calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let generation = broker
+            .start_or_replace_runtime(
+                "fixture",
+                native_terminal_runtime(input_tx, master),
+                geometry(80, 24),
+            )
+            .await
+            .unwrap();
+        let permit = AutomationTaskFence::new(
+            1,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            None,
+        );
+        let send = broker.send_composer_input_fenced(
+            "fixture",
+            generation,
+            b"\r".to_vec(),
+            Some(permit.clone()),
+        );
+        let writer = async {
+            let input = input_rx.recv().await.unwrap();
+            permit.close();
+            let refused = input.write_with(|_| panic!("closed permit reached the PTY writer"));
+            assert!(matches!(
+                refused,
+                Err(NativeTerminalWriteError::AutomationTaskClosed)
+            ));
+            input.completion.send(refused).unwrap();
+        };
+        let (result, ()) = tokio::join!(send, writer);
+        assert_eq!(
+            result,
+            Err(TerminalBrokerError::InvalidRequest(
+                "automation_task_closed"
+            ))
+        );
+
+        let (result, ()) = tokio::join!(
+            broker.send_composer_input("fixture", generation, b"next".to_vec()),
+            async {
+                let input = input_rx.recv().await.unwrap();
+                let written = input.write_with(|bytes| {
+                    assert_eq!(bytes, b"next");
+                    Ok(())
+                });
+                input.completion.send(written).unwrap();
+            }
+        );
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn terminal_session_reader_generation_cannot_cross_runtime_replacement() {
         let broker = Arc::new(TerminalSessionBroker::default());
         let (first_tx, _first_rx) = mpsc::channel(1);

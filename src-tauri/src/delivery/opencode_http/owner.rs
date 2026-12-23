@@ -476,7 +476,7 @@ impl OpenCodeHttpOwner {
         expected_generation: u64,
         expected_runtime_generation: u64,
         prompt: &OpenCodePrompt,
-        client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+        client_send_authority: Option<&crate::delivery::admission::ProviderWriteAuthority>,
     ) -> Result<OpenCodeHttpReceipt, OpenCodeHttpError> {
         self.ensure_open()?;
         self.ensure_generation(expected_generation, expected_runtime_generation)?;

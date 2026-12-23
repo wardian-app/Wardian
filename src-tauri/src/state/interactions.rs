@@ -24,6 +24,7 @@ pub struct InteractionState {
     // contention without adding another production synchronization path.
     pub(crate) records: Mutex<HashMap<String, InteractionRecord>>,
     replies: Mutex<HashMap<String, StructuredReply>>,
+    host_task_fences: Mutex<HashMap<String, crate::delivery::admission::AutomationTaskFence>>,
     provider_generations: Mutex<HashMap<String, Arc<Mutex<Option<u64>>>>>,
     provider_status_observations: Mutex<HashMap<String, u64>>,
     provider_inputs: Mutex<HashMap<String, ProviderInputState>>,
@@ -519,6 +520,44 @@ impl InteractionState {
             reason,
             error,
         );
+        self.persist_delivery_attempt_locked(&attempt).await?;
+        Ok(attempt)
+    }
+
+    pub(crate) async fn reserve_headless_process_attempt(
+        &self,
+        attempt: &InteractionDeliveryAttemptRecord,
+    ) -> Result<Option<InteractionDeliveryAttemptRecord>, String> {
+        let _mutation = self.mutation_lock.lock().await;
+        if self
+            .deleted_sessions
+            .lock()
+            .await
+            .contains(&attempt.target_session_id)
+        {
+            return Err(format!(
+                "agent has been deleted: {}",
+                attempt.target_session_id
+            ));
+        }
+        wardian_core::db::reserve_headless_process_attempt(attempt)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn settle_headless_process_attempt(
+        &self,
+        attempt: &InteractionDeliveryAttemptRecord,
+    ) -> Result<(), String> {
+        let _mutation = self.mutation_lock.lock().await;
+        self.persist_delivery_attempt_locked(attempt).await
+    }
+
+    async fn persist_delivery_attempt_locked(
+        &self,
+        attempt: &InteractionDeliveryAttemptRecord,
+    ) -> Result<(), String> {
+        let interaction_id = &attempt.interaction_id;
+        let target_session_id = &attempt.target_session_id;
         if self
             .deleted_sessions
             .lock()
@@ -527,9 +566,9 @@ impl InteractionState {
         {
             return Err(format!("agent has been deleted: {target_session_id}"));
         }
-        wardian_core::db::upsert_interaction_delivery_attempt(&attempt)
+        wardian_core::db::upsert_interaction_delivery_attempt(attempt)
             .map_err(|error| format!("failed to persist delivery attempt: {error}"))?;
-        if let Some(status) = Self::message_status_for_delivery_state(delivery_state) {
+        if let Some(status) = Self::message_status_for_delivery_state(&attempt.delivery_state) {
             let is_message = self
                 .records
                 .lock()
@@ -541,7 +580,7 @@ impl InteractionState {
                     .await?;
             }
         }
-        Ok(attempt)
+        Ok(())
     }
 
     fn message_status_for_delivery_state(delivery_state: &str) -> Option<InteractionStatus> {

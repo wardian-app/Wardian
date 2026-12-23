@@ -67,7 +67,7 @@ pub(crate) enum PiBridgeStartup {
 enum BridgeCommand {
     Deliver {
         envelope: NativeMessageEnvelope,
-        client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+        client_send_authority: Option<super::admission::ProviderWriteAuthority>,
         reply: oneshot::Sender<Result<PiBridgeReceipt, PiBridgeError>>,
     },
     Shutdown,
@@ -398,7 +398,7 @@ impl PiBridgeOwner {
     pub(crate) async fn deliver_with_authority(
         &self,
         envelope: NativeMessageEnvelope,
-        client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+        client_send_authority: Option<&super::admission::ProviderWriteAuthority>,
     ) -> Result<PiBridgeReceipt, PiBridgeError> {
         if !self.is_ready() {
             return Err(PiBridgeError::unavailable(
@@ -741,7 +741,7 @@ async fn deliver_one(
     stream: &mut TcpStream,
     session: &mut BridgeSession,
     envelope: &NativeMessageEnvelope,
-    client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+    client_send_authority: Option<&super::admission::ProviderWriteAuthority>,
 ) -> Result<PiBridgeReceipt, PiBridgeError> {
     let sender = envelope.sender_agent_id.as_deref().ok_or_else(|| {
         PiBridgeError::rejected("Pi TUI bridge requires a canonical sender attribution")

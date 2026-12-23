@@ -75,11 +75,14 @@ pub(super) async fn deliver_headless_message(
     let lease = match acquire_headless_message_lease(info, interaction_id) {
         Ok(lease) => lease,
         Err(HeadlessMessageLeaseError::Busy) => {
-            return HeadlessMessageDelivery::Busy(Box::new(
-                delivery_target_info(state, &info.uuid)
-                    .await
-                    .unwrap_or_else(|_| info.clone()),
-            ))
+            return HeadlessMessageDelivery::Rejected(
+                Box::new(
+                    delivery_target_info(state, &info.uuid)
+                        .await
+                        .unwrap_or_else(|_| info.clone()),
+                ),
+                "conversation_leased",
+            )
         }
         Err(HeadlessMessageLeaseError::Failed(error)) => {
             let detail = headless_message_failure_detail(
@@ -109,11 +112,14 @@ pub(super) async fn deliver_headless_message(
         None => match state.try_lock_agent_lifecycle(&info.uuid).await {
             Some(guard) => guard,
             None => {
-                return HeadlessMessageDelivery::Busy(Box::new(
-                    delivery_target_info(state, &info.uuid)
-                        .await
-                        .unwrap_or_else(|_| info.clone()),
-                ));
+                return HeadlessMessageDelivery::Rejected(
+                    Box::new(
+                        delivery_target_info(state, &info.uuid)
+                            .await
+                            .unwrap_or_else(|_| info.clone()),
+                    ),
+                    "lifecycle_busy",
+                );
             }
         },
     };
@@ -140,10 +146,11 @@ pub(super) async fn deliver_headless_message(
             return HeadlessMessageDelivery::Completed(Box::new(detail));
         }
     };
-    if !same_delivery_target_incarnation(info, &current_info)
-        || !status_uses_headless_delivery(&current_info.status)
-    {
-        return HeadlessMessageDelivery::Busy(Box::new(current_info));
+    if !same_background_delivery_target(info, &current_info) {
+        return HeadlessMessageDelivery::Rejected(Box::new(current_info), "target_replaced");
+    }
+    if !status_uses_headless_delivery(&current_info.status) {
+        return HeadlessMessageDelivery::Rejected(Box::new(current_info), "target_not_dormant");
     }
     record_headless_status_observation(app, state, &current_info).await;
     let codex_generation = if current_info.provider == "codex" {
@@ -186,6 +193,9 @@ pub(super) async fn deliver_headless_message(
         .await;
     }
 
+    // Dropping the request schedules process termination. Keep ownership until
+    // the runner has returned from its process cleanup or the lease expires.
+    lease_guard.retain_on_drop();
     let result = crate::delivery::headless_process::run_headless_process_prompt_with_authority(
         state,
         crate::delivery::HeadlessProcessPromptRequest {
@@ -278,6 +288,24 @@ pub(super) async fn deliver_headless_message(
                 error_code,
                 diagnostic,
             );
+            let (state_name, phase) = match error.kind() {
+                crate::manager::HeadlessRunErrorKind::DefiniteFailure
+                    if error.failed_before_submit() =>
+                {
+                    ("failed", "failed_before_submit")
+                }
+                crate::manager::HeadlessRunErrorKind::DefiniteFailure => {
+                    ("failed", "process_failed")
+                }
+                crate::manager::HeadlessRunErrorKind::Uncertain => {
+                    ("submitted_unconfirmed", "process_outcome_uncertain")
+                }
+                crate::manager::HeadlessRunErrorKind::Cancelled => {
+                    ("cancelled", "process_cancelled")
+                }
+            };
+            detail.delivery_state = state_name.to_string();
+            detail.delivery_phase = Some(phase.to_string());
             // The process runner already persisted this attempt. This watch
             // record is intentionally not another durable delivery attempt.
             record_delivery_attempt(state, &detail).await;

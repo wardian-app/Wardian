@@ -1216,6 +1216,57 @@ pub fn list_interaction_delivery_attempts(
     })
 }
 
+/// Reserves the process boundary before executable launch. A prior attempt
+/// without proof of non-submission is the result of a repeated request.
+pub fn reserve_headless_process_attempt(
+    attempt: &InteractionDeliveryAttemptRecord,
+) -> Result<Option<InteractionDeliveryAttemptRecord>, Box<dyn std::error::Error>> {
+    get_db_conn(|conn| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let previous = prior_headless_process_attempt_with_conn(
+            &tx,
+            &attempt.interaction_id,
+            &attempt.target_session_id,
+        )?;
+        if previous.is_none() {
+            upsert_interaction_delivery_attempt_with_conn(&tx, attempt)?;
+        }
+        tx.commit()?;
+        Ok(previous)
+    })
+}
+
+pub fn prior_headless_process_attempt(
+    interaction_id: &str,
+    target_session_id: &str,
+) -> Result<Option<InteractionDeliveryAttemptRecord>, Box<dyn std::error::Error>> {
+    get_db_conn(|conn| {
+        Ok(prior_headless_process_attempt_with_conn(
+            conn,
+            interaction_id,
+            target_session_id,
+        )?)
+    })
+}
+
+pub fn prior_headless_process_attempt_with_conn(
+    conn: &Connection,
+    interaction_id: &str,
+    target_session_id: &str,
+) -> rusqlite::Result<Option<InteractionDeliveryAttemptRecord>> {
+    Ok(
+        list_interaction_delivery_attempts_with_conn(conn, interaction_id)?
+            .into_iter()
+            .rev()
+            .find(|attempt| {
+                attempt.target_session_id == target_session_id
+                    && attempt.transport == DeliveryTransportKind::HeadlessProcess
+                    && attempt.delivery_phase.as_deref() != Some("failed_before_submit")
+            }),
+    )
+}
+
 pub fn list_interaction_delivery_attempts_with_conn(
     conn: &Connection,
     interaction_id: &str,

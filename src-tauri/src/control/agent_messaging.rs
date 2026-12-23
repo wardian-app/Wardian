@@ -1538,7 +1538,12 @@ async fn dispatch_pending_queue_with_request(
         if let Some(entry) = entry.as_ref() {
             log_opencode_worker_entry(entry, OpenCodeDispatchDiagnosticReason::WorkerStarted);
         }
-        let before = store::with_db(|conn| store::next_pending_task_id(conn, recipient))
+        let info = delivery_target_info(state, recipient).await?;
+        let live = !status_uses_headless_delivery(&info.status);
+        let before = state
+            .interactions
+            .next_dispatchable_task_id(recipient, live)
+            .await
             .map_err(control_error)?;
         if let Some(entry) = entry.as_ref() {
             let reason = match before.as_deref() {
@@ -1554,7 +1559,10 @@ async fn dispatch_pending_queue_with_request(
             return Ok(());
         }
         let outcome = dispatch_one_with_request(app, state, recipient, before.as_deref()).await;
-        let after = store::with_db(|conn| store::next_pending_task_id(conn, recipient))
+        let after = state
+            .interactions
+            .next_dispatchable_task_id(recipient, live)
+            .await
             .map_err(control_error)?;
         if let Some(entry) = entry.as_ref() {
             log_opencode_worker_entry(
@@ -1604,6 +1612,7 @@ enum TaskDispatchRoute {
     Native,
     Background,
     Surface,
+    Defer,
 }
 
 fn task_dispatch_route(
@@ -1612,16 +1621,21 @@ fn task_dispatch_route(
     status: &str,
     selected_native_owner: bool,
 ) -> TaskDispatchRoute {
-    if explicit_off {
-        TaskDispatchRoute::Background
-    } else if selected_native_owner {
-        TaskDispatchRoute::Native
-    } else if status_uses_headless_delivery(status) {
-        TaskDispatchRoute::Background
-    } else if provider == "codex" {
-        TaskDispatchRoute::Native
-    } else {
-        TaskDispatchRoute::Surface
+    use crate::delivery::admission::AgentAdmission;
+
+    let admission = AgentAdmission::decide(status, false, false);
+    match admission {
+        AgentAdmission::Ready | AgentAdmission::Busy
+            if provider == "codex" || selected_native_owner =>
+        {
+            TaskDispatchRoute::Native
+        }
+        AgentAdmission::Ready => TaskDispatchRoute::Surface,
+        AgentAdmission::Dormant if !explicit_off && selected_native_owner => {
+            TaskDispatchRoute::Native
+        }
+        AgentAdmission::Dormant => TaskDispatchRoute::Background,
+        _ => TaskDispatchRoute::Defer,
     }
 }
 
@@ -1655,6 +1669,7 @@ async fn dispatch_one_with_request(
         TaskDispatchRoute::Native => OpenCodeDispatchDiagnosticReason::RouteNative,
         TaskDispatchRoute::Background => OpenCodeDispatchDiagnosticReason::RouteBackground,
         TaskDispatchRoute::Surface => OpenCodeDispatchDiagnosticReason::RouteSurface,
+        TaskDispatchRoute::Defer => OpenCodeDispatchDiagnosticReason::ProviderNotReady,
     };
     log_opencode_dispatch_stage(
         state,
@@ -1669,6 +1684,7 @@ async fn dispatch_one_with_request(
             return native::dispatch_attached_task_with_request(app, state, &info, request_id).await
         }
         TaskDispatchRoute::Background => return dispatch_background_task(app, state, &info).await,
+        TaskDispatchRoute::Defer => return Ok(()),
         TaskDispatchRoute::Surface => {}
     }
     // This is a detached queue worker, so wait for startup/lifecycle ownership
@@ -1779,7 +1795,13 @@ async fn dispatch_one_with_request(
             message_with_structured_reply_instruction(&context, &claim.record.id)
         )
     };
-    let result = crate::delivery::submit_live_surface_prompt(
+    let authority = state
+        .interactions
+        .automation_task_fence(&claim)
+        .await
+        .map_err(control_error)?
+        .map(crate::delivery::admission::ProviderWriteAuthority::Automation);
+    let result = crate::delivery::live_surface::submit_live_surface_prompt_with_write_authority(
         app,
         state,
         crate::delivery::LiveSurfacePromptRequest {
@@ -1803,6 +1825,7 @@ async fn dispatch_one_with_request(
             payload_sent_detail: None,
             delivery_message_id: Some(claim.record.id.clone()),
         },
+        authority,
     )
     .await;
     if info.provider == "opencode" {
@@ -1876,7 +1899,7 @@ async fn dispatch_background_task(
     info: &DeliveryTargetInfo,
 ) -> Result<(), ControlError> {
     let has_pending = store::with_db(|conn| Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_message_delivery d JOIN interactions i ON i.id=d.interaction_id WHERE d.recipient=?1 AND d.owner='pending' AND d.operation='followup_task' AND i.status='awaiting_reply')",
+        "SELECT EXISTS(SELECT 1 FROM agent_message_delivery d JOIN interactions i ON i.id=d.interaction_id WHERE d.recipient=?1 AND d.owner='pending' AND d.operation='followup_task' AND i.status='awaiting_reply' AND NOT EXISTS(SELECT 1 FROM agent_message_host_tasks h WHERE h.interaction_id=i.id))",
         [&info.uuid], |row| row.get::<_,bool>(0))?)).map_err(control_error)?;
     if !has_pending || active_conversation_lease_for_delivery(info) {
         return Ok(());
@@ -1897,7 +1920,7 @@ async fn dispatch_background_task(
         return Ok(());
     };
     let current = delivery_target_info(state, &info.uuid).await?;
-    if !same_delivery_target_incarnation(info, &current)
+    if !same_background_delivery_target(info, &current)
         || !status_uses_headless_delivery(&current.status)
     {
         return Ok(());
@@ -1920,7 +1943,7 @@ async fn dispatch_background_task(
     };
     let Some(claim) = state
         .interactions
-        .claim_agent_task(&info.uuid, generation)
+        .claim_agent_task_for_route(&info.uuid, generation, false)
         .await
         .map_err(control_error)?
     else {
@@ -1952,6 +1975,7 @@ async fn dispatch_background_task(
     }
     // The persisted lease owns the conversation through child exit and cleanup;
     // no lifecycle/global roster lock is held while the provider runs.
+    lease_guard.retain_on_drop();
     let result = crate::delivery::run_headless_process_prompt(
         state,
         crate::delivery::HeadlessProcessPromptRequest {
@@ -1970,27 +1994,18 @@ async fn dispatch_background_task(
         },
     )
     .await;
-    let outcome = if result.is_ok() {
-        "provider_visible"
-    } else {
-        "uncertain"
+    let (outcome, information_outcome) = match &result {
+        Ok(_) => ("provider_visible", Ok("provider_visible")),
+        Err(error) if error.failed_before_submit() => ("failed_before_submit", Err(false)),
+        Err(_) => ("uncertain", Err(true)),
     };
     let delivery = state
         .interactions
         .finish_agent_task(&claim, outcome)
         .await
         .map_err(control_error);
-    let information = settle_information_claims(
-        state,
-        information_claims,
-        if result.is_ok() {
-            Ok("provider_visible")
-        } else {
-            Err(true)
-        },
-    )
-    .await;
-    delivery.and(information)?;
+    let information =
+        settle_information_claims(state, information_claims, information_outcome).await;
     if let Ok(result) = result {
         super::headless_delivery::publish_headless_run_identity(
             state,
@@ -2022,7 +2037,7 @@ async fn dispatch_background_task(
         .release()
         .map_err(ControlError::request_failed)?;
     record_headless_status_observation(app, state, &current).await;
-    Ok(())
+    delivery.and(information)
 }
 
 /// Framing precedes provider I/O. Failure explicitly releases the exact claim

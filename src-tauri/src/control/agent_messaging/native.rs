@@ -195,7 +195,7 @@ pub(super) async fn dispatch_attached_reply(
             .map(|receipt| receipt.delivery_state),
         "pi" => state
             .native_delivery
-            .pi_followup(recipient, generation, &claim.record.id, context)
+            .pi_followup(recipient, generation, &claim.record.id, context, None)
             .await
             .map(|receipt| receipt.delivery_state),
         "opencode" => {
@@ -251,6 +251,7 @@ pub(super) async fn dispatch_attached_reply(
                     context,
                     &info.config,
                     &info.cwd,
+                    None,
                 )
                 .await
         }
@@ -358,6 +359,18 @@ pub(super) async fn dispatch_attached_task_with_request(
         .await;
         return Ok(());
     }
+    // A native binding can outlive its readiness observation. In particular,
+    // a failed or busy provider must not claim another durable task.
+    if !matches!(current.status.as_str(), "idle" | "off" | "processing") {
+        log_opencode_preclaim_stage(
+            state,
+            &current,
+            request_id,
+            OpenCodeDispatchDiagnosticReason::ProviderNotReady,
+        )
+        .await;
+        return Ok(());
+    }
     let generation = state
         .interactions
         .current_provider_input_generation(&info.uuid)
@@ -424,7 +437,7 @@ pub(super) async fn dispatch_attached_task_with_request(
     }
     let Some(claim) = state
         .interactions
-        .claim_agent_task(&info.uuid, generation)
+        .claim_agent_task_for_route(&info.uuid, generation, current.status == "idle")
         .await
         .map_err(control_error)?
     else {
@@ -454,6 +467,12 @@ pub(super) async fn dispatch_attached_task_with_request(
         &info.provider,
     )
     .await?;
+    let authority = state
+        .interactions
+        .automation_task_fence(&claim)
+        .await
+        .map_err(control_error)?
+        .map(crate::delivery::admission::ProviderWriteAuthority::Automation);
     drop(lifecycle);
     // The actor revalidates this generation before writing. No lifecycle lock
     // is held while waiting for native protocol acknowledgement.
@@ -494,7 +513,13 @@ pub(super) async fn dispatch_attached_task_with_request(
         },
         "pi" => state
             .native_delivery
-            .pi_followup(&info.uuid, generation, &claim.record.id, &context)
+            .pi_followup(
+                &info.uuid,
+                generation,
+                &claim.record.id,
+                &context,
+                authority.as_ref(),
+            )
             .await
             .map(|receipt| receipt.delivery_state),
         "opencode" => {
@@ -562,6 +587,7 @@ pub(super) async fn dispatch_attached_task_with_request(
                             &context,
                             &info.config,
                             &info.cwd,
+                            authority.as_ref(),
                         )
                         .await
                 }
@@ -790,6 +816,7 @@ pub(super) async fn dispatch_background(
 ) -> Result<(), ControlError> {
     let context = prepare_claim_context(state, &task).await?;
     let owner = lease.owner().clone();
+    lease.retain_on_drop();
     let spec = NativeSessionSpec {
         target_agent_id: info.uuid.clone(),
         provider: info.provider.clone(),

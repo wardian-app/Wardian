@@ -956,6 +956,8 @@ pub fn receive(
             LEFT JOIN agent_message_delivery d ON d.interaction_id=i.id
             WHERE a.recipient=?1 AND a.sequence>?2
             AND (d.owner IS NULL OR d.owner IN ('stored','pending','receiver_available'))
+            AND (d.operation IS NULL OR d.operation!='followup_task' OR d.owner!='pending'
+                 OR NOT EXISTS(SELECT 1 FROM agent_message_host_tasks h WHERE h.interaction_id=i.id))
             ORDER BY a.sequence LIMIT ?3",
         )?;
         let rows = statement.query_map(params![recipient, after, limit + 1], |row| {
@@ -1148,9 +1150,21 @@ pub fn claim_next_task(
     recipient: &str,
     generation: u64,
 ) -> Result<Option<TaskClaim>> {
+    claim_next_task_matching(conn, recipient, generation, |_, admitted| {
+        admitted == generation
+    })
+}
+
+/// Automation prompts admitted to the live worker must stay live-only even
+/// if the agent is paused before the worker can claim them.
+pub fn claim_next_task_matching(
+    conn: &Connection,
+    recipient: &str,
+    generation: u64,
+    host_eligible: impl Fn(&str, u64) -> bool,
+) -> Result<Option<TaskClaim>> {
     let tx = conn.unchecked_transaction()?;
-    let id: Option<String> = tx.query_row("SELECT d.interaction_id FROM agent_message_delivery d JOIN agent_message_availability a ON a.interaction_id=d.interaction_id JOIN interactions i ON i.id=d.interaction_id
-        WHERE d.recipient=?1 AND d.operation='followup_task' AND d.owner='pending' AND i.status='awaiting_reply' ORDER BY a.sequence LIMIT 1",[recipient],|row|row.get(0)).optional()?;
+    let id = next_claimable_task_id(&tx, recipient, generation, host_eligible)?;
     let Some(id) = id else {
         return Ok(None);
     };
@@ -1171,6 +1185,74 @@ pub fn claim_next_task(
         token,
         generation,
     }))
+}
+
+/// Find the first pending task whose chosen conversation still permits delivery.
+pub fn next_claimable_task_id(
+    conn: &Connection,
+    recipient: &str,
+    generation: u64,
+    host_eligible: impl Fn(&str, u64) -> bool,
+) -> Result<Option<String>> {
+    let mut statement = conn.prepare("SELECT d.interaction_id,d.generation,h.interaction_id IS NOT NULL
+        FROM agent_message_delivery d JOIN agent_message_availability a ON a.interaction_id=d.interaction_id JOIN interactions i ON i.id=d.interaction_id
+        LEFT JOIN agent_message_host_tasks h ON h.interaction_id=i.id
+        WHERE d.recipient=?1 AND d.operation='followup_task' AND d.owner='pending' AND i.status='awaiting_reply'
+        ORDER BY a.sequence")?;
+    let mut rows = statement.query([recipient])?;
+    let mut selected = None;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let admitted: u64 = row.get(1)?;
+        let host: bool = row.get(2)?;
+        if !host || (admitted == generation && host_eligible(&id, admitted)) {
+            selected = Some(id);
+            break;
+        }
+    }
+    Ok(selected)
+}
+
+/// Withdraw a live automation waiter's unclaimed task. A scheduler or receiver
+/// that already owns the prompt keeps its claim and can still settle it.
+pub fn expire_pending_host_task(conn: &Connection, id: &str) -> Result<Option<InteractionRecord>> {
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE agent_message_delivery SET owner='failed'
+         WHERE interaction_id=?1 AND owner='pending' AND operation='followup_task'
+         AND EXISTS(SELECT 1 FROM agent_message_host_tasks h WHERE h.interaction_id=?1)
+         AND EXISTS(SELECT 1 FROM interactions i WHERE i.id=?1 AND i.status='awaiting_reply')",
+        [id],
+    )?;
+    let record = if changed == 1 {
+        tx.execute(
+            "UPDATE interactions SET status='expired',updated_at=?2,completed_at=?2 WHERE id=?1",
+            params![id, now()],
+        )?;
+        Some(load(&tx, id)?)
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(record)
+}
+
+/// On application restart, discard only pending live prompts for an
+/// interrupted automation. Existing claims can still reconcile late receipts.
+pub fn expire_interrupted_host_tasks(conn: &Connection) -> Result<()> {
+    let ids = {
+        let mut statement = conn.prepare(
+            "SELECT h.interaction_id FROM agent_message_host_tasks h
+             JOIN agent_message_delivery d ON d.interaction_id=h.interaction_id
+             WHERE d.operation='followup_task' AND d.owner='pending'",
+        )?;
+        let ids = statement.query_map([], |row| row.get::<_, String>(0))?;
+        ids.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in ids {
+        expire_pending_host_task(conn, &id)?;
+    }
+    Ok(())
 }
 
 /// A dispatched claim is never returned to receive automatically. A lost

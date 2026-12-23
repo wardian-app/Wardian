@@ -163,14 +163,14 @@ impl AntigravityInterruptFence {
         self.epoch.load(Ordering::Acquire)
     }
     /// Called after broker admission, on the writer bound to this runtime's status.
-    pub(super) fn write_input(
+    pub(super) fn write_input<E>(
         &self,
         state: &AppState,
         session_id: &str,
         status: &Arc<Mutex<String>>,
         bytes: &[u8],
-        write: impl FnOnce() -> Result<(), String>,
-    ) -> Result<Option<(u64, u64)>, String> {
+        write: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<(u64, u64)>, E> {
         if bytes.contains(&b'\x03') {
             let (newly_interrupted, previous_recovery) = {
                 let mut interrupted = interrupted_status_arcs()
@@ -512,7 +512,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(input.bytes, b"\x03");
-            let observation = fixture.probe.interrupt_fence.clone().write_input(
+            let observation = fixture.probe.interrupt_fence.clone().write_input::<String>(
                 &fixture.state,
                 "fixture",
                 &fixture.status,
@@ -536,7 +536,12 @@ mod tests {
             );
             input
                 .completion
-                .send(observation.clone().map(|_| ()))
+                .send(
+                    observation
+                        .clone()
+                        .map(|_| ())
+                        .map_err(crate::state::terminal_session::NativeTerminalWriteError::Io),
+                )
                 .unwrap();
             observation.unwrap()
         });
@@ -551,7 +556,7 @@ mod tests {
         fixture
             .probe
             .interrupt_fence
-            .write_input(
+            .write_input::<String>(
                 &fixture.state,
                 "fixture",
                 &fixture.status,
@@ -586,7 +591,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut captured_hint = None;
-            let result = fixture.probe.interrupt_fence.write_input(
+            let result = fixture.probe.interrupt_fence.write_input::<String>(
                 &fixture.state,
                 "fixture",
                 &fixture.status,
@@ -598,7 +603,14 @@ mod tests {
                     Ok(())
                 },
             );
-            input.completion.send(result.map(|_| ())).unwrap();
+            input
+                .completion
+                .send(
+                    result
+                        .map(|_| ())
+                        .map_err(crate::state::terminal_session::NativeTerminalWriteError::Io),
+                )
+                .unwrap();
             captured_hint.unwrap()
         });
         assert_eq!(
@@ -644,17 +656,17 @@ mod tests {
         // Accept the turn's input. Its first PTY status observation can lag
         // behind, so Wardian may still report Idle when Ctrl-C is written.
         fence
-            .write_input(&fixture.state, "fixture", &fixture.status, b"\r", || Ok(()))
+            .write_input::<String>(&fixture.state, "fixture", &fixture.status, b"\r", || Ok(()))
             .unwrap();
         fence
-            .write_input(&fixture.state, "fixture", &fixture.status, b"\x03", || {
+            .write_input::<String>(&fixture.state, "fixture", &fixture.status, b"\x03", || {
                 Ok(())
             })
             .unwrap();
 
         let mut epoch_during_write = None;
         fence
-            .write_input(&fixture.state, "fixture", &fixture.status, b"\r", || {
+            .write_input::<String>(&fixture.state, "fixture", &fixture.status, b"\r", || {
                 // The canceled redraw and the next working hint may both be read
                 // before the broker has the submit write receipt.
                 epoch_during_write = Some(fence.epoch());
@@ -683,21 +695,26 @@ mod tests {
     fn failed_writes_preserve_the_prior_interrupt_state() {
         let mut fixture = Fixture::new("Processing...");
         let fence = fixture.probe.interrupt_fence.clone();
-        let result = fence.write_input(&fixture.state, "fixture", &fixture.status, b"\x03", || {
-            Err("failed to write".into())
-        });
+        let result = fence.write_input::<String>(
+            &fixture.state,
+            "fixture",
+            &fixture.status,
+            b"\x03",
+            || Err("failed to write".into()),
+        );
         assert!(result.is_err());
         fixture.assert_status("Processing...");
         assert_eq!(fixture.feed(IDLE_PROMPT), 1);
 
         fence
-            .write_input(&fixture.state, "fixture", &fixture.status, b"\x03", || {
+            .write_input::<String>(&fixture.state, "fixture", &fixture.status, b"\x03", || {
                 Ok(())
             })
             .unwrap();
-        let result = fence.write_input(&fixture.state, "fixture", &fixture.status, b"\r", || {
-            Err("failed to submit".into())
-        });
+        let result =
+            fence.write_input::<String>(&fixture.state, "fixture", &fixture.status, b"\r", || {
+                Err("failed to submit".into())
+            });
         assert!(result.is_err());
         assert_eq!(fixture.feed(WORKING), 0);
         fixture.assert_status("Idle");

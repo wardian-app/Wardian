@@ -68,6 +68,7 @@ pub enum HeadlessRunErrorKind {
 pub struct HeadlessRunError {
     kind: HeadlessRunErrorKind,
     message: String,
+    process_started: bool,
 }
 
 impl HeadlessRunError {
@@ -75,6 +76,7 @@ impl HeadlessRunError {
         Self {
             kind: HeadlessRunErrorKind::DefiniteFailure,
             message: message.into(),
+            process_started: false,
         }
     }
 
@@ -82,6 +84,7 @@ impl HeadlessRunError {
         Self {
             kind: HeadlessRunErrorKind::Uncertain,
             message: message.into(),
+            process_started: false,
         }
     }
 
@@ -89,11 +92,23 @@ impl HeadlessRunError {
         Self {
             kind: HeadlessRunErrorKind::Cancelled,
             message: message.into(),
+            process_started: false,
         }
     }
 
     pub fn kind(&self) -> HeadlessRunErrorKind {
         self.kind
+    }
+
+    pub(crate) fn with_started_process(mut self) -> Self {
+        self.process_started = true;
+        self
+    }
+
+    /// The provider executable was never started. Neither cancellation nor
+    /// uncertainty is permission to retry a submission.
+    pub(crate) fn failed_before_submit(&self) -> bool {
+        !self.process_started && self.kind == HeadlessRunErrorKind::DefiniteFailure
     }
 
     pub fn message(&self) -> &str {
@@ -108,6 +123,7 @@ impl HeadlessRunError {
         Self {
             kind: self.kind,
             message: format!("{}; {context}", self.message),
+            process_started: self.process_started,
         }
     }
 }
@@ -740,7 +756,13 @@ pub(crate) async fn run_headless_with_client_authority(
     // If the control request is cancelled, dropping the child must terminate
     // the provider rather than leaving it running against a leased session.
     cmd.kill_on_drop(true);
-    let mut child = spawn_headless_process(&mut cmd, client_send_authority.as_ref()).await?;
+    let mut child = spawn_headless_process(
+        &mut cmd,
+        client_send_authority.as_ref(),
+        options.lease_owner.as_ref(),
+        options.cancellation_marker,
+    )
+    .await?;
     let mut process_tree_guard = HeadlessProcessTreeGuard::new(child.id());
     if let Some(after_spawn) = options.after_spawn {
         after_spawn();
@@ -965,7 +987,23 @@ pub(crate) async fn run_headless_with_client_authority(
 pub(crate) async fn spawn_headless_process(
     command: &mut tokio::process::Command,
     client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+    lease_owner: Option<&ConversationLeaseOwner>,
+    cancellation_marker: Option<&std::path::Path>,
 ) -> Result<tokio::process::Child, HeadlessRunError> {
+    if let Some(owner) = lease_owner {
+        let now = chrono::Utc::now();
+        let renewed = wardian_core::conversation_lease::renew_lease_owner_persisted(
+            owner,
+            &now.to_rfc3339(),
+            &(now + HEADLESS_LEASE_DURATION).to_rfc3339(),
+        )
+        .map_err(HeadlessRunError::definite)?;
+        if !renewed {
+            return Err(HeadlessRunError::definite(
+                "Headless conversation lease was lost before process start",
+            ));
+        }
+    }
     let permit = match client_send_authority {
         Some(authority) => Some(
             authority
@@ -975,6 +1013,14 @@ pub(crate) async fn spawn_headless_process(
         ),
         None => None,
     };
+    // Check again after the asynchronous client authority and persisted lease
+    // gates. A cancelled registered run waiting behind a lifecycle transition
+    // must not start a provider just to terminate it at the next poll.
+    if cancellation_marker.is_some_and(std::path::Path::exists) {
+        return Err(HeadlessRunError::cancelled(
+            "Automation run cancelled before process start",
+        ));
+    }
     let spawn_result = command
         .spawn()
         .map_err(|error| HeadlessRunError::definite(error.to_string()));
@@ -2830,6 +2876,10 @@ mod tests {
         });
         command.arg("-e").arg("setInterval(() => {}, 1000)");
         command.kill_on_drop(true);
+        let blocked = spawn_headless_process(&mut command, None, None, Some(&marker))
+            .await
+            .expect_err("an existing marker must block provider launch");
+        assert_eq!(blocked.kind(), HeadlessRunErrorKind::Cancelled);
         let mut child = command.spawn().expect("spawn cancellable child");
 
         let error = wait_for_headless_child_with_intervals(

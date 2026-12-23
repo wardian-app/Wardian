@@ -42,6 +42,7 @@ pub(super) async fn deliver(
 ) -> HeadlessMessageDelivery {
     let info = request.info;
     let owner = lease.owner().clone();
+    lease.retain_on_drop();
     let lost = std::sync::atomic::AtomicBool::new(false);
     let run = async {
         if request.input_mode != MessageInputMode::Message {

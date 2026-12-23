@@ -198,15 +198,18 @@ pub(crate) fn valid_message_text(text: &str) -> bool {
 /// that could otherwise execute embedded provider control sequences.
 pub(crate) struct AuthorityInputSink<'a> {
     input: &'a dyn crate::utils::delivery_transaction::TerminalInputSink,
-    authority: ClientSendAuthority,
+    authority: crate::delivery::admission::ProviderWriteAuthority,
 }
 
 impl<'a> AuthorityInputSink<'a> {
     pub(crate) fn new(
         input: &'a dyn crate::utils::delivery_transaction::TerminalInputSink,
-        authority: ClientSendAuthority,
+        authority: impl Into<crate::delivery::admission::ProviderWriteAuthority>,
     ) -> Self {
-        Self { input, authority }
+        Self {
+            input,
+            authority: authority.into(),
+        }
     }
 }
 
@@ -809,13 +812,15 @@ mod tests {
         let sink_submissions = Arc::new(AtomicUsize::new(0));
         let app_state = AppState::new();
         let admitted_id = uuid::Uuid::new_v4().to_string();
+        // Start the real dispatch deadline after the earlier reservation race.
+        let admitted_at_ms = chrono::Utc::now().timestamp_millis();
         let (admitted, _) = reserve_operation(
             &session,
             &namespace_id,
             &admitted_id,
             "agent-one",
             "dispatch after restart",
-            now_ms + 4,
+            admitted_at_ms,
         )
         .expect("admitted restart intent");
         recover_interrupted_operations().expect("restart leaves an unclaimed admission retryable");
@@ -834,7 +839,11 @@ mod tests {
         )
         .await
         .expect("admitted operation dispatch");
-        assert_eq!(accepted.delivery_state, "provider_accepted");
+        assert_eq!(
+            accepted.delivery_state, "provider_accepted",
+            "dispatch error: {:?}",
+            accepted.error_code
+        );
         let duplicate_dispatch = dispatch_if_admitted_with(
             &app_state,
             admitted,
@@ -850,6 +859,111 @@ mod tests {
         .expect("duplicate dispatch returns the durable operation");
         assert_eq!(duplicate_dispatch.delivery_state, "provider_accepted");
         assert_eq!(sink_submissions.load(Ordering::SeqCst), 1);
+
+        let headless_key = uuid::Uuid::new_v4().to_string();
+        let headless_admitted_at_ms = chrono::Utc::now().timestamp_millis();
+        let (headless, _) = reserve_operation(
+            &session,
+            &namespace_id,
+            &headless_key,
+            "agent-one",
+            "synthetic headless prompt",
+            headless_admitted_at_ms,
+        )
+        .expect("reserve headless intent");
+        assert!(claim_dispatch(
+            &headless.operation_id,
+            chrono::Utc::now().timestamp_millis()
+        )
+        .expect("claim headless dispatch"));
+        app_state
+            .interactions
+            .create_message_durable_with_id(
+                headless.native_intent_id.clone(),
+                None,
+                vec![headless.session_id.clone()],
+                wardian_core::control::InteractionBodyRef::Inline {
+                    body: headless.text.clone(),
+                },
+            )
+            .await
+            .expect("publish headless interaction");
+
+        struct MockScriptEnv(Option<std::ffi::OsString>);
+        impl Drop for MockScriptEnv {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    std::env::set_var("WARDIAN_MOCK_SCRIPT", previous);
+                } else {
+                    std::env::remove_var("WARDIAN_MOCK_SCRIPT");
+                }
+            }
+        }
+        let script = temp.path().join("headless-receipt.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('node:fs');
+fs.appendFileSync(require('node:path').join(__dirname, 'launches.txt'), 'start\n');
+console.log(JSON.stringify({ response: 'headless completed' }));
+"#,
+        )
+        .unwrap();
+        {
+            let _mock = MockScriptEnv(std::env::var_os("WARDIAN_MOCK_SCRIPT"));
+            std::env::set_var("WARDIAN_MOCK_SCRIPT", &script);
+            crate::delivery::run_headless_process_prompt(
+                &app_state,
+                crate::delivery::HeadlessProcessPromptRequest {
+                    node: "remote".into(),
+                    provider: "mock".into(),
+                    cwd: temp.path().into(),
+                    prompt: headless.text.clone(),
+                    session_id: headless.session_id.clone(),
+                    memory_agent_id: None,
+                    resume_session: None,
+                    config_override: None,
+                    interaction_id: Some(headless.native_intent_id.clone()),
+                    timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
+                    lease_owner: None,
+                    cancellation_marker: None,
+                },
+            )
+            .await
+            .expect("commit real synthetic process completion receipt");
+        }
+        // Model departure after the process receipt and before update_operation.
+        recover_interrupted_operations().expect("recover interrupted outer operation");
+        let by_key = load_operation_for_key(
+            &session,
+            &namespace_id,
+            &headless_key,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .expect("read the same idempotency key after recovery");
+        let by_id = load_operation_by_id_public(&headless.operation_id)
+            .expect("read operation after recovery");
+        assert_eq!(by_key.operation_id, headless.operation_id);
+        assert_eq!(by_key.delivery_state, "provider_applied");
+        assert_eq!(by_id.delivery_state, "provider_applied");
+        let repeated = dispatch_if_admitted_with(
+            &app_state,
+            headless,
+            Box::new(
+                |_, _| -> Pin<Box<dyn Future<Output = ClientMessageDispatchOutcome> + Send>> {
+                    Box::pin(async {
+                        panic!("completed headless operation reached the provider again")
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("return the existing completed operation");
+        assert_eq!(repeated.delivery_state, "provider_applied");
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("launches.txt")).unwrap(),
+            "start\n"
+        );
 
         let before_crossing_id = uuid::Uuid::new_v4().to_string();
         let (before_crossing, _) = reserve_operation(
@@ -1197,6 +1311,8 @@ mod tests {
             let expired_result = crate::manager::headless::spawn_headless_process(
                 &mut expired_command,
                 Some(&expired_authority),
+                None,
+                None,
             )
             .await;
             let expired_error = expired_result.expect_err("expired deadline blocks spawn");
@@ -1213,10 +1329,14 @@ mod tests {
                 millis_to_rfc3339(chrono::Utc::now().timestamp_millis() + 60_000),
             );
             let mut command = controlled_headless_command(&started, &release);
-            let mut child =
-                crate::manager::headless::spawn_headless_process(&mut command, Some(&authority))
-                    .await
-                    .expect("authorized process starts");
+            let mut child = crate::manager::headless::spawn_headless_process(
+                &mut command,
+                Some(&authority),
+                None,
+                None,
+            )
+            .await
+            .expect("authorized process starts");
             wait_for_file(&started).await;
             assert!(child.try_wait().expect("check blocked child").is_none());
 
@@ -1865,7 +1985,7 @@ fn load_operation(
     namespace_id: &str,
     request_id: &str,
 ) -> rusqlite::Result<Option<ClientMessageOperationRecord>> {
-    connection
+    let operation = connection
         .query_row(
             "SELECT remote_client_message_operations.operation_id, request_uuid, device_id, client_origin, audience,
                     target_session_id, text, input_mode,
@@ -1901,14 +2021,15 @@ fn load_operation(
             params![namespace_id, request_id],
             operation_from_row,
         )
-        .optional()
+        .optional()?;
+    reconcile_headless_operation(connection, operation)
 }
 
 fn load_operation_by_id(
     connection: &Connection,
     operation_id: &str,
 ) -> rusqlite::Result<Option<ClientMessageOperationRecord>> {
-    connection
+    let operation = connection
         .query_row(
             "SELECT remote_client_message_operations.operation_id, request_uuid, device_id, client_origin, audience,
                     target_session_id, text, input_mode,
@@ -1944,7 +2065,44 @@ fn load_operation_by_id(
             params![operation_id],
             operation_from_row,
         )
-        .optional()
+        .optional()?;
+    reconcile_headless_operation(connection, operation)
+}
+
+fn reconcile_headless_operation(
+    connection: &Connection,
+    operation: Option<ClientMessageOperationRecord>,
+) -> rusqlite::Result<Option<ClientMessageOperationRecord>> {
+    let Some(mut operation) = operation else {
+        return Ok(None);
+    };
+    let attempt = wardian_core::db::prior_headless_process_attempt_with_conn(
+        connection,
+        &operation.native_intent_id,
+        &operation.session_id,
+    )?;
+    if let Some(attempt) = attempt {
+        if attempt.delivery_state == "provider_applied"
+            && attempt.delivery_phase.as_deref() == Some("process_completed")
+        {
+            // The process committed completion before the outer operation
+            // could record it. Reads can recover that exact positive receipt.
+            operation.delivery_state = "provider_applied".into();
+            operation.error_code = None;
+            if chrono::DateTime::parse_from_rfc3339(&attempt.updated_at).ok()
+                > chrono::DateTime::parse_from_rfc3339(&operation.updated_at).ok()
+            {
+                operation.updated_at = attempt.updated_at;
+            }
+        } else if !matches!(
+            operation.delivery_state.as_str(),
+            "provider_applied" | "provider_accepted" | "turn_started" | "completed"
+        ) {
+            operation.delivery_state = "submitted_unconfirmed".into();
+            operation.error_code = None;
+        }
+    }
+    Ok(Some(operation))
 }
 
 fn operation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClientMessageOperationRecord> {

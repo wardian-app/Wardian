@@ -265,6 +265,15 @@ pub fn mark_run_failed(run_root: &Path, message: impl Into<String>) -> Result<Ru
 }
 
 pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
+    // Startup has no live task permits. Retry every pending host task even
+    // when its run checkpoint already reached a terminal state.
+    if let Err(error) = wardian_core::db::agent_messaging::with_db(
+        wardian_core::db::agent_messaging::expire_interrupted_host_tasks,
+    ) {
+        crate::utils::logging::log_debug(&format!(
+            "[automation] could not expire interrupted live tasks: {error}"
+        ));
+    }
     let mut interrupted = Vec::new();
     let mut recovery = RecoveryPass::new();
     let Ok(blueprints) = std::fs::read_dir(runs_dir) else {
@@ -624,31 +633,20 @@ pub async fn agent_catalog_from_state_with_assignments(
 
 fn agent_binding_from_config(
     config: &AgentConfig,
-    workspace: &Path,
-    default_provider: &str,
+    _workspace: &Path,
+    _default_provider: &str,
     is_live: bool,
     is_input_ready: bool,
 ) -> Option<AgentBinding> {
     let session_id = config.session_id.trim();
-    if session_id.is_empty() {
+    if session_id.is_empty() || config.provider.trim().is_empty() {
         return None;
     }
 
-    let provider = if config.provider.trim().is_empty() {
-        default_provider.to_string()
-    } else {
-        config.provider.clone()
-    };
-    let cwd = if config.folder.trim().is_empty() {
-        workspace.to_path_buf()
-    } else {
-        PathBuf::from(&config.folder)
-    };
-
     Some(AgentBinding {
         session_id: session_id.to_string(),
-        provider,
-        cwd,
+        provider: config.provider.clone(),
+        cwd: crate::utils::fs::resolve_cwd(&config.folder, session_id),
         resume_session: config.resume_session.clone(),
         is_live,
         is_input_ready,
@@ -1447,6 +1445,7 @@ edges:
 
     #[test]
     fn fail_interrupted_runs_marks_running_checkpoint_failed() {
+        let _home = crate::control::test_support::TestWardianHome::new();
         let dir = tempfile::tempdir().unwrap();
         let run_root = dir.path().join("wf").join("run-1");
         std::fs::create_dir_all(&run_root).unwrap();
@@ -1474,6 +1473,7 @@ edges:
 
     #[test]
     fn fail_interrupted_runs_does_not_duplicate_existing_restart_failure() {
+        let _home = crate::control::test_support::TestWardianHome::new();
         let dir = tempfile::tempdir().unwrap();
         let run_root = dir.path().join("wf").join("run-1");
         std::fs::create_dir_all(&run_root).unwrap();
@@ -1511,6 +1511,7 @@ edges:
 
     #[test]
     fn fail_interrupted_runs_folds_event_tail_before_appending_restart_failure() {
+        let _home = crate::control::test_support::TestWardianHome::new();
         let dir = tempfile::tempdir().unwrap();
         let run_root = dir.path().join("wf").join("run-1");
         let blueprint = wardian_core::automation::parse::parse_str(

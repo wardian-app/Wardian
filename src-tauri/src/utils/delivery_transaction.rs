@@ -73,6 +73,7 @@ pub struct BrokerTerminalInputSink {
     broker: Arc<crate::state::terminal_session::TerminalSessionBroker>,
     session_id: String,
     mode: BrokerTerminalInputMode,
+    task_fence: Option<crate::delivery::admission::AutomationTaskFence>,
 }
 
 impl BrokerTerminalInputSink {
@@ -84,6 +85,7 @@ impl BrokerTerminalInputSink {
             broker,
             session_id: session_id.into(),
             mode: BrokerTerminalInputMode::Privileged,
+            task_fence: None,
         }
     }
 
@@ -98,7 +100,16 @@ impl BrokerTerminalInputSink {
             broker,
             session_id: session_id.into(),
             mode: BrokerTerminalInputMode::Composer { runtime_generation },
+            task_fence: None,
         }
+    }
+
+    pub(crate) fn with_automation_fence(
+        mut self,
+        fence: crate::delivery::admission::AutomationTaskFence,
+    ) -> Self {
+        self.task_fence = Some(fence);
+        self
     }
 }
 
@@ -116,11 +127,26 @@ impl TerminalInputSink for BrokerTerminalInputSink {
                 }
                 BrokerTerminalInputMode::Composer { runtime_generation } => {
                     self.broker
-                        .send_composer_input(&self.session_id, runtime_generation, bytes)
+                        .send_composer_input_fenced(
+                            &self.session_id,
+                            runtime_generation,
+                            bytes,
+                            self.task_fence.clone(),
+                        )
                         .await
                 }
             };
-            result.map_err(|error| TerminalInputError::state_unknown(error.to_string()))
+            result.map_err(|error| {
+                if error
+                    == crate::state::terminal_session::TerminalBrokerError::InvalidRequest(
+                        "automation_task_closed",
+                    )
+                {
+                    TerminalInputError::before_write("automation_task_closed")
+                } else {
+                    TerminalInputError::state_unknown(error.to_string())
+                }
+            })
         })
     }
 }

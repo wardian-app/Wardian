@@ -1,5 +1,6 @@
 //! In-memory projections are published only after v2's canonical DB transaction commits.
 use super::*;
+use crate::delivery::admission::AutomationTaskFence;
 use wardian_core::agent_messaging::AgentMessagingError;
 use wardian_core::db::agent_messaging as store;
 
@@ -141,6 +142,16 @@ impl InteractionState {
         recipient: &str,
         expected_generation: u64,
     ) -> Result<Option<store::TaskClaim>, AgentMessagingError> {
+        self.claim_agent_task_for_route(recipient, expected_generation, true)
+            .await
+    }
+
+    pub(crate) async fn claim_agent_task_for_route(
+        &self,
+        recipient: &str,
+        expected_generation: u64,
+        live: bool,
+    ) -> Result<Option<store::TaskClaim>, AgentMessagingError> {
         let _mutation = self.mutation_lock.lock().await;
         if self.deleted_sessions.lock().await.contains(recipient)
             || self
@@ -154,7 +165,50 @@ impl InteractionState {
                 "Runtime generation changed before delivery.",
             ));
         }
-        store::with_db(|conn| store::claim_next_task(conn, recipient, expected_generation))
+        let fences = self.host_task_fences.lock().await;
+        store::with_db(|conn| {
+            store::claim_next_task_matching(conn, recipient, expected_generation, |id, _| {
+                live && fences.get(id).is_some_and(AutomationTaskFence::is_open)
+            })
+        })
+    }
+
+    pub(crate) async fn automation_task_fence(
+        &self,
+        claim: &store::TaskClaim,
+    ) -> Result<Option<AutomationTaskFence>, AgentMessagingError> {
+        if store::with_db(|conn| store::host_automation_provenance(conn, &claim.record.id))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let fence = self
+            .host_task_fences
+            .lock()
+            .await
+            .get(&claim.record.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                AutomationTaskFence::new(claim.generation, tokio::time::Instant::now(), None)
+            });
+        Ok(Some(fence))
+    }
+
+    pub(crate) async fn next_dispatchable_task_id(
+        &self,
+        recipient: &str,
+        live: bool,
+    ) -> Result<Option<String>, AgentMessagingError> {
+        let generation = self
+            .current_provider_input_generation(recipient)
+            .await
+            .unwrap_or(0);
+        let fences = self.host_task_fences.lock().await;
+        store::with_db(|conn| {
+            store::next_claimable_task_id(conn, recipient, generation, |id, _| {
+                live && fences.get(id).is_some_and(AutomationTaskFence::is_open)
+            })
+        })
     }
 
     /// Late receipts from a replaced generation cannot publish provider visibility.
@@ -260,12 +314,39 @@ impl InteractionState {
     /// Only the in-process automation runner can select host provenance; control
     /// requests still pass managed-agent authentication and ordinary admission.
     /// The receipt hook runs once admission succeeds, before notifying the mailbox.
+    #[cfg(test)]
     pub(crate) async fn admit_host_automation_task(
         &self,
         run_id: &str,
         node: &str,
         recipient: &str,
         message: &str,
+        on_admitted: impl FnOnce() + Send,
+    ) -> Result<store::Admitted, AgentMessagingError> {
+        self.admit_host_automation_task_for_run(
+            run_id,
+            node,
+            recipient,
+            message,
+            AutomationTaskFence::new(
+                self.current_provider_input_generation(recipient)
+                    .await
+                    .unwrap_or(0),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                None,
+            ),
+            on_admitted,
+        )
+        .await
+    }
+
+    pub(crate) async fn admit_host_automation_task_for_run(
+        &self,
+        run_id: &str,
+        node: &str,
+        recipient: &str,
+        message: &str,
+        fence: AutomationTaskFence,
         on_admitted: impl FnOnce() + Send,
     ) -> Result<store::Admitted, AgentMessagingError> {
         let _mutation = self.mutation_lock.lock().await;
@@ -279,9 +360,19 @@ impl InteractionState {
             .current_provider_input_generation(recipient)
             .await
             .unwrap_or(0);
+        if fence.generation != generation || !fence.is_open() {
+            return Err(AgentMessagingError::new(
+                "stale_claim",
+                "Automation task permit expired before admission.",
+            ));
+        }
         let admitted = store::with_db(|conn| {
             store::admit_host_automation_task(conn, run_id, node, recipient, message, generation)
         })?;
+        self.host_task_fences
+            .lock()
+            .await
+            .insert(admitted.record.id.clone(), fence);
         on_admitted();
         self.records
             .lock()
@@ -304,6 +395,26 @@ impl InteractionState {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) async fn expire_pending_host_task(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, AgentMessagingError> {
+        let _mutation = self.mutation_lock.lock().await;
+        self.close_automation_task_fence(task_id).await;
+        let record = store::with_db(|conn| store::expire_pending_host_task(conn, task_id))?;
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        self.records.lock().await.insert(task_id.to_owned(), record);
+        Ok(true)
+    }
+
+    pub(crate) async fn close_automation_task_fence(&self, task_id: &str) {
+        if let Some(fence) = self.host_task_fences.lock().await.remove(task_id) {
+            fence.close();
+        }
     }
 
     /// Host-only informational delivery. Serialized with deletion and all other
