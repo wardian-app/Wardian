@@ -70,7 +70,7 @@ pub struct AppState {
     pub queue_loaded_snapshot: Mutex<Option<Vec<serde_json::Value>>>,
     // Map of session_id to ActiveAgent
     pub agents: Mutex<HashMap<String, ActiveAgent>>,
-    pub system_metrics: Arc<Mutex<sysinfo::System>>,
+    pub(crate) system_metrics: Arc<crate::manager::telemetry::ProcessSampler>,
     pub agent_order: Mutex<Vec<String>>,
     // Set once startup restoration has published every saved agent. Until
     // then `agents` holds only part of the roster; see `commands::agent_roster`.
@@ -571,14 +571,12 @@ fn normalize_terminal_theme(theme: &str) -> String {
 
 impl Default for AppState {
     fn default() -> Self {
-        let mut sys = sysinfo::System::new_all();
-        sys.refresh_all();
         Self {
             workbench_io_lock: Arc::new(Mutex::new(())),
             queue_io_lock: Mutex::new(()),
             queue_loaded_snapshot: Mutex::new(None),
             agents: Mutex::new(HashMap::new()),
-            system_metrics: Arc::new(Mutex::new(sys)),
+            system_metrics: Default::default(),
             agent_order: Mutex::new(Vec::new()),
             agent_roster_restored: std::sync::atomic::AtomicBool::new(false),
             agent_name_reservations: Mutex::new(HashSet::new()),

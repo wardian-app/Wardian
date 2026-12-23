@@ -1,22 +1,23 @@
 use super::super::*;
 
 fn live_sample(
-    _: Arc<tokio::sync::Mutex<sysinfo::System>>,
+    _: Arc<ProcessSampler>,
     _: Vec<String>,
-    roots: Vec<(String, Option<u32>)>,
+    roots: Vec<AgentRoot>,
 ) -> Option<SystemProcessSnapshot> {
     Some(SystemProcessSnapshot {
         logical_cpu_count: 2,
+        retired: HashSet::new(),
         children_map: Arc::new(HashMap::new()),
         processes: Arc::new(
             roots
                 .into_iter()
-                .filter_map(|(_, pid)| {
-                    pid.map(|pid| {
+                .filter_map(|root| {
+                    root.pid.map(|pid| {
                         (
                             pid,
                             ProcessSample {
-                                cpu_usage: 24.0,
+                                cpu_usage: Some(24.0),
                                 memory: 64 * 1024 * 1024,
                                 run_time: 80,
                             },
@@ -32,9 +33,9 @@ fn live_sample(
 }
 
 fn missing_sample(
-    _: Arc<tokio::sync::Mutex<sysinfo::System>>,
+    _: Arc<ProcessSampler>,
     _: Vec<String>,
-    _: Vec<(String, Option<u32>)>,
+    _: Vec<AgentRoot>,
 ) -> Option<SystemProcessSnapshot> {
     None
 }
@@ -44,8 +45,40 @@ fn values(metric: &AgentTelemetry) -> (f32, f64, u64) {
 }
 
 #[tokio::test]
+async fn cold_and_missing_cpu_do_not_turn_quiet_processing_into_idle() {
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+    let state = AppState::new();
+    let agent =
+        super::super::tests::test_active_agent("cold", "opencode", "Processing...", Some(1234));
+    *agent.last_output_at.lock().unwrap() =
+        Some(std::time::SystemTime::now() - std::time::Duration::from_secs(60));
+    state.agents.lock().await.insert("cold".into(), agent);
+    let (cold, _) = collect_agent_metrics_with_sampler(&state, |sys, ids, roots| {
+        let mut sample = live_sample(sys, ids, roots)?;
+        Arc::make_mut(&mut sample.processes)
+            .get_mut(&1234)?
+            .cpu_usage = None;
+        Some(sample)
+    })
+    .await;
+    assert_eq!(values(&cold[0]), (0.0, 64.0, 80));
+    assert_eq!(cold[0].current_status, "Processing...");
+    let (gap, _) = collect_agent_metrics_with_sampler(&state, missing_sample).await;
+    assert_eq!(gap[0].current_status, "Processing...");
+    let (warm, _) = collect_agent_metrics_with_sampler(&state, |sys, ids, roots| {
+        let mut sample = live_sample(sys, ids, roots)?;
+        Arc::make_mut(&mut sample.processes)
+            .get_mut(&1234)?
+            .cpu_usage = Some(0.0);
+        Some(sample)
+    })
+    .await;
+    assert_eq!(warm[0].current_status, "Idle");
+}
+
+#[tokio::test]
 async fn ordinary_collection_publication_retains_resources_and_resumes_after_gap() {
-    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
     let state = AppState::new();
     let agent = super::super::tests::test_active_agent("resource-gap", "mock", "Idle", Some(1234));
     let owner = agent.current_status.clone();
@@ -80,7 +113,7 @@ async fn ordinary_collection_publication_retains_resources_and_resumes_after_gap
         snapshot.processes = Arc::new(HashMap::from([(
             1234,
             ProcessSample {
-                cpu_usage: 8.0,
+                cpu_usage: Some(8.0),
                 memory: 32 * 1024 * 1024,
                 run_time: 90,
             },
@@ -94,6 +127,7 @@ async fn ordinary_collection_publication_retains_resources_and_resumes_after_gap
     let (dead, _) = collect_agent_metrics_with_sampler(&state, |_, _, _| {
         Some(SystemProcessSnapshot {
             logical_cpu_count: 2,
+            retired: HashSet::new(),
             children_map: Arc::new(HashMap::new()),
             processes: Arc::new(HashMap::new()),
             sys_refresh: std::time::Duration::ZERO,
@@ -110,7 +144,7 @@ async fn ordinary_collection_publication_retains_resources_and_resumes_after_gap
 
 #[tokio::test]
 async fn replacement_and_other_state_cannot_inherit_resource_samples() {
-    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
     let state = AppState::new();
     state.agents.lock().await.insert(
         "same-session".into(),
@@ -138,7 +172,7 @@ async fn replacement_and_other_state_cannot_inherit_resource_samples() {
 
 #[tokio::test]
 async fn retired_gap_pass_cannot_publish_for_replaced_or_deleted_runtime() {
-    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
     let state = Arc::new(AppState::new());
     for replace in [true, false] {
         state.agents.lock().await.insert(

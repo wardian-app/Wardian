@@ -27,6 +27,25 @@ Located in `src-tauri/src/state/app_state.rs`, the `AppState` is managed as a Ta
   design record `docs/specs/2026-09-09-provider-log-forward-acquisition.md`
   defines the bounded cursor, continuity, and privacy contract.
 
+### Process telemetry
+
+Creating app state starts with an empty sampler. The first telemetry tick
+discovers process relationships, then samples memory and CPU counters for the
+application and tracked trees. The application total excludes agent trees.
+The inventory refreshes after 30 seconds or a roster, PID or generation
+change. Windows session marker discovery has a separate 60-second interval
+and invalidates on session membership changes.
+
+CPU is a delta between spaced samples of the same process, normalized across
+logical processors. Windows reads cumulative process times directly to avoid
+a system-wide CPU query per process. Memory and liveness can be available
+before the first CPU interval. A display zero during warm-up or a cached
+value during a gap cannot establish inactivity or authorize sleep.
+
+The status pass waits up to three seconds. A slow collector retains its
+permit until completion. Overlapping passes skip sampling, keep liveness
+unknown and can reuse display values for the same runtime.
+
 ## 🤖 ActiveAgent (The Session Handle)
 Located in `src-tauri/src/state/active_agent.rs`, this struct represents a single live or hibernating agent session.
 

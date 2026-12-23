@@ -9,11 +9,7 @@ mod resources;
 
 pub(super) async fn collect_agent_metrics_with_sampler(
     state: &AppState,
-    sample_processes: impl FnOnce(
-            Arc<tokio::sync::Mutex<sysinfo::System>>,
-            Vec<String>,
-            Vec<(String, Option<u32>)>,
-        ) -> Option<SystemProcessSnapshot>
+    sample_processes: impl FnOnce(Arc<ProcessSampler>, Vec<String>, Vec<AgentRoot>) -> Option<SystemProcessSnapshot>
         + Send
         + 'static,
 ) -> (Vec<AgentTelemetry>, status::StatusFollowUp) {
@@ -78,10 +74,11 @@ pub(super) async fn collect_agent_metrics_with_sampler(
     let sys_metrics = state.system_metrics.clone();
     let result = tokio::task::spawn_blocking(move || {
         let pass_started = std::time::Instant::now();
-        let session_ids = snapshots
+        let mut session_ids = snapshots
             .iter()
             .map(|snap| snap.session_id.clone())
             .collect::<Vec<_>>();
+        session_ids.sort_unstable();
         let active_leases = wardian_core::conversation_lease::load_leases();
         let lease_now = chrono::Utc::now().to_rfc3339();
         let mut results = Vec::new();
@@ -90,7 +87,7 @@ pub(super) async fn collect_agent_metrics_with_sampler(
         let mut last_user_query_timestamps = latest_user_query_timestamps();
         let agent_roots = snapshots
             .iter()
-            .map(|snap| (snap.session_id.clone(), snap.process_id))
+            .map(|snap| AgentRoot { session: snap.session_id.clone(), pid: snap.process_id, generation: snap.runtime_generation })
             .collect::<Vec<_>>();
         let system_snapshot = sample_processes(sys_metrics, session_ids, agent_roots);
         let mut slow_agents = Vec::new();
@@ -104,8 +101,9 @@ pub(super) async fn collect_agent_metrics_with_sampler(
             let mut mem = 0.0;
             let mut uptime = 0;
             let mut related_process_ids = BTreeSet::new();
+            let mut cpu_ready = false;
 
-            if let (Some(system_snapshot), Some(pid)) = (&system_snapshot, snap.process_id) {
+            if let Some(system_snapshot) = &system_snapshot {
                 #[cfg(windows)]
                 let discovered_roots = system_snapshot
                     .session_roots
@@ -116,15 +114,17 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                 let discovered_roots = Vec::new();
 
                 related_process_ids = collect_related_pids(
-                    Some(pid),
+                    snap.process_id.filter(|_| !system_snapshot.retired.contains(&snap.session_id)),
                     &discovered_roots,
                     &system_snapshot.children_map,
                 );
                 let mut raw_cpu = 0.0;
+                cpu_ready = true;
                 let mut memory_bytes = 0_u64;
                 for pid in &related_process_ids {
                     if let Some(process) = system_snapshot.processes.get(pid) {
-                        raw_cpu += process.cpu_usage;
+                        cpu_ready &= process.cpu_usage.is_some();
+                        raw_cpu += process.cpu_usage.unwrap_or_default();
                         memory_bytes = memory_bytes.saturating_add(process.memory);
                         uptime = std::cmp::max(uptime, process.run_time);
                     }
@@ -132,19 +132,15 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                 cpu = normalize_cpu_usage(raw_cpu, system_snapshot.logical_cpu_count);
                 mem = bytes_to_mib(memory_bytes);
 
-                // Phase 3: Uptime Alignment
-                // If we have a 'Born' date, calculate total lifetime uptime while active.
-                // Otherwise, fallback to the OS process runtime gathered above.
-                if let Ok(born_lock) = snap.init_timestamp.lock() {
-                    if let Some(ref born_str) = *born_lock {
-                        if let Ok(born_dt) = chrono::DateTime::parse_from_rfc3339(born_str) {
-                            let now = chrono::Utc::now();
-                            let duration =
-                                now.signed_duration_since(born_dt.with_timezone(&chrono::Utc));
-                            let secs = duration.num_seconds();
-                            if secs > 0 {
-                                uptime = secs as u64;
-                            }
+                // Align lifetime with the active runtime's birth when available.
+                if !related_process_ids.is_empty() {
+                    let born = snap.init_timestamp.lock().ok().and_then(|value| {
+                        chrono::DateTime::parse_from_rfc3339(value.as_deref()?).ok()
+                    });
+                    if let Some(born) = born {
+                        let secs = chrono::Utc::now().signed_duration_since(born).num_seconds();
+                        if secs > 0 {
+                            uptime = secs as u64;
                         }
                     }
                 }
@@ -617,7 +613,8 @@ pub(super) async fn collect_agent_metrics_with_sampler(
             if (snap.provider == "opencode"
                 || snap.provider == "claude"
                 || snap.provider == "antigravity")
-                && (snap.process_id.is_none() || process_alive == Some(true))
+                && ((snap.process_id.is_none() && related_process_ids.is_empty() && system_snapshot.is_some())
+                    || (process_alive == Some(true) && cpu_ready))
             {
                 let current_status = snap.telemetry_status();
                 let last_output_at = *snap.last_output_at.lock().unwrap();
