@@ -44,14 +44,19 @@ Use the supported install path for your platform:
 | Linux Debian/Ubuntu x64 | Download `Wardian_X.Y.Z_amd64.deb` from [Releases](https://github.com/wardian-app/Wardian/releases/latest), then run `sudo apt install ./Wardian_X.Y.Z_amd64.deb`. |
 | Linux other x64 | Download `Wardian_X.Y.Z_amd64.AppImage` from [Releases](https://github.com/wardian-app/Wardian/releases/latest), then run `chmod +x Wardian_X.Y.Z_amd64.AppImage && ./Wardian_X.Y.Z_amd64.AppImage`. |
 
+> **macOS stays on 0.6.1 for now.** Wardian cannot currently notarize new macOS
+> builds, so newer releases cover Windows and Linux only. Homebrew installs 0.6.1,
+> and both DMGs are on the [0.6.1 release page](https://github.com/wardian-app/Wardian/releases/tag/v0.6.1).
+> Existing macOS installs keep working.
+
 Manual downloads are also available from the [Releases page](https://github.com/wardian-app/Wardian/releases).
 Choose the asset for your operating system and CPU:
 
 | System | Download asset | Notes |
 | :--- | :--- | :--- |
 | Windows x64 | `Wardian_X.Y.Z_x64-setup.exe` | Standard Windows installer. |
-| macOS Apple Silicon | `Wardian_X.Y.Z_aarch64.dmg` | For M-series Macs such as M1, M2, M3, or M4. |
-| macOS Intel | `Wardian_X.Y.Z_x64.dmg` | For older Intel Macs. |
+| macOS Apple Silicon | [`Wardian_0.6.1_aarch64.dmg`](https://github.com/wardian-app/Wardian/releases/tag/v0.6.1) | For M-series Macs such as M1, M2, M3, or M4. |
+| macOS Intel | [`Wardian_0.6.1_x64.dmg`](https://github.com/wardian-app/Wardian/releases/tag/v0.6.1) | For older Intel Macs. |
 | Linux Debian/Ubuntu x64 | `Wardian_X.Y.Z_amd64.deb` | Installable Debian package. |
 | Linux other x64 | `Wardian_X.Y.Z_amd64.AppImage` | Portable Linux app. |
 

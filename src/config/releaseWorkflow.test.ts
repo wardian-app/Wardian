@@ -11,6 +11,9 @@ import tauriUpdaterConfig from "../../src-tauri/tauri.updater.conf.json?raw";
 const updaterMetadataModuleUrl = pathToFileURL(
   resolve(process.cwd(), "scripts/release/updater-metadata.mjs"),
 ).href;
+const releasePlatformsModuleUrl = pathToFileURL(
+  resolve(process.cwd(), "scripts/release/release-platforms.mjs"),
+).href;
 
 describe("release workflow contract", () => {
   it("keeps Release Please releases draft until assets are uploaded", () => {
@@ -67,7 +70,7 @@ describe("release workflow contract", () => {
     expect(releaseWorkflow).toContain("always() && needs.build.result == 'success'");
     expect(releaseWorkflow).toContain("needs.create-release.outputs.is_prerelease == 'true'");
     expect(releaseWorkflow).toContain("needs.resolve-release.outputs.is_prerelease == 'true'");
-    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, build]");
+    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, build, plan-platforms]");
     expect(releaseWorkflow).not.toContain("needs.build-cli");
   });
 
@@ -242,12 +245,49 @@ describe("release workflow contract", () => {
     ).toThrow(`Missing updater signature asset: ${missingSignature}`);
   });
 
+  it("requires macOS unless a release deliberately skips it", async () => {
+    const { releasePlatforms } = await import(/* @vite-ignore */ releasePlatformsModuleUrl);
+    const { buildUpdaterMetadata, requiredUpdaterSignatureNames } = await import(
+      /* @vite-ignore */ updaterMetadataModuleUrl
+    );
+    const names = (platforms: { name: string }[]) => platforms.map((platform) => platform.name);
+
+    expect(names(releasePlatforms())).toEqual(["windows", "macos-arm64", "macos-x64", "linux"]);
+    expect(names(releasePlatforms({ skipMacos: true }))).toEqual(["windows", "linux"]);
+
+    const tag = "v1.2.3";
+    const signatureNames: string[] = requiredUpdaterSignatureNames(tag, { skipMacos: true });
+    const metadata = buildUpdaterMetadata({
+      tag,
+      repository: "wardian-app/Wardian",
+      assetNames: signatureNames.flatMap((name) => [name.replace(/\.sig$/, ""), name]),
+      signatures: Object.fromEntries(signatureNames.map((name) => [name, `signature:${name}`])),
+      skipMacos: true,
+    });
+    expect(Object.keys(metadata.platforms)).toEqual([
+      "linux-x86_64",
+      "linux-x86_64-appimage",
+      "linux-x86_64-deb",
+      "windows-x86_64",
+      "windows-x86_64-nsis",
+    ]);
+
+    // Dry runs still build macOS, and Homebrew never points at a missing DMG.
+    expect(releaseWorkflow).toContain(
+      "SKIP_MACOS: ${{ vars.WARDIAN_RELEASE_SKIP_MACOS == 'true' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != 'true') }}",
+    );
+    expect(releaseWorkflow).toContain("platform: ${{ fromJSON(needs.plan-platforms.outputs.platforms) }}");
+    expect(releaseWorkflow).toMatch(
+      /Dispatch tap cask update\s+if: steps\.app-token\.outputs\.token != '' && needs\.plan-platforms\.outputs\.skip_macos != 'true'/,
+    );
+  });
+
   it("removes loose updater signature assets before release validation and publication", () => {
     expect(releaseWorkflow).toContain("cleanup-updater-signatures:");
     expect(releaseWorkflow).toContain("Remove loose updater signature assets");
     expect(releaseWorkflow).toContain("asset.name.endsWith('.sig')");
     expect(releaseWorkflow).toContain("deleteReleaseAsset");
-    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, build, cleanup-updater-signatures]");
+    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, build, cleanup-updater-signatures, plan-platforms]");
     expect(releaseWorkflow).toContain("needs.cleanup-updater-signatures.result == 'success'");
   });
 
@@ -255,13 +295,13 @@ describe("release workflow contract", () => {
     expect(releaseWorkflow).toContain("Ensure manual release is draft");
     expect(releaseWorkflow).toContain("manual backfill requires a draft release");
     expect(releaseWorkflow).toContain("release.draft");
-    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, build, cleanup-updater-signatures, validate-updater-metadata]");
+    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, build, cleanup-updater-signatures, validate-updater-metadata, plan-platforms]");
   });
 
   it("dispatches package repository workflows after stable releases publish", () => {
     expect(releaseWorkflow).toContain("dispatch-package-workflows:");
     expect(releaseWorkflow).toContain("Dispatch package workflows");
-    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, publish, validate-published-updater-endpoint]");
+    expect(releaseWorkflow).toContain("needs: [create-release, resolve-release, publish, validate-published-updater-endpoint, plan-platforms]");
     expect(releaseWorkflow).toContain("needs.publish.result == 'success'");
     expect(releaseWorkflow).toContain("needs.validate-published-updater-endpoint.result == 'success'");
     expect(releaseWorkflow).toContain("needs.create-release.outputs.is_prerelease == 'false'");
