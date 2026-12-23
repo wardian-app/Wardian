@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import type { GardenCamera } from "../features/garden/gardenNavigation";
 import type { GardenEntityRef } from "../features/garden/garden.types";
@@ -577,6 +577,34 @@ describe("GardenView", () => {
     expect(screen.getByTestId("garden-selection-summary")).toHaveTextContent("AlphaIdle");
     expect(screen.getByRole("button", { name: "Open agent session" })).toBeVisible();
     expect(onSurfaceStateChange).toHaveBeenCalledWith(expect.objectContaining({ selected_unit_key: "agent:a1", trail: [], time_lens: "recent" }));
+  });
+
+  it("leaves a scoped visit for a roster reveal and keeps the new focus through telemetry", () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const width = vi.spyOn(HTMLCanvasElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    const height = vi.spyOn(HTMLCanvasElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const context = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const agents = Array.from({ length: 96 }, (_, i) => ({
+        session_id: `a${i}`, session_name: `Seed ${i}`, agent_class: "Coder", provider: "mock",
+        folder: "/example/orchard", is_off: false,
+      }));
+      const props = { filteredAgents: agents, telemetry: {}, teams: [], activeList: null, interactions: {},
+        selectedAgentIds: new Set<string>(), offAgentIds: new Set<string>(), onSelectionChange: vi.fn() };
+      const { rerender } = render(<GardenView {...props} revealAgentRequest={{ agent_id: "a1", sequence: 1 }} />);
+      fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+      expect(screen.getByRole("navigation", { name: "Garden breadcrumb" })).toHaveTextContent("Seed 1");
+      const reveal = { agent_id: "a2", sequence: 2 };
+      rerender(<GardenView {...props} revealAgentRequest={reveal} />);
+      rerender(<GardenView {...props} telemetry={{}} revealAgentRequest={reveal} />);
+      expect(screen.getByRole("region", { name: "Selected agent" })).toHaveTextContent("Seed 2");
+      fireEvent.click(screen.getByRole("button", { name: "Return to local Garden" }));
+      expect(screen.getByTestId("garden-canvas")).toBeInTheDocument();
+    } finally {
+      width.mockRestore();
+      height.mockRestore();
+      context.mockRestore();
+    }
   });
 
   it("enters a roster-revealed agent even from another local selection", () => {
