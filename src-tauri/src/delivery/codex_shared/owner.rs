@@ -687,7 +687,7 @@ impl CodexSharedOwner {
         }
         let child_spawn_at = std::time::Instant::now();
         let spawned = spawn_codex_owner_at_lease_boundary(spec, recovery_heartbeat, || {
-            let check = || {
+            let check = || -> Result<(), String> {
                 if cancelled.as_mut().now_or_never().is_some() {
                     return Err("startup cancelled before provider execution".into());
                 }
