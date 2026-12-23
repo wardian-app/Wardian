@@ -2912,7 +2912,9 @@ mod tests {
     async fn restart_recovery_projects_only_committed_terminal_members() {
         use crate::automation::runs::fail_interrupted_runs;
         use wardian_core::engine::store::append_event;
-        use wardian_core::engine::{Engine, Event, EventKind};
+        use wardian_core::engine::{
+            core, driver::blueprint_hash, graph::Graph, Event, EventKind, RunState,
+        };
         use wardian_core::temporary_workers::{
             register_automation_worker, AutomationWorkerOrigin, RegisterAutomationWorker,
         };
@@ -2920,14 +2922,42 @@ mod tests {
         let _guard = crate::utils::wardian_test_env_lock_async().await;
         let temp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
-        wardian_core::db::init_db_at_path(&temp.path().join("state.db")).unwrap();
+        // The durable run artifacts are on disk. The worker registry only
+        // supplies admission evidence, so it can use the same SQLite schema
+        // in memory without spending the fixture's budget on database fsync.
+        wardian_core::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
         let runs_dir = wardian_core::paths::automation_runs_dir().unwrap();
         let blueprint = wardian_core::automation::parse::parse_str(
             "---\nschema: 2\nid: report\nname: Sample report\nnodes:\n  - id: trigger\n    type: manual_trigger\nedges: []\n---\n",
         ).unwrap();
+        let graph = Graph::new(&blueprint);
+        let hash = blueprint_hash(&blueprint);
+        let snapshot = serde_json::to_vec(&blueprint).unwrap();
         let initialize = |id: &str| {
             let root = runs_dir.join(&blueprint.id).join(id);
-            Engine::initialize_with_id(&blueprint, id, serde_json::json!({}), &root).unwrap();
+            let started = Event::new(
+                0,
+                EventKind::RunStarted {
+                    run_id: Some(id.into()),
+                    blueprint_id: blueprint.id.clone(),
+                    blueprint_hash: Some(hash.clone()),
+                    schema: blueprint.schema,
+                    trigger: serde_json::json!({}),
+                    inbox_source: None,
+                },
+            );
+            let mut state = RunState::new(id, &blueprint.id);
+            core::apply(&graph, &mut state, &started).unwrap();
+            // Seed the pre-restart files. The recovery writer under test still
+            // owns the terminal append and all recovery durability boundaries.
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("blueprint.json"), &snapshot).unwrap();
+            std::fs::write(root.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+            std::fs::write(
+                root.join("events.jsonl"),
+                format!("{}\n", serde_json::to_string(&started).unwrap()),
+            )
+            .unwrap();
             root
         };
         let first = initialize("first");
@@ -2963,7 +2993,7 @@ mod tests {
             2
         );
 
-        let state = AppState::new_without_system_metrics();
+        let state = AppState::with_system_metrics(sysinfo::System::new());
         let desktop = crate::commands::inbox::list_automation_inbox_terminal_runs_page(0)
             .await
             .unwrap()
@@ -3065,7 +3095,7 @@ mod tests {
         let _guard = crate::utils::wardian_test_env_lock_async().await;
         let temp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
-        wardian_core::db::init_db_at_path(&temp.path().join("state.db")).unwrap();
+        wardian_core::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
         let runs_dir = wardian_core::paths::automation_runs_dir().unwrap();
         let decision_id = uuid::Uuid::new_v4();
         let now = chrono::Utc::now();
@@ -3141,7 +3171,7 @@ mod tests {
         );
         save_persisted_queue_items(&saved).unwrap();
 
-        let state = AppState::new_without_system_metrics();
+        let state = AppState::with_system_metrics(sysinfo::System::new());
         let runtime = remote_runtime_inbox_items(&state).await.unwrap();
         state.set_remote_inbox_runtime_items(0, runtime);
         let visible = remote_queue_items(&state).await.unwrap();
@@ -3207,9 +3237,9 @@ mod tests {
         let _guard = crate::utils::wardian_test_env_lock_async().await;
         let temp = tempfile::tempdir().expect("temp home");
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
-        wardian_core::db::init_db_at_path(&temp.path().join("state.db"))
+        wardian_core::db::init_db_at_path(std::path::Path::new(":memory:"))
             .expect("initialize state db");
-        let state = AppState::new_without_system_metrics();
+        let state = AppState::with_system_metrics(sysinfo::System::new());
         let notification = state
             .interactions
             .create_notification_durable(

@@ -578,13 +578,9 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Exercise the command path without enumerating the host's processes.
-    #[cfg(test)]
-    pub(crate) fn new_without_system_metrics() -> Self {
-        Self::with_system_metrics(sysinfo::System::new())
-    }
-
-    fn with_system_metrics(sys: sysinfo::System) -> Self {
+    /// Construct app state with its metrics collector. Fixtures can supply an
+    /// empty collector to exercise commands without enumerating host processes.
+    pub(crate) fn with_system_metrics(sys: sysinfo::System) -> Self {
         Self {
             workbench_io_lock: Arc::new(Mutex::new(())),
             queue_io_lock: Mutex::new(()),
