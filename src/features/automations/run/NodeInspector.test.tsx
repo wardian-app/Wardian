@@ -1,7 +1,10 @@
-import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
+import { describe, expect, it, vi } from 'vitest';
 import { NodeInspector } from './NodeInspector';
 import type { RunEvent, RunState, TemporaryWorker } from './runTypes';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 const state: RunState = {
   run_id: 'run-1',
@@ -31,6 +34,31 @@ describe('NodeInspector', () => {
     expect(screen.getByText('Failed')).toBeInTheDocument();
     expect(screen.getByText(/"ok": true/)).toBeInTheDocument();
     expect(screen.getByText('boom')).toBeInTheDocument();
+    expect(screen.queryByText('Why')).not.toBeInTheDocument();
+  });
+
+  it('reads the selected execution only when Why is opened', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      schema_version: 1, subject_id: 'int-fixture', origin: { kind: 'automation', run_id: 'run-1', node_id: 'a' },
+      subject: { status: 'queued', managed_delivery_state: 'provider_accepted' },
+      parent: null, authority: { kind: 'automation_admission', id: 'int-fixture' },
+      reply: null, supersession: { kind: 'unknown' },
+    });
+    const prepared = { ...state, message_deliveries: { a: { recipient_id: 'worker', artifact_path: 'result.txt' } } };
+    render(<NodeInspector selectedNodeId="a" state={prepared} currentStatuses={{}} events={[
+      { seq: 1, ts: 't1', kind: 'node_completed', node: 'a', output: {
+        run_id: 'run-1', node: 'a', interaction_id: 'int-fixture', recipient_id: 'worker',
+      } },
+    ]} scrubIndex={0} />);
+    const disclosure = screen.getByText('Why').closest('details')!;
+    expect(invoke).not.toHaveBeenCalled();
+    disclosure.open = true;
+    fireEvent(disclosure, new Event('toggle'));
+    expect(await screen.findByText('Automation · a')).toBeVisible();
+    expect(screen.getByText('provider accepted')).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith('automation_node_why', {
+      blueprintId: 'wf', runId: 'run-1', nodeId: 'a', query: { kind: 'interaction', id: 'int-fixture' },
+    });
   });
 
   it('formats timestamp fields as local display values', () => {

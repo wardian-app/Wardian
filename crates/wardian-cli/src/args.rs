@@ -1198,6 +1198,19 @@ pub struct MessageCommandArgs {
 pub enum MessageCommand {
     /// List agents visible to the authenticated sender.
     List,
+    /// Explain one accessible interaction or worker as versioned JSON.
+    Why {
+        #[arg(value_enum)]
+        kind: CausalSubjectArg,
+        /// Exact durable Wardian identifier.
+        id: String,
+        /// Resume from the previous report's next_attempt (interactions only).
+        #[arg(long)]
+        after_attempt: Option<String>,
+        /// Number of delivery attempts per page (interactions only).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(wardian_core::causality::MAX_ATTEMPT_LIMIT)))]
+        attempt_limit: Option<u32>,
+    },
     /// Admit information and wake an idle receiver when its conversation is available.
     Send(MessageArgs),
     /// Admit one task; return its canonical request ID and allow receiver wake.
@@ -1206,6 +1219,12 @@ pub enum MessageCommand {
     Reply(ReplyArgs),
     /// Explicitly interrupt one receiver's current turn.
     Interrupt { target: String },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CausalSubjectArg {
+    Interaction,
+    Worker,
 }
 
 #[derive(Debug, Args)]

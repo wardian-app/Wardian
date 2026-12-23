@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { TemporaryWorker, TemporaryWorkerTelemetry } from "./runTypes";
 
 interface TemporaryWorkerListProps {
@@ -11,6 +12,7 @@ interface TemporaryWorkerListProps {
   aggregateWorkers?: TemporaryWorker[];
   /** Root inspector uses a neutral tone when provider status is unavailable. */
   unknownNeedsAttention?: boolean;
+  renderWhy?: (worker: TemporaryWorker) => ReactNode;
 }
 
 export function TemporaryWorkerList({
@@ -21,6 +23,7 @@ export function TemporaryWorkerList({
   allWorkers,
   aggregateWorkers,
   unknownNeedsAttention = true,
+  renderWhy,
 }: TemporaryWorkerListProps) {
   const usageWorkers = allWorkers ?? workers;
   const aggregateRoster = aggregateWorkers ?? usageWorkers;
@@ -100,6 +103,7 @@ export function TemporaryWorkerList({
                 {worker.error}
               </div>
             ) : null}
+            {renderWhy?.(worker)}
           </div>
         ))
       ) : (

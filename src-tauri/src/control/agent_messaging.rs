@@ -92,6 +92,18 @@ async fn handle_in_state(
     } = origin;
     authenticate(state, &sender).await?;
     match request {
+        Request::QueryCausality { query } => {
+            use wardian_core::db::causality::{self, Viewer};
+            let _lifecycle = state.lock_agent_lifecycle(&sender).await;
+            caller_threads::authorize_causal_reader(state, &sender, provider_thread_id.as_deref()).await?;
+            let report = tauri::async_runtime::spawn_blocking(move || {
+                causality::query(Viewer::ManagedAgent(&sender), &query)
+            })
+            .await
+            .map_err(|_| ControlError::request_failed("Execution evidence could not be read."))?
+            .map_err(control_error)?;
+            Ok(Response::QueryCausality { report: Box::new(report) })
+        }
         Request::ListAgents => {
             let sources = {
                 let agents = state.agents.lock().await;

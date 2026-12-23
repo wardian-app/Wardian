@@ -929,6 +929,67 @@ pub fn automation_read_run(
     }))
 }
 
+/// Show bounded causal evidence in one local automation node detail. The
+/// persisted run/node association limits the selected subject and each link.
+#[tauri::command]
+pub async fn automation_node_why(
+    blueprint_id: String,
+    run_id: String,
+    node_id: String,
+    query: wardian_core::causality::CausalQuery,
+) -> Result<wardian_core::causality::CausalReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = wardian_core::paths::automation_run_dir(&blueprint_id, &run_id)
+            .ok_or("Execution is unavailable.")?;
+        let state = read_checkpoint(&directory)
+            .map_err(|_| "Execution is unavailable.")?
+            .ok_or("Execution is unavailable.")?;
+        if state.blueprint_id != blueprint_id || state.run_id != run_id {
+            return Err("Execution is unavailable.".to_string());
+        }
+        let viewer = automation_causal_viewer(&state, &node_id, &query)
+            .ok_or("Execution is unavailable.")?;
+        wardian_core::db::causality::query(viewer, &query).map_err(|error| error.message)
+    })
+    .await
+    .map_err(|_| "Execution evidence could not be read.".to_string())?
+}
+
+fn automation_causal_viewer<'a>(
+    state: &'a wardian_core::engine::RunState,
+    node_id: &'a str,
+    query: &wardian_core::causality::CausalQuery,
+) -> Option<wardian_core::db::causality::Viewer<'a>> {
+    use wardian_core::causality::SubjectKind;
+    use wardian_core::db::causality::Viewer;
+
+    state.node_status(node_id)?;
+    let interaction_id = match query.kind {
+        SubjectKind::Worker => None,
+        SubjectKind::Interaction => {
+            // Only the engine's message-send preflight and matching output
+            // establish the blueprint association missing from host admissions.
+            let binding = state.message_deliveries.get(node_id)?;
+            let output = state.node_output(node_id)?;
+            let id = output.get("interaction_id")?.as_str()?;
+            if id != query.id
+                || output.get("node")?.as_str()? != node_id
+                || output.get("run_id")?.as_str()? != state.run_id
+                || output.get("recipient_id")?.as_str()? != binding.recipient_id
+            {
+                return None;
+            }
+            Some(id)
+        }
+    };
+    Some(Viewer::AutomationNode {
+        blueprint_id: &state.blueprint_id,
+        run_id: &state.run_id,
+        node_id,
+        interaction_id,
+    })
+}
+
 /// Compact child-worker counts for owner-linked agent surfaces. Temporary
 /// workers remain outside the permanent roster and watchlist.
 #[tauri::command]
@@ -1855,6 +1916,50 @@ fn resolve_blueprint(id: &str) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn causal_query_requires_the_exact_blueprint_checkpoint_admission() {
+        use wardian_core::causality::{CausalQuery, SubjectKind};
+        use wardian_core::engine::{state::MessageDeliveryBinding, NodeStatus, RunState};
+
+        let checkpoint = |blueprint, interaction| {
+            let mut state = RunState::new("shared-run", blueprint);
+            state.set_node_status("send", NodeStatus::Completed);
+            state.message_deliveries.insert(
+                "send".into(),
+                MessageDeliveryBinding {
+                    recipient_id: "worker".into(),
+                    artifact_path: "result.txt".into(),
+                },
+            );
+            state.set_node_output(
+                "send",
+                serde_json::json!({
+                    "interaction_id": interaction,
+                    "run_id": "shared-run",
+                    "node": "send",
+                    "recipient_id": "worker",
+                }),
+            );
+            state
+        };
+        let first = checkpoint("first-blueprint", "int-first");
+        let mut second = checkpoint("second-blueprint", "int-second");
+        let mut query = CausalQuery {
+            kind: SubjectKind::Interaction,
+            id: "int-first".into(),
+            after_attempt: None,
+            attempt_limit: None,
+        };
+        assert!(automation_causal_viewer(&first, "send", &query).is_some());
+        assert!(automation_causal_viewer(&second, "send", &query).is_none());
+        query.id = "int-second".into();
+        assert!(automation_causal_viewer(&second, "send", &query).is_some());
+        assert!(automation_causal_viewer(&first, "send", &query).is_none());
+
+        second.message_deliveries.clear();
+        assert!(automation_causal_viewer(&second, "send", &query).is_none());
+    }
     use wardian_core::engine::event::{Event, EventKind};
     use wardian_core::engine::store::{append_event, write_checkpoint};
     use wardian_core::engine::{RunState, RunStatus};

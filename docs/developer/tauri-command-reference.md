@@ -628,6 +628,7 @@ Current automation commands:
 - `automation_list_blueprints`
 - `automation_list_runs`
 - `automation_read_run`
+- `automation_node_why` reads versioned causal evidence for an exact execution within one persisted run and node.
 - `automation_run`
 - `automation_resume`
 - `automation_approve`

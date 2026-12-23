@@ -1,11 +1,15 @@
 //! Canonical v2 CLI entrypoints. One request, one receipt, no legacy fallback.
 use crate::{
-    args::{MessageArgs, MessageCommand, MessageCommandArgs, ReplyArgs, ReplyStatusArg},
+    args::{
+        CausalSubjectArg, MessageArgs, MessageCommand, MessageCommandArgs, ReplyArgs,
+        ReplyStatusArg,
+    },
     errors::{CliError, ExitCode},
     live, read_message_input,
 };
 use wardian_core::{
     agent_messaging::{AgentMessagingRequest, MAX_MESSAGE_BYTES},
+    causality::{CausalQuery, SubjectKind},
     control::ReplyStatus,
 };
 
@@ -90,6 +94,7 @@ fn reply(args: &ReplyArgs) -> Result<String, CliError> {
 }
 
 fn invoke(request: AgentMessagingRequest) -> Result<String, CliError> {
+    let read_only = matches!(request, AgentMessagingRequest::QueryCausality { .. });
     live::require_current_message_origin().map_err(|_| {
         CliError::backend(
             ExitCode::NotInSession,
@@ -99,9 +104,11 @@ fn invoke(request: AgentMessagingRequest) -> Result<String, CliError> {
     })?;
     let value = live::messaging::request(request).map_err(|error| {
         let mut error = crate::control_error(error);
-        error
-            .message
-            .push_str(" Delivery may be uncertain; do not replay automatically.");
+        if !read_only {
+            error
+                .message
+                .push_str(" Delivery may be uncertain; do not replay automatically.");
+        }
         error
     })?;
     serde_json::to_string(&value)
@@ -113,6 +120,22 @@ fn invoke(request: AgentMessagingRequest) -> Result<String, CliError> {
 pub(crate) fn handle(args: &MessageCommandArgs) -> Result<String, CliError> {
     match &args.command {
         MessageCommand::List => invoke(AgentMessagingRequest::ListAgents),
+        MessageCommand::Why {
+            kind,
+            id,
+            after_attempt,
+            attempt_limit,
+        } => invoke(AgentMessagingRequest::QueryCausality {
+            query: CausalQuery {
+                kind: match kind {
+                    CausalSubjectArg::Interaction => SubjectKind::Interaction,
+                    CausalSubjectArg::Worker => SubjectKind::Worker,
+                },
+                id: id.clone(),
+                after_attempt: after_attempt.clone(),
+                attempt_limit: *attempt_limit,
+            },
+        }),
         MessageCommand::Send(args) => send(args, false),
         MessageCommand::Followup(args) => send(args, true),
         MessageCommand::Reply(args) => reply(args),

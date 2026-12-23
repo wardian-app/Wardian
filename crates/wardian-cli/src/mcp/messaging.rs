@@ -98,19 +98,31 @@ pub(super) fn call(
         AgentMessagingRequest::Reply { request_id, .. } => Some(request_id.clone()),
         _ => None,
     };
+    let causal_query = match &request {
+        AgentMessagingRequest::QueryCausality { query } => Some(query.clone()),
+        _ => None,
+    };
     match backend.invoke(request, provider_thread_id) {
         Ok(value) if value.is_object() => {
             let failed = value.get("error").is_some() || value.get("ok") == Some(&Value::Bool(false));
             if !failed && (value["operation"] != name
                 || serde_json::from_value::<AgentMessagingResponse>(value.clone()).is_err()
                 || ["interaction_id", "request_id"].iter().any(|key| value.get(key).is_some_and(|id| id.as_str().is_none_or(|id| id.trim().is_empty())))
-                || reply_request_id.as_ref().is_some_and(|id| value["request_id"] != *id)) {
+                || reply_request_id.as_ref().is_some_and(|id| value["request_id"] != *id)
+                || causal_query.as_ref().is_some_and(|query| {
+                    !matches!(serde_json::from_value::<AgentMessagingResponse>(value.clone()),
+                        Ok(AgentMessagingResponse::QueryCausality { report }) if report.matches_query(query))
+                })) {
+                if causal_query.is_some() {
+                    return failure("invalid_receipt", "Execution evidence did not match this query.");
+                }
                 return failure("invalid_receipt", "Runtime receipt did not match the operation. Delivery may be uncertain; do not replay automatically.");
             }
             tool_result(value, failed)
         }
+        Ok(_) if causal_query.is_some() => failure("invalid_receipt", "Expected structured execution evidence."),
         Ok(_) => failure("invalid_receipt", "Expected a structured runtime receipt. Delivery may be uncertain; do not replay automatically."),
-        Err(error) => transport_error(error),
+        Err(error) => transport_error(error, causal_query.is_some()),
     }
 }
 
@@ -205,6 +217,9 @@ fn parse(
             let _: Empty = decode(arguments)?;
             AgentMessagingRequest::ListAgents
         }
+        "query_causality" if !controller_mode => AgentMessagingRequest::QueryCausality {
+            query: decode(arguments)?,
+        },
         "receive_messages" if controller_mode => {
             let args: ReceiveArgs = decode(arguments)?;
             AgentMessagingRequest::ReceiveMessages {
@@ -225,13 +240,18 @@ fn parse(
     Ok(request)
 }
 
-fn transport_error(error: io::Error) -> Value {
+fn transport_error(error: io::Error, read_only: bool) -> Value {
     let code = error
         .get_ref()
         .and_then(|error| error.downcast_ref::<ControlEndpointError>())
         .map(ControlEndpointError::code)
         .unwrap_or("control_transport_error");
-    failure(code, "The operation failed or its receipt was lost. Delivery may be uncertain; do not replay automatically.")
+    let message = if read_only {
+        "Execution evidence is unavailable for this query."
+    } else {
+        "The operation failed or its receipt was lost. Delivery may be uncertain; do not replay automatically."
+    };
+    failure(code, message)
 }
 
 pub(super) fn failure(code: &str, message: &str) -> Value {

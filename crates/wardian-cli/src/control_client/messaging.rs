@@ -48,6 +48,10 @@ fn validate_receipt(request: &AgentMessagingRequest, value: &serde_json::Value) 
         serde_json::from_value(value.clone()).map_err(|_| invalid())?;
     let valid = match (request, response) {
         (
+            AgentMessagingRequest::QueryCausality { query },
+            AgentMessagingResponse::QueryCausality { report },
+        ) => report.matches_query(query),
+        (
             AgentMessagingRequest::SendMessage { .. },
             AgentMessagingResponse::SendMessage { interaction_id, .. },
         ) => !interaction_id.trim().is_empty(),

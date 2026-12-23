@@ -28,6 +28,50 @@ The agent-facing surface follows the distinction between information and work:
 | `reply` | Complete the specified request as its authorized recipient. |
 | `interrupt_agent` | Request interruption of the current turn while retaining the session, when supported. |
 | `list_agents` | Discover Wardian peer names, UUIDs, providers, and status. |
+| `query_causality` | Read bounded causal evidence for an exact accessible interaction or worker. |
+
+### Causal lookup
+
+Pass `{"kind":"interaction","id":"<interaction-id>"}` or
+`{"kind":"worker","id":"<worker-id>"}`. The CLI and MCP return the same
+`query_causality` operation and `report` object. The `report.schema_version`
+field is `1`. The report identifies the subject and carries origin, authority,
+current status, visible parent, terminal reply, supersession, and typed evidence
+references. `unknown` and `null` indicate a field with insufficient visible
+evidence. References identify the original records and confer no access.
+
+Interaction lookup requires direct participation as sender or recipient.
+Recipients of a fan-out see their own attempts. Worker lookup uses the existing
+retained-detail scope for the permanent root. Following a parent requires a new
+lookup with the same checks. An inaccessible root and a missing root return the
+same `not_found` response. In Codex the caller must supply current native root
+provenance through the existing provider metadata channel. The local control
+pipe uses the existing Wardian managed identity model for cooperating processes.
+Controller mode does not offer the tool.
+
+Interaction attempts default to 10 and accept `attempt_limit` from 1 to 25.
+When `next_attempt` is present, pass it as `after_attempt` for the same subject.
+Every page checks access again, including access to the cursor record. Attempt
+order is by immutable record ID. The cursor survives an app restart while the
+record remains visible. Pages reflect retained records at read time. Start at
+the first page to look again for late observations. Worker lookups describe one
+attempt with an ordinal when recorded.
+
+Origins come from matching Remote user admissions, host automation admissions,
+managed sender records, or worker registration. A missing sender is insufficient
+evidence of user origin. Authority identifies the recorded admission when
+available, with no credentials or grant payload. Parentage comes from persisted
+interaction and worker links. A native `superseded` phase establishes supersession
+with an unknown replacement. A published provider outcome with a different
+status from the canonical task reply establishes that the canonical reply won.
+The projection never uses chat text, provider-private IDs, paths, or result bodies.
+
+The desktop **Why** disclosure reads the same projection within an exact
+blueprint, run, and node. Interaction access requires the exact admission in
+that run's message-send checkpoint. The admission grants access to its own
+record. The source records remain canonical.
+
+### Message arguments and settlement
 
 Send and follow-up arguments are `target` and `message`. Targets are exact
 agent names or UUIDs; ambiguous names and broadcasts fail. Message text retains

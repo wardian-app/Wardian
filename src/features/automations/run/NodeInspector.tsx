@@ -1,6 +1,7 @@
 import type { NodeStatusKind, RunEvent, RunState, TemporaryWorker, TemporaryWorkerTelemetry } from './runTypes';
 import { formatNodeStatus } from './statusLabels';
 import { TemporaryWorkerList } from './TemporaryWorkerList';
+import { ExecutionWhy } from './ExecutionWhy';
 
 interface NodeInspectorProps {
   selectedNodeId: string | null;
@@ -30,6 +31,16 @@ function nodePayload(events: RunEvent[], nodeId: string, scrubIndex: number): { 
 }
 
 const TIMESTAMP_FIELD_PATTERN = /(^ts$|timestamp|_at$|At$)/;
+
+function interactionId(output: unknown, state: RunState, nodeId: string): string | null {
+  const binding = state.message_deliveries?.[nodeId];
+  if (!binding || !output || typeof output !== 'object') return null;
+  const value = output as Record<string, unknown>;
+  return value.run_id === state.run_id && value.node === nodeId && value.recipient_id === binding.recipient_id
+    && typeof value.interaction_id === 'string'
+    ? value.interaction_id
+    : null;
+}
 
 function inspectorDisplayValue(value: unknown, key?: string): unknown {
   if (Array.isArray(value)) {
@@ -65,6 +76,7 @@ export function NodeInspector({ selectedNodeId, state, currentStatuses, events, 
   const payload = nodePayload(events, selectedNodeId, scrubIndex);
   const output = payload.output === undefined ? null : JSON.stringify(inspectorDisplayValue(payload.output), null, 2);
   const nodeWorkers = workers.filter((worker) => worker.node_id === selectedNodeId);
+  const interaction = state ? interactionId(payload.output, state, selectedNodeId) : null;
 
   return (
     <aside className="flex h-full min-h-0 select-text flex-col gap-4 rounded-lg border border-wardian-border bg-[var(--color-wardian-card)] p-4">
@@ -87,7 +99,20 @@ export function NodeInspector({ selectedNodeId, state, currentStatuses, events, 
             <span>{nodeWorkers.length}</span>
           </div>
           {nodeWorkers.length ? (
-            <TemporaryWorkerList workers={nodeWorkers} telemetry={workerTelemetry} />
+            <TemporaryWorkerList
+              workers={nodeWorkers}
+              telemetry={workerTelemetry}
+              renderWhy={state ? (worker) => (
+                <ExecutionWhy
+                  key={`${state.run_id}:${worker.worker_id}`}
+                  blueprintId={state.blueprint_id}
+                  runId={state.run_id}
+                  nodeId={selectedNodeId}
+                  kind="worker"
+                  id={worker.worker_id}
+                />
+              ) : undefined}
+            />
           ) : (
             <div className="rounded border border-dashed border-wardian-border p-3 text-xs text-[var(--color-wardian-text-muted)]">
               No temporary workers recorded.
@@ -95,6 +120,18 @@ export function NodeInspector({ selectedNodeId, state, currentStatuses, events, 
           )}
         </div>
         <div className="mb-2 text-[10px] font-bold text-[var(--color-wardian-text-muted)]">Output</div>
+        {state && interaction ? (
+          <div className="mb-2">
+            <ExecutionWhy
+              key={`${state.run_id}:${interaction}`}
+              blueprintId={state.blueprint_id}
+              runId={state.run_id}
+              nodeId={selectedNodeId}
+              kind="interaction"
+              id={interaction}
+            />
+          </div>
+        ) : null}
         {output ? (
           <pre className="overflow-x-auto rounded border border-wardian-border bg-[var(--color-wardian-bg)] p-3 text-[11px] text-[var(--color-wardian-text)]">
             {output}

@@ -47,6 +47,28 @@ async fn root_snapshot(state: &AppState, owner: &str) -> Result<RootSnapshot, Co
     })
 }
 
+/// Codex shares its MCP process across native threads. A child or an
+/// unattributed call cannot use the permanent root's read scope.
+pub(super) async fn authorize_causal_reader(
+    state: &AppState,
+    owner: &str,
+    thread: Option<&str>,
+) -> Result<(), ControlError> {
+    let root = root_snapshot(state, owner).await?;
+    if root.codex
+        && !root
+            .origin
+            .as_ref()
+            .is_some_and(|origin| thread == Some(origin.conversation_id.as_str()))
+    {
+        return Err(ControlError::coded(
+            "foreign_provider_thread",
+            "Execution evidence requires the current managed Codex root.",
+        ));
+    }
+    Ok(())
+}
+
 // Existing verified worker parentage supplies the label, never a new caller
 // credential. Unknown/expired lineage stays explicitly labelled foreign.
 fn child_parent(owner: &str, thread: &str, root: &RootSnapshot) -> Option<String> {
