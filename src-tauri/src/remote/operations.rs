@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use wardian_core::control::{
     ControlRequest, InboxListResponse, InboxNotificationKind, InteractionStatus, MessageInputMode,
 };
+use wardian_core::engine::restart_recovery::RecoveryReader;
 use wardian_core::models::AgentConfig;
 
 const REMOTE_AUTOMATION_MONITOR_PAGE_SIZE: usize = 25;
@@ -632,9 +633,10 @@ async fn remote_runtime_inbox_items(state: &AppState) -> Result<Vec<serde_json::
     let saved_failures = queue_metadata.saved_automation_failures;
     let (automation_snapshot, mut items) = tokio::task::spawn_blocking(move || {
         let snapshot = crate::commands::automation::automation_run_summary_snapshot_for_inbox()?;
+        let mut recovery = RecoveryReader::default();
         let overlays = saved_failures
             .into_iter()
-            .filter_map(restart_recovery_overlay)
+            .filter_map(|identity| restart_recovery_overlay(identity, &mut recovery))
             .collect::<Vec<_>>();
         Ok::<_, String>((snapshot, overlays))
     })
@@ -664,9 +666,12 @@ async fn remote_runtime_inbox_items(state: &AppState) -> Result<Vec<serde_json::
 
 /// Verify the exact saved run independently of the live history page. The
 /// saved row owns its read/dismiss state and the run log owns its evidence.
-fn restart_recovery_overlay((blueprint_id, run_id): (String, String)) -> Option<serde_json::Value> {
+fn restart_recovery_overlay(
+    (blueprint_id, run_id): (String, String),
+    recovery: &mut RecoveryReader,
+) -> Option<serde_json::Value> {
     let (evidence, timestamp) =
-        crate::automation::runs::exact_restart_recovery(&blueprint_id, &run_id)?;
+        crate::automation::runs::exact_restart_recovery(&blueprint_id, &run_id, recovery)?;
     Some(serde_json::json!({
         "type": "automation_completed",
         "automation_id": blueprint_id,

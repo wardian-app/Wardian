@@ -755,9 +755,10 @@ pub(crate) async fn load_queue_items_for_state(
     };
     tokio::task::spawn_blocking(move || {
         let cutoff = chrono::Utc::now().timestamp_millis() - crate::utils::queue::QUEUE_MAX_AGE_MS;
+        let mut recovery = wardian_core::engine::restart_recovery::RecoveryReader::default();
         let visible = items
             .into_iter()
-            .map(|item| crate::utils::queue::project_saved_recovery(item, cutoff))
+            .map(|item| crate::utils::queue::project_saved_recovery(item, cutoff, &mut recovery))
             .collect::<Vec<_>>();
         serde_json::Value::Array(visible)
     })

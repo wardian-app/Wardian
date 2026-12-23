@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::collections::HashSet;
+use wardian_core::engine::restart_recovery::RecoveryReader;
 
 pub(crate) const QUEUE_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -14,7 +15,11 @@ pub(crate) fn without_saved_recovery_evidence(mut item: Value) -> Value {
 
 /// Reconcile a saved desktop card with its own failed run. Historical markers
 /// remain unchanged and cannot act as recovery overlay targets.
-pub(crate) fn project_saved_recovery(item: Value, cutoff: i64) -> Value {
+pub(crate) fn project_saved_recovery(
+    item: Value,
+    cutoff: i64,
+    recovery: &mut RecoveryReader,
+) -> Value {
     let mut item = without_saved_recovery_evidence(item);
     if item["type"] != "automation_completed"
         || item["status"] != "failed"
@@ -30,7 +35,7 @@ pub(crate) fn project_saved_recovery(item: Value, cutoff: i64) -> Value {
         return item;
     };
     if let Some((evidence, timestamp)) =
-        crate::automation::runs::exact_restart_recovery(blueprint_id, run_id)
+        crate::automation::runs::exact_restart_recovery(blueprint_id, run_id, recovery)
     {
         item["restart_recovery"] = serde_json::json!(evidence);
         item["timestamp"] = timestamp.into();

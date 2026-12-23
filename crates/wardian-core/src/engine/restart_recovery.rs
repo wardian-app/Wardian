@@ -3,7 +3,7 @@
 
 use super::{store, Engine, Event, EventKind, RunState, RunStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -99,36 +99,53 @@ pub fn matches_root(root: &Path, state: &RunState) -> bool {
             == Some(state.blueprint_id.as_str())
 }
 
-/// Project only the exact member whose terminal event and committed decision
-/// agree. Never project the manifest's roster or its total size.
-pub fn verified_evidence(
-    root: &Path,
-    state: &RunState,
-    events: &[Event],
-) -> Option<RecoveryEvidence> {
-    let terminal = events.last()?;
-    let EventKind::RunFailed { error } = &terminal.kind else {
-        return None;
-    };
-    let evidence: RecoveryEvidence =
-        serde_json::from_value(terminal.restart_recovery.clone()?).ok()?;
-    if evidence.version != VERSION
-        || evidence.event_seq != terminal.seq
-        || state.status != RunStatus::Failed
-        || state.failure.as_ref() != Some(error)
-        || !matches_root(root, state)
-        || Engine::validate_event_sequence(events).ok()? != state.next_seq
-    {
-        return None;
+/// The committed decisions observed during one Inbox read. Keeping the cache
+/// local to the read lets the next refresh observe a newly committed decision.
+#[derive(Default)]
+pub struct RecoveryReader {
+    decisions: HashMap<PathBuf, Option<Decision>>,
+}
+
+impl RecoveryReader {
+    /// Project only the exact member whose terminal event and committed decision
+    /// agree. Never project the manifest's roster or its total size.
+    pub fn verified_evidence(
+        &mut self,
+        root: &Path,
+        state: &RunState,
+        events: &[Event],
+    ) -> Option<RecoveryEvidence> {
+        let terminal = events.last()?;
+        let EventKind::RunFailed { error } = &terminal.kind else {
+            return None;
+        };
+        let evidence: RecoveryEvidence =
+            serde_json::from_value(terminal.restart_recovery.clone()?).ok()?;
+        if evidence.version != VERSION
+            || evidence.event_seq != terminal.seq
+            || state.status != RunStatus::Failed
+            || state.failure.as_ref() != Some(error)
+            || !matches_root(root, state)
+            || Engine::validate_event_sequence(events).ok()? != state.next_seq
+        {
+            return None;
+        }
+        let path = decision_path(root.parent()?.parent()?, evidence.decision_id);
+        let decision = self
+            .decisions
+            .entry(path.clone())
+            .or_insert_with(|| {
+                let bytes = std::fs::read(path).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            })
+            .as_ref()?;
+        let member = decision.members.get(&evidence.event_id)?;
+        (decision.version == evidence.version
+            && decision.decision_id == evidence.decision_id
+            && decision.members.len() >= 2
+            && member.blueprint_id == state.blueprint_id
+            && member.run_id == state.run_id
+            && member.event_seq == terminal.seq)
+            .then_some(evidence)
     }
-    let path = decision_path(root.parent()?.parent()?, evidence.decision_id);
-    let decision: Decision = serde_json::from_reader(std::fs::File::open(path).ok()?).ok()?;
-    let member = decision.members.get(&evidence.event_id)?;
-    (decision.version == evidence.version
-        && decision.decision_id == evidence.decision_id
-        && decision.members.len() >= 2
-        && member.blueprint_id == state.blueprint_id
-        && member.run_id == state.run_id
-        && member.event_seq == terminal.seq)
-        .then_some(evidence)
 }

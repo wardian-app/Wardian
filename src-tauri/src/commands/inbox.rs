@@ -9,6 +9,7 @@ use wardian_core::control::{
     InteractionStatus,
 };
 use wardian_core::engine::event::{Event, EventKind, InboxAgent};
+use wardian_core::engine::restart_recovery::RecoveryReader;
 use wardian_core::limits::{MAX_AUTOMATION_RUNS, MAX_INBOX_NOTIFICATIONS};
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +104,7 @@ fn list_automation_inbox_terminal_runs_page_blocking_from_snapshot(
     );
     let mut updates = Vec::new();
     let mut automation_names = std::collections::HashMap::new();
+    let mut recovery = RecoveryReader::default();
     let (runs, truncated) = automation_inbox_run_page(snapshot, offset, limit, |run| {
         matches!(
             run.get("status").and_then(serde_json::Value::as_str),
@@ -131,9 +133,10 @@ fn list_automation_inbox_terminal_runs_page_blocking_from_snapshot(
                     .clone()
             })
             .unwrap_or_else(|| automation_id.to_string());
-        let Some(update) = runs::automation_inbox_update_with_name(
+        let Some(update) = runs::automation_inbox_update_with_recovery(
             &automation_name,
             std::path::Path::new(run_root),
+            &mut recovery,
         ) else {
             continue;
         };

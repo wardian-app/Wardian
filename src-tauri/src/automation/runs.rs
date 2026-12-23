@@ -12,7 +12,9 @@ use std::sync::Arc;
 use tauri::Emitter;
 use wardian_core::automation::Blueprint;
 use wardian_core::engine::event::{Event, EventKind, InboxAgent};
-use wardian_core::engine::restart_recovery::{self, RecoveryEvidence, RecoveryPass};
+use wardian_core::engine::restart_recovery::{
+    self, RecoveryEvidence, RecoveryPass, RecoveryReader,
+};
 use wardian_core::engine::store::{
     append_event, read_blueprint_snapshot, read_checkpoint, read_events, write_checkpoint,
 };
@@ -111,6 +113,14 @@ pub fn automation_inbox_update_with_name(
     automation_name: &str,
     run_root: &Path,
 ) -> Option<AutomationInboxUpdate> {
+    automation_inbox_update_with_recovery(automation_name, run_root, &mut RecoveryReader::default())
+}
+
+pub(crate) fn automation_inbox_update_with_recovery(
+    automation_name: &str,
+    run_root: &Path,
+    recovery: &mut RecoveryReader,
+) -> Option<AutomationInboxUpdate> {
     let state = read_checkpoint(run_root).ok().flatten()?;
     let (status, error) = match state.status {
         RunStatus::AwaitingApproval => ("awaiting_approval", None),
@@ -120,7 +130,7 @@ pub fn automation_inbox_update_with_name(
     };
 
     let events = read_events(run_root).unwrap_or_default();
-    let restart_recovery = restart_recovery::verified_evidence(run_root, &state, &events);
+    let restart_recovery = recovery.verified_evidence(run_root, &state, &events);
     let summary = events.iter().rev().find_map(|event| match &event.kind {
         EventKind::NodeCompleted { output, .. } | EventKind::DecisionCompleted { output, .. } => {
             output
@@ -166,9 +176,10 @@ pub fn automation_inbox_update_with_name(
 pub(crate) fn exact_restart_recovery(
     blueprint_id: &str,
     run_id: &str,
+    recovery: &mut RecoveryReader,
 ) -> Option<(RecoveryEvidence, i64)> {
     let root = wardian_core::paths::automation_run_dir(blueprint_id, run_id)?;
-    let update = automation_inbox_update_with_name("", &root)?;
+    let update = automation_inbox_update_with_recovery("", &root, recovery)?;
     let timestamp = chrono::DateTime::parse_from_rfc3339(update.updated_at.as_deref()?).ok()?;
     Some((update.restart_recovery?, timestamp.timestamp_millis()))
 }
