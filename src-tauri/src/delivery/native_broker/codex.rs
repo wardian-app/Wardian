@@ -1,5 +1,54 @@
 //! Codex's shared owner lives in the existing native sessions registry.
 use super::*;
+
+#[derive(Clone)]
+struct QueuedCodexStart {
+    deadline: tokio::time::Instant,
+    delivery_id: Option<String>,
+    local: Arc<CodexBackgroundStart>,
+}
+
+impl QueuedCodexStart {
+    fn check(
+        &self,
+        broker: &NativeDeliveryBroker,
+        spec: &NativeSessionSpec,
+    ) -> Result<(), CodexSharedError> {
+        let revision = *self.local.request.revision.borrow();
+        self.check_at_revision(broker, spec, revision)
+    }
+
+    fn check_at_revision(
+        &self,
+        broker: &NativeDeliveryBroker,
+        spec: &NativeSessionSpec,
+        revision: u64,
+    ) -> Result<(), CodexSharedError> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(CodexSharedError::startup_interrupted("deadline_expired"));
+        }
+        if revision != self.local.request.observed_revision {
+            return Err(CodexSharedError::startup_interrupted(
+                "cancelled_before_submit",
+            ));
+        }
+        if let Some(id) = &self.delivery_id {
+            let current = broker
+                .get(id)
+                .map_err(|error| CodexSharedError::unsupported(error.message))?;
+            if current.phase != NativeDeliveryPhase::Queued
+                || current.envelope.target_agent_id != spec.target_agent_id
+                || current.envelope.generation != spec.generation
+                || current.provider != "codex"
+            {
+                return Err(CodexSharedError::unsupported(
+                    "Codex startup no longer owns the queued delivery",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 use crate::delivery::codex_shared::{
     CodexSettingsUpdate, CodexSharedError, CodexSharedOwner, CodexSharedReceipt, CodexThreadExit,
     CodexTuiAttachment,
@@ -118,6 +167,113 @@ impl CapturedCodexStop {
 }
 
 impl NativeDeliveryBroker {
+    /// Keep new startup requests out while a lifecycle command joins an exact
+    /// background acquisition and then obtains its ordinary lifecycle lease.
+    pub(crate) fn fence_codex_start_for_pause(
+        &self,
+        agent_id: &str,
+    ) -> Result<CodexStopAdmission, String> {
+        self.codex_creations
+            .pause_for_stop(agent_id)
+            .map_err(str::to_owned)
+    }
+
+    pub(crate) fn register_queued_codex_delivery(
+        &self,
+        agent_id: &str,
+        generation: u64,
+        owner: &wardian_core::conversation_lease::ConversationLeaseOwner,
+    ) -> Result<Arc<CodexBackgroundStart>, NativeBrokerError> {
+        if self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(error(
+                NativeDeliveryErrorCode::TransportUnavailable,
+                "native broker is shutting down",
+                false,
+            ));
+        }
+        let request = self
+            .codex_creations
+            .register(agent_id, generation)
+            .map_err(|rejection| {
+                error(
+                    NativeDeliveryErrorCode::CapabilityUnavailable,
+                    rejection.message(),
+                    false,
+                )
+            })?;
+        let mut starts = self.codex_creations.background.lock().map_err(|_| {
+            error(
+                NativeDeliveryErrorCode::TransportUnavailable,
+                "Codex background registry is unavailable",
+                false,
+            )
+        })?;
+        starts.retain(|_, start| start.strong_count() > 0);
+        if starts.contains_key(agent_id) {
+            return Err(error(
+                NativeDeliveryErrorCode::CapabilityUnavailable,
+                "An exact Codex background owner is already registered",
+                false,
+            ));
+        }
+        let start = Arc::new(CodexBackgroundStart {
+            generation,
+            owner: owner.clone(),
+            request,
+            publication: Arc::new(Mutex::new(())),
+        });
+        starts.insert(agent_id.to_owned(), Arc::downgrade(&start));
+        Ok(start)
+    }
+
+    fn active_codex_background_start(&self, agent_id: &str) -> Option<Arc<CodexBackgroundStart>> {
+        self.codex_creations
+            .background
+            .lock()
+            .ok()?
+            .get(agent_id)?
+            .upgrade()
+    }
+
+    pub(crate) fn exact_codex_background_start(
+        &self,
+        agent_id: &str,
+        owner: &wardian_core::conversation_lease::ConversationLeaseOwner,
+    ) -> Option<Arc<CodexBackgroundStart>> {
+        self.active_codex_background_start(agent_id)
+            .filter(|start| &start.owner == owner)
+    }
+
+    pub(crate) async fn signal_codex_background_stop(
+        &self,
+        agent_id: &str,
+        start: &CodexBackgroundStart,
+    ) -> Result<(), String> {
+        let _publication = start.publication.lock().await;
+        self.codex_creations
+            .cancel(agent_id, Some(start.generation))
+            .map_err(str::to_owned)
+    }
+
+    pub(super) async fn codex_delivery_publication_lock(
+        &self,
+        interaction_id: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, NativeBrokerError> {
+        let record = self.get(interaction_id)?;
+        let start = self.active_codex_background_start(&record.envelope.target_agent_id);
+        match start.filter(|start| {
+            record.provider == "codex"
+                && start.generation == record.envelope.generation
+                && start.owner.owner_id == interaction_id
+        }) {
+            Some(start) => Ok(Some(start.publication.clone().lock_owned().await)),
+            None => Ok(None),
+        }
+    }
+
     /// Bind a newly registered terminal to its exact prepared owner. Provider
     /// input can advance without a terminal, so these counters are not equal.
     pub(crate) async fn bind_codex_tui_runtime(
@@ -305,7 +461,18 @@ impl NativeDeliveryBroker {
         agent_id: &str,
         generation: u64,
     ) -> Result<(), NativeBrokerError> {
-        let _gate = self.lock_owner_for_stop(agent_id, Some(generation)).await?;
+        let _gate = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.lock_owner_for_stop(agent_id, Some(generation)),
+        )
+        .await
+        .map_err(|_| {
+            error(
+                NativeDeliveryErrorCode::TransportUnavailable,
+                "Codex owner shutdown is still pending; replacement blocked",
+                false,
+            )
+        })??;
         self.stop_registered_owner(agent_id, Some(generation)).await
     }
 
@@ -338,25 +505,23 @@ impl NativeDeliveryBroker {
         first_error.map_or(Ok(()), Err)
     }
 
-    async fn create_shared_codex(
-        self: &Arc<Self>,
-        spec: NativeSessionSpec,
-    ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
-        self.create_shared_codex_with_context(spec, None, None)
-            .await
-    }
-
     async fn create_shared_codex_with_context(
         self: &Arc<Self>,
         spec: NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
+        queued: Option<QueuedCodexStart>,
     ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
         // Capture disposal revisions before the first await or detached spawn.
         let request = self
             .codex_creations
             .register(&spec.target_agent_id, spec.generation)
-            .map_err(CodexSharedError::unsupported)?;
+            .map_err(|rejection| match rejection {
+                CodexCreationRejection::Stopping if queued.is_some() => {
+                    CodexSharedError::startup_interrupted("cancelled_before_submit")
+                }
+                rejection => CodexSharedError::unsupported(rejection.message()),
+            })?;
         // Initialization owns cleanup independently of the caller. Caller exit
         // or generation disposal signals cancellation; the gate remains held
         // until the same registered child has actually exited.
@@ -370,6 +535,7 @@ impl NativeDeliveryBroker {
                     spec,
                     codex_launch_context,
                     recovery_heartbeat.as_deref(),
+                    queued,
                     reply.closed(),
                     request,
                 )
@@ -389,6 +555,7 @@ impl NativeDeliveryBroker {
         spec: NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
+        queued: Option<QueuedCodexStart>,
         cancelled: impl std::future::Future<Output = ()>,
         request: CodexCreationRequest,
     ) -> Result<(Arc<CodexSharedOwner>, bool), CodexSharedError> {
@@ -406,6 +573,7 @@ impl NativeDeliveryBroker {
                 barrier.release.notified().await;
             }
         }
+        let queued_deadline = queued.as_ref().map(|queued| queued.deadline);
         let cancelled = async {
             tokio::select! {
                 _ = cancelled => {},
@@ -416,20 +584,26 @@ impl NativeDeliveryBroker {
         let gate = self.owner_gate(&spec.target_agent_id).await;
         let _gate = tokio::select! {
             biased;
-            _ = &mut cancelled => return Err(CodexSharedError::unsupported("owner preparation caller ended or generation disposed")),
+            _ = &mut cancelled => return Err(owner_creation_cancelled(queued.is_some(), "owner preparation caller ended or generation disposed")),
+            _ = wait_for_queued_deadline(queued_deadline) => return Err(CodexSharedError::startup_interrupted("deadline_expired")),
             guard = gate.lock_owned() => guard,
         };
         let mut sessions = self.sessions.lock().await;
         if request.is_cancelled() {
-            return Err(CodexSharedError::unsupported(
+            return Err(owner_creation_cancelled(
+                queued.is_some(),
                 "owner creation cancelled by disposal",
             ));
+        }
+        if let Some(queued) = &queued {
+            queued.check(self, &spec)?;
         }
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(CodexSharedError::unsupported(
+            return Err(owner_creation_cancelled(
+                queued.is_some(),
                 "native broker is shutting down; no owner started",
             ));
         }
@@ -498,6 +672,7 @@ impl NativeDeliveryBroker {
                 &spec,
                 codex_launch_context,
                 recovery_heartbeat,
+                queued_deadline,
                 cancellation,
             )
             .await
@@ -514,53 +689,85 @@ impl NativeDeliveryBroker {
             }
         };
         let ready = spec.config.is_off;
-        let capabilities = if ready {
+        let ready_capabilities = if ready {
             NativeProviderProtocol::CodexAppServer.capabilities(&owner.observed_version)
         } else {
-            capabilities
+            capabilities.clone()
         };
-        let binding = NativeSessionBinding {
-            target_agent_id: spec.target_agent_id.clone(),
-            generation: spec.generation,
-            provider: "codex".into(),
-            transport: "codex_app_server_ws".into(),
-            provider_session_id: if ready {
-                Some(owner.client.receipt("owner_ready")?.provider_session_id)
-            } else {
-                None
-            },
-            capabilities: capabilities.clone(),
-            observed_at: now(),
+        let mut sessions = self.sessions.lock().await;
+        let publication = {
+            let _mutation = self.mutation_lock.lock().await;
+            // The synchronous watch borrow orders this short commit against
+            // generation disposal. No readiness is visible before it wins.
+            let revision = request.revision.borrow();
+            (|| {
+                if *revision != request.observed_revision
+                    || self
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(owner_creation_cancelled(
+                        queued.is_some(),
+                        "owner creation cancelled by disposal",
+                    ));
+                }
+                if let Some(queued) = &queued {
+                    if !Arc::ptr_eq(&queued.local.request.revision, &request.revision) {
+                        return Err(CodexSharedError::unsupported(
+                            "Codex startup revision changed before publication",
+                        ));
+                    }
+                    queued.check_at_revision(self, &spec, *revision)?;
+                    owner
+                        .client
+                        .fence_background_input(&queued.local, queued.deadline)?;
+                }
+                let binding = NativeSessionBinding {
+                    target_agent_id: spec.target_agent_id.clone(),
+                    generation: spec.generation,
+                    provider: "codex".into(),
+                    transport: "codex_app_server_ws".into(),
+                    provider_session_id: if ready {
+                        Some(owner.client.receipt("owner_ready")?.provider_session_id)
+                    } else {
+                        None
+                    },
+                    capabilities: ready_capabilities.clone(),
+                    observed_at: now(),
+                };
+                wardian_core::db::upsert_native_session_binding(&binding).map_err(|_| {
+                    CodexSharedError::unsupported("cannot persist native owner binding")
+                })
+            })()
         };
-        let (tx, _rx) = mpsc::channel(1);
-        self.sessions.lock().await.insert(
-            spec.target_agent_id.clone(),
-            NativeSessionHandle {
-                generation: spec.generation,
-                provider: "codex".into(),
-                capabilities,
-                tx,
-                shared_codex: Some(owner.clone()),
-                codex_tui_runtime_generation: None,
-                stopped: None,
-            },
-        );
-        if request.is_cancelled() {
-            // Keep the registered owner reachable if shutdown fails. A cancelled
-            // creation cannot publish success or abandon an unjoined child.
-            owner.shutdown().await?;
-            self.sessions.lock().await.remove(&spec.target_agent_id);
-            return Err(CodexSharedError::unsupported(
-                "owner creation cancelled by disposal",
-            ));
+        // A refused queued owner remains private to this worker. Keep the
+        // starting slot visible to Stop, without publishing its bound client.
+        if publication.is_ok() || queued.is_none() {
+            let (tx, _rx) = mpsc::channel(1);
+            sessions.insert(
+                spec.target_agent_id.clone(),
+                NativeSessionHandle {
+                    generation: spec.generation,
+                    provider: "codex".into(),
+                    capabilities: if publication.is_ok() {
+                        ready_capabilities
+                    } else {
+                        capabilities
+                    },
+                    tx,
+                    shared_codex: Some(owner.clone()),
+                    codex_tui_runtime_generation: None,
+                    stopped: None,
+                },
+            );
         }
-        if wardian_core::db::upsert_native_session_binding(&binding).is_err() {
-            // Even a persistence failure retains the owner slot until exit.
-            owner.shutdown().await?;
+        drop(sessions);
+        if let Err(error) = publication {
+            // Retain the exact owner for a Stop retry if shutdown is unconfirmed.
+            let error = retire_rejected_owner(error, queued.is_some(), || owner.shutdown()).await?;
+            starting_stopped.send_replace(true);
             self.sessions.lock().await.remove(&spec.target_agent_id);
-            return Err(CodexSharedError::unsupported(
-                "cannot persist native owner binding",
-            ));
+            return Err(error);
         }
         Ok((owner, true))
     }
@@ -573,7 +780,7 @@ impl NativeDeliveryBroker {
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
     ) -> Result<CodexTuiAttachment, CodexSharedError> {
         Ok(self
-            .create_shared_codex_with_context(spec, codex_launch_context, recovery_heartbeat)
+            .create_shared_codex_with_context(spec, codex_launch_context, recovery_heartbeat, None)
             .await?
             .attachment
             .clone())
@@ -874,31 +1081,77 @@ impl NativeDeliveryBroker {
     /// drains bounded claimed Message/Reply pages with codex_push, admits the task
     /// once, and joins dispose_codex_generation on every outcome before releasing
     /// its lease. Information alone never calls this launch seam.
-    pub async fn prepare_codex_background(
+    pub(crate) async fn prepare_codex_background(
         self: &Arc<Self>,
         spec: NativeSessionSpec,
         lease_owner: &wardian_core::conversation_lease::ConversationLeaseOwner,
         state: &crate::state::AppState,
+        queued_deadline: tokio::time::Instant,
+        delivery_id: Option<&str>,
+        local: Arc<CodexBackgroundStart>,
     ) -> Result<CodexSharedReceipt, CodexSharedError> {
         validate_background_lease(&spec, lease_owner)?;
+        if local.generation != spec.generation || &local.owner != lease_owner {
+            return Err(CodexSharedError::unsupported(
+                "Codex background acquisition changed before launch",
+            ));
+        }
         let starts_fresh = crate::manager::codex_shared::background_starts_fresh(&spec.config);
         let mut launch_spec = spec.clone();
         if starts_fresh {
             launch_spec.config.resume_session = None;
         }
-        let owner = self.create_shared_codex(launch_spec).await?;
+        let queued = QueuedCodexStart {
+            deadline: queued_deadline,
+            delivery_id: delivery_id.map(str::to_owned),
+            local,
+        };
+        queued.check(self, &spec)?;
+        let owner = self
+            .create_shared_codex_with_context(launch_spec, None, None, Some(queued.clone()))
+            .await?;
         let receipt = owner.client.receipt("owner_ready")?;
         // Recheck the acquisition after potentially long initialization, before
         // publishing current identity or accepting any task/provider context.
         validate_background_lease(&spec, lease_owner)?;
+        queued.check(self, &spec)?;
+        let check_spec = spec.clone();
+        let lease_owner = lease_owner.clone();
+        let broker = self.clone();
+        let check_id = receipt.provider_session_id.clone();
+        let publication = queued.local.publication.clone();
         crate::manager::codex_shared::publish_background_identity(
             state,
             &spec,
             &receipt.provider_session_id,
             starts_fresh,
+            Some(publication),
+            move || {
+                queued
+                    .check(&broker, &check_spec)
+                    .map_err(|error| error.message)?;
+                validate_background_lease(&check_spec, &lease_owner)
+                    .map_err(|error| error.message)?;
+                if owner
+                    .client
+                    .receipt("owner_ready")
+                    .map_err(|error| error.message)?
+                    .provider_session_id
+                    != check_id
+                {
+                    return Err("Codex owner identity changed before publication".into());
+                }
+                Ok(())
+            },
         )
         .await
-        .map_err(CodexSharedError::unsupported)?;
+        .map_err(|error| match error.as_str() {
+            "deadline_expired" => CodexSharedError::startup_interrupted("deadline_expired"),
+            "cancelled_before_submit" => {
+                CodexSharedError::startup_interrupted("cancelled_before_submit")
+            }
+            _ => CodexSharedError::unsupported(error),
+        })?;
         Ok(receipt)
     }
 
@@ -990,16 +1243,32 @@ impl NativeDeliveryBroker {
         client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
     ) -> Result<CodexSharedReceipt, NativeBrokerError> {
         let id = &record.envelope.interaction_id;
-        self.advance(
-            id,
-            NativeDeliveryPhase::Dispatching,
-            NativeEvidenceSource::Caller,
-            None,
-            None,
-            None,
-            "shared_dispatching",
-        )
-        .await?;
+        {
+            let _mutation = self.mutation_lock.lock().await;
+            let current = self.get(id)?;
+            if current.phase != NativeDeliveryPhase::Queued || current.envelope != record.envelope {
+                return Err(error(
+                    NativeDeliveryErrorCode::InvalidTransition,
+                    "Codex input is no longer queued for this owner",
+                    false,
+                ));
+            }
+            if deadline_has_passed(current.envelope.deadline_at.as_deref()) {
+                return Err(error(
+                    NativeDeliveryErrorCode::DeadlineExpired,
+                    "Codex input deadline has elapsed",
+                    false,
+                ));
+            }
+            self.advance_record(
+                current,
+                NativeDeliveryPhase::Dispatching,
+                NativeEvidenceSource::Caller,
+                (None, None),
+                None,
+                "shared_dispatching",
+            )?;
+        }
         // NativeMessageEnvelope is ordinary input, including legacy agent-origin
         // messages. Canonical v2 tasks use codex_followup/run_codex_background.
         // Keep envelope identity in broker evidence, not a peer tool-output frame.
@@ -1008,6 +1277,7 @@ impl NativeDeliveryBroker {
                 &record.envelope.message_id,
                 &record.envelope.body,
                 client_send_authority,
+                record.envelope.deadline_at.as_deref(),
             )
             .await
         {
@@ -1016,6 +1286,10 @@ impl NativeDeliveryBroker {
                 let failure = shared_error(failure);
                 let phase = if failure.provider_boundary_crossed {
                     NativeDeliveryPhase::SubmittedUnconfirmed
+                } else if failure.code == NativeDeliveryErrorCode::DeadlineExpired {
+                    NativeDeliveryPhase::Expired
+                } else if failure.code == NativeDeliveryErrorCode::CancelledBeforeSubmit {
+                    NativeDeliveryPhase::Cancelled
                 } else {
                     NativeDeliveryPhase::FailedBeforeSubmit
                 };
@@ -1118,6 +1392,43 @@ impl NativeDeliveryBroker {
     }
 }
 
+fn owner_creation_cancelled(queued: bool, message: &'static str) -> CodexSharedError {
+    if queued {
+        CodexSharedError::startup_interrupted("cancelled_before_submit")
+    } else {
+        CodexSharedError::unsupported(message)
+    }
+}
+
+/// Once queued startup is refused, a cleanup error cannot change the delivery
+/// outcome or authorize replacement. Retain the slot through the exact join.
+async fn retire_rejected_owner<F>(
+    refusal: CodexSharedError,
+    queued: bool,
+    mut shutdown: impl FnMut() -> F,
+) -> Result<CodexSharedError, CodexSharedError>
+where
+    F: std::future::Future<Output = Result<(), CodexSharedError>>,
+{
+    while let Err(error) = shutdown().await {
+        if !queued {
+            return Err(error);
+        }
+        crate::manager::log_debug(&format!(
+            "[WARDIAN] Codex owner publication cleanup pending: {error}"
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(refusal)
+}
+
+async fn wait_for_queued_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 fn validate_background_lease(
     spec: &NativeSessionSpec,
     lease_owner: &wardian_core::conversation_lease::ConversationLeaseOwner,
@@ -1144,6 +1455,10 @@ pub(crate) fn shared_error(failure: CodexSharedError) -> NativeBrokerError {
     error(
         if failure.provider_boundary_crossed {
             NativeDeliveryErrorCode::SubmittedUnconfirmed
+        } else if failure.code == "deadline_expired" {
+            NativeDeliveryErrorCode::DeadlineExpired
+        } else if failure.code == "cancelled_before_submit" {
+            NativeDeliveryErrorCode::CancelledBeforeSubmit
         } else if matches!(
             failure.code.as_str(),
             "stale_turn_rejected" | "task_activity_deferred"
@@ -1632,6 +1947,7 @@ mod tests {
                                 ..Default::default()
                             },
                         },
+                        None,
                         None,
                         None,
                         std::future::pending(),

@@ -111,6 +111,7 @@ async fn delayed_child_exit_before_socket_is_a_pre_bind_failure() {
     let observing = super::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + Duration::from_secs(5),
+        None,
         std::future::pending(),
         || super::observe_child_liveness(&mut child),
         |_| false,
@@ -334,7 +335,7 @@ async fn unsupported_reviewer_is_rejected_before_owner_home_preparation() {
         workspace: fixture.workspace.clone(),
         config,
     };
-    let error = super::CodexSharedOwner::start(&spec, None, None, std::future::pending())
+    let error = super::CodexSharedOwner::start(&spec, None, None, None, std::future::pending())
         .await
         .unwrap_err();
     assert_eq!(error.code, "unsupported");

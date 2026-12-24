@@ -294,6 +294,7 @@ pub enum NativeEvidenceSource {
 pub enum NativeDeliveryErrorCode {
     IdempotencyConflict,
     DeadlineExpired,
+    CancelledBeforeSubmit,
     StaleGeneration,
     UnsupportedProvider,
     UnsupportedOperation,

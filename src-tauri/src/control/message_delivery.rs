@@ -378,6 +378,11 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                 )
                 .await
                 {
+                    HeadlessMessageDelivery::Queued(detail) => {
+                        delivered += 1;
+                        retry_safe = false;
+                        delivery.push(*detail);
+                    }
                     HeadlessMessageDelivery::Completed(mut detail) => {
                         if client_send_authority.is_some()
                             && detail.delivery_state != "provider_applied"

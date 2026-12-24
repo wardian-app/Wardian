@@ -12,6 +12,7 @@ async fn socket_wait_stays_pending_until_the_path_appears() {
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + Duration::from_secs(60),
+        None,
         std::future::pending(),
         || {
             checks.set(checks.get() + 1);
@@ -56,6 +57,7 @@ async fn socket_wait_checks_child_exit_before_accepting_a_present_path() {
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + Duration::from_secs(60),
+        None,
         std::future::pending(),
         || {
             if alive.get() {
@@ -100,6 +102,7 @@ async fn socket_wait_timeout_records_elapsed_and_bounded_diagnostic() {
     let diagnostic = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now(),
+        None,
         std::future::pending(),
         || {
             checks.set(checks.get() + 1);
@@ -144,6 +147,7 @@ async fn observed_backfill_can_cross_the_ordinary_deadline_with_a_hard_limit() {
         owner::observe_socket_wait(
             &socket,
             deadline,
+            None,
             std::future::pending(),
             || owner::ChildLiveness::Alive,
             |_| true,
@@ -157,6 +161,7 @@ async fn observed_backfill_can_cross_the_ordinary_deadline_with_a_hard_limit() {
     let expired = owner::observe_socket_wait(
         &socket,
         cutoff,
+        None,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |_| true,
@@ -164,6 +169,125 @@ async fn observed_backfill_can_cross_the_ordinary_deadline_with_a_hard_limit() {
     .await;
     assert_eq!(expired.outcome, owner::SocketWaitOutcome::TimedOut);
     assert!(tokio::time::Instant::now() >= cutoff + Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_cold_bind_at_198503_ms_uses_the_original_deadline_despite_slow_polls() {
+    use owner::SocketWaitOutcome::{Cancelled, Ready, TimedOut};
+    use std::future::Future;
+    use std::task::Poll;
+
+    let directory = tempfile::tempdir().unwrap();
+    for expected in [Ready, Cancelled, TimedOut] {
+        let socket = directory.path().join(format!("{expected:?}.sock"));
+        #[cfg(windows)]
+        let (mut child, job) = {
+            let mut command = crate::utils::process::new_silent_command("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 120",
+            ]);
+            crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
+                &mut command,
+                || Ok(()),
+            )
+            .unwrap()
+        };
+        let start = tokio::time::Instant::now();
+        let bind = Duration::from_millis(198_503);
+        let deadline = start
+            + if expected == TimedOut {
+                bind
+            } else {
+                Duration::from_secs(300)
+            };
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let outcome = {
+            let waiting = owner::observe_socket_wait(
+                &socket,
+                start + STARTUP_TIMEOUT,
+                Some(deadline),
+                async {
+                    let _ = cancelled.await;
+                },
+                || {
+                    #[cfg(windows)]
+                    if child.try_wait().unwrap().is_some() {
+                        return owner::ChildLiveness::Exited;
+                    }
+                    owner::ChildLiveness::Alive
+                },
+                |sampled_at| sampled_at - start < Duration::from_millis(125_553),
+            );
+            tokio::pin!(waiting);
+            let mut previous = Duration::ZERO;
+            for milliseconds in [120_515, 125_553, 180_001] {
+                let next = Duration::from_millis(milliseconds);
+                tokio::time::advance(next - previous).await;
+                assert!(
+                    std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                previous = next;
+            }
+            tokio::time::advance(bind - previous).await;
+            std::fs::write(&socket, b"synthetic bind barrier").unwrap();
+            if expected == Cancelled {
+                cancel.send(()).unwrap();
+            }
+            waiting.await.outcome
+        };
+        assert_eq!(outcome, expected);
+        #[cfg(windows)]
+        {
+            tokio::time::resume();
+            job.stop_and_join_tokio(&mut child).await.unwrap();
+            assert_eq!(json!(job.startup_accounting())["active_processes"], 0);
+            tokio::time::pause();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn queued_child_exit_keeps_its_failure_when_job_closure_follows_expiry() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("control.sock");
+    let mut command = crate::utils::process::new_silent_command("cmd.exe");
+    command.args(["/D", "/C", "exit 7"]);
+    let (mut child, job) = crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
+        &mut command,
+        || Ok(()),
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let observed = owner::observe_socket_wait(
+        &socket,
+        tokio::time::Instant::now() + STARTUP_TIMEOUT,
+        Some(deadline),
+        std::future::pending(),
+        || {
+            if child.try_wait().unwrap().is_some() {
+                owner::ChildLiveness::Exited
+            } else {
+                owner::ChildLiveness::Alive
+            }
+        },
+        |_| false,
+    )
+    .await;
+    assert_eq!(observed.outcome, owner::SocketWaitOutcome::ChildExited);
+    assert!(tokio::time::Instant::now() < deadline);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    job.stop_and_join_tokio(&mut child).await.unwrap();
+    assert_eq!(json!(job.startup_accounting())["active_processes"], 0);
+    let failure = observed.outcome.into_result().unwrap_err();
+    assert_eq!(failure.message, "captured Codex daemon is no longer alive");
 }
 
 #[tokio::test(start_paused = true)]
@@ -175,6 +299,7 @@ async fn loss_of_backfill_progress_ends_grace_before_the_hard_limit() {
     let expired = owner::observe_socket_wait(
         &socket,
         deadline,
+        None,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |now| now < loss,
@@ -195,6 +320,7 @@ async fn socket_first_seen_after_ordinary_deadline_requires_grace() {
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + STARTUP_TIMEOUT,
+        None,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |_| false,
@@ -222,6 +348,7 @@ async fn socket_present_after_hard_limit_is_rejected_even_if_wait_was_not_polled
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + STARTUP_TIMEOUT,
+        None,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |_| true,
@@ -268,6 +395,7 @@ async fn cancellation_and_child_exit_preempt_socket_readiness_during_grace() {
                 owner::observe_socket_wait(
                     &socket,
                     deadline,
+                    None,
                     async {
                         let _ = cancelled.await;
                     },
@@ -303,6 +431,7 @@ async fn socket_wait_yields_to_caller_cancellation_without_advancing_startup() {
             let diagnostic = owner::observe_socket_wait(
                 &socket,
                 tokio::time::Instant::now() + Duration::from_secs(60),
+                None,
                 async {
                     let _ = cancelled.await;
                 },

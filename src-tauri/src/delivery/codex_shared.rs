@@ -51,7 +51,10 @@ pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
 enum RequestAuthority<'a> {
-    Client(&'a crate::remote::client_messages::ClientSendAuthority),
+    NativeInput {
+        client: Option<&'a crate::remote::client_messages::ClientSendAuthority>,
+        deadline_at: Option<&'a str>,
+    },
     Recovery {
         lease: RecoveryRequestLease<'a>,
         native_id: &'a str,
@@ -69,6 +72,16 @@ pub struct CodexSharedError {
 impl std::fmt::Display for CodexSharedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl CodexSharedError {
+    pub(super) fn startup_interrupted(code: &'static str) -> Self {
+        Self {
+            code: code.into(),
+            message: code.into(),
+            provider_boundary_crossed: false,
+        }
     }
 }
 
@@ -395,6 +408,7 @@ pub struct CodexSharedClient {
     agent_id: String,
     generation: u64,
     writer: Mutex<Option<SocketWriter>>,
+    background_input: std::sync::OnceLock<BackgroundWriteFence>,
     recovery_reads: Arc<RecoveryReadGate>,
     pending: Arc<StdMutex<HashMap<String, PendingReply>>>,
     observation: watch::Sender<Observation>,
@@ -404,6 +418,11 @@ pub struct CodexSharedClient {
     initial_activity_sequence: Arc<AtomicU64>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
     proxy: Option<proxy::OwnedProxy>,
+}
+
+struct BackgroundWriteFence {
+    owner: std::sync::Weak<crate::delivery::native_broker::CodexBackgroundStart>,
+    deadline: tokio::time::Instant,
 }
 
 impl std::fmt::Debug for CodexSharedClient {
@@ -416,6 +435,47 @@ impl std::fmt::Debug for CodexSharedClient {
 }
 
 impl CodexSharedClient {
+    pub(crate) fn fence_background_input(
+        &self,
+        start: &Arc<crate::delivery::native_broker::CodexBackgroundStart>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), CodexSharedError> {
+        self.background_input
+            .set(BackgroundWriteFence {
+                owner: Arc::downgrade(start),
+                deadline,
+            })
+            .map_err(|_| {
+                CodexSharedError::unsupported("Codex background input already has an owner")
+            })
+    }
+
+    async fn background_input_permit(
+        &self,
+        method: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, CodexSharedError> {
+        let Some(fence) = self
+            .background_input
+            .get()
+            .filter(|_| matches!(method, "turn/start" | "turn/steer" | "thread/inject_items"))
+        else {
+            return Ok(None);
+        };
+        let owner = fence
+            .owner
+            .upgrade()
+            .ok_or_else(|| CodexSharedError::unsupported("Codex background input owner ended"))?;
+        let permit = owner.publication.clone().lock_owned().await;
+        if owner.is_cancelled() {
+            return Err(CodexSharedError::startup_interrupted(
+                "cancelled_before_submit",
+            ));
+        }
+        if tokio::time::Instant::now() >= fence.deadline {
+            return Err(CodexSharedError::startup_interrupted("deadline_expired"));
+        }
+        Ok(Some(permit))
+    }
     pub(super) fn identity(&self) -> (&str, u64) {
         (&self.agent_id, self.generation)
     }
@@ -568,6 +628,7 @@ impl CodexSharedClient {
             agent_id,
             generation,
             writer: Mutex::new(Some(Box::new(writer))),
+            background_input: std::sync::OnceLock::new(),
             recovery_reads,
             pending,
             observation,
@@ -955,15 +1016,32 @@ impl CodexSharedClient {
                 });
             }
             let _authority_permit = match authority {
-                Some(RequestAuthority::Client(authority)) => {
-                    Some(authority.acquire().await.map_err(|code| CodexSharedError {
-                        code: code.to_string(),
-                        message: code.to_string(),
-                        provider_boundary_crossed: false,
-                    })?)
-                }
+                Some(RequestAuthority::NativeInput {
+                    client: Some(authority),
+                    ..
+                }) => Some(authority.acquire().await.map_err(|code| CodexSharedError {
+                    code: code.to_string(),
+                    message: code.to_string(),
+                    provider_boundary_crossed: false,
+                })?),
                 _ => None,
             };
+            let _background_input = self.background_input_permit(method).await?;
+            if let Some(RequestAuthority::NativeInput {
+                deadline_at: Some(deadline),
+                ..
+            }) = authority
+            {
+                if chrono::DateTime::parse_from_rfc3339(deadline)
+                    .map_or(true, |deadline| chrono::Utc::now() >= deadline)
+                {
+                    return Err(CodexSharedError {
+                        code: "deadline_expired".into(),
+                        message: "deadline_expired".into(),
+                        provider_boundary_crossed: false,
+                    });
+                }
+            }
             self.observation.send_modify(|state| {
                 state.task_receipts.issue(&id, method, &payload["params"]);
             });
@@ -1115,6 +1193,7 @@ impl CodexSharedClient {
         message_id: &str,
         body: &str,
         client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+        deadline_at: Option<&str>,
     ) -> Result<CodexSharedReceipt, CodexSharedError> {
         let mut receipt = self.receipt("provider_accepted")?;
         let result = self
@@ -1126,10 +1205,21 @@ impl CodexSharedClient {
                 Some(Duration::from_secs(30)),
                 None,
                 None,
-                client_send_authority.map(RequestAuthority::Client),
+                Some(RequestAuthority::NativeInput {
+                    client: client_send_authority,
+                    deadline_at,
+                }),
             )
             .await?;
-        receipt.provider_turn_id = result["turn"]["id"].as_str().map(str::to_owned);
+        let turn_id = result["turn"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                CodexSharedError::uncertain(
+                    "Codex returned no correlated turn identity; not replayed",
+                )
+            })?;
+        receipt.provider_turn_id = Some(turn_id.to_owned());
         receipt.message_id = Some(message_id.to_owned());
         Ok(receipt)
     }
@@ -1272,6 +1362,13 @@ fn validate_endpoint(endpoint: &str) -> Result<(), CodexSharedError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl CodexSharedClient {
+    pub(super) async fn hold_test_writer(&self) -> impl Sized + '_ {
+        self.writer.lock().await
+    }
 }
 
 #[cfg(test)]

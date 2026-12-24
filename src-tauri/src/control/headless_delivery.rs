@@ -161,10 +161,27 @@ pub(super) async fn deliver_headless_message(
     } else {
         None
     };
-    drop(lifecycle_guard);
-
     if let Some(generation) = codex_generation {
-        return codex_background::deliver(
+        let local = match state.native_delivery.register_queued_codex_delivery(
+            &current_info.uuid,
+            generation,
+            lease_guard.owner(),
+        ) {
+            Ok(local) => local,
+            Err(error) => {
+                return HeadlessMessageDelivery::Completed(Box::new(
+                    native_delivery_failure_detail(
+                        &current_info,
+                        interaction_id,
+                        input_mode,
+                        queue_policy,
+                        &error,
+                    ),
+                ))
+            }
+        };
+        drop(lifecycle_guard);
+        return codex_background::admit(
             state,
             HeadlessMessageDeliveryRequest {
                 app,
@@ -181,10 +198,12 @@ pub(super) async fn deliver_headless_message(
                 client_send_authority,
             },
             lease_guard,
-            generation,
+            local,
+            _headless_execution,
         )
         .await;
     }
+    drop(lifecycle_guard);
 
     let result = crate::delivery::headless_process::run_headless_process_prompt_with_authority(
         state,
