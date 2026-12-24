@@ -4255,6 +4255,12 @@ mod tests {
     use super::*;
 
     impl NativeDeliveryBroker {
+        pub(crate) fn refuse_codex_owner_start_for_test(&self) {
+            self.codex_creation_test
+                .reject_start
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
         pub async fn dispatch(
             self: &Arc<Self>,
             spec: NativeSessionSpec,
