@@ -1119,6 +1119,58 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
+/// Capture only (PID, parent PID) pairs from one complete Windows snapshot.
+/// A missing PID is not proof of exit. Callers must independently check
+/// process identity and closure before releasing ownership.
+#[cfg(windows)]
+pub(crate) fn complete_process_topology() -> Option<Vec<(u32, u32)>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::tlhelp32::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: the process snapshot takes no pointers. On success the handle
+    // is uniquely owned and closed even if either walk fails.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    // SAFETY: PROCESSENTRY32W is plain integer data. Initialize its size
+    // before the first call and keep the buffer and snapshot alive throughout.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut read: unsafe extern "system" fn(_, _) -> _ = Process32FirstW;
+    collect_process_topology(move || {
+        let ok = unsafe { read(snapshot.as_raw_handle().cast(), &mut entry) };
+        if ok == 0 {
+            // Read immediately, before any other Windows call.
+            return Err(unsafe { GetLastError() });
+        }
+        read = Process32NextW;
+        Ok((entry.th32ProcessID, entry.th32ParentProcessID))
+    })
+}
+
+/// Only normal exhaustion after a successful first row completes a snapshot.
+#[cfg(windows)]
+pub(crate) fn collect_process_topology(
+    mut next: impl FnMut() -> Result<(u32, u32), u32>,
+) -> Option<Vec<(u32, u32)>> {
+    use winapi::shared::winerror::ERROR_NO_MORE_FILES;
+    let mut rows = Vec::new();
+    loop {
+        match next() {
+            Ok(row) => rows.push(row),
+            Err(ERROR_NO_MORE_FILES) if !rows.is_empty() => return Some(rows),
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Returns true only when the operating system positively reports that a
 /// process ID has no process. Access-denied and other query failures remain
 /// unknown so callers never reclaim ownership on an ambiguous result.
