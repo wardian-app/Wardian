@@ -129,6 +129,14 @@ advances to that date and keeps its last run status. Skipped occurrences do not
 count as runs or change the saved run time; use **Run now** to launch a retained
 schedule with its saved input and assignments.
 
+If Wardian had already recorded a due occurrence before stopping, it keeps
+that occurrence's input, assignments, and run identity. Restart can prepare
+that run or show its interruption in history. A run that may have started
+keeps its recorded outcome and is never started again automatically. When
+scheduled runs overlap, the schedule shows the latest occurrence's status.
+Pausing or removing a schedule cancels recorded occurrences that are still
+waiting to launch.
+
 Agent selection also scopes this view. With no agents selected, Monitor and the
 left automation rail show all automation activity. With one or more agents
 selected in the roster or an agent surface, they show schedules, listeners, and

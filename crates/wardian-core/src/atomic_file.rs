@@ -45,6 +45,118 @@ pub(crate) fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -
     write_bytes_atomic_durable(path, &bytes)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+    create_dir_all_with_parent_sync(path, &mut |parent| {
+        fs::File::open(parent)?.durable_sync_all()
+    })
+}
+
+#[cfg(not(windows))]
+fn create_dir_all_with_parent_sync(
+    path: &Path,
+    sync_parent: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if path == Path::new(".") || path.parent().is_none() {
+        return if fs::metadata(path)?.is_dir() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "expected a directory",
+            ))
+        };
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    create_dir_all_with_parent_sync(parent, sync_parent)?;
+    if !path.is_dir() {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // An existing entry may have been created by a different caller or left by
+    // an earlier sync failure. Retry the link flush before writing beneath it.
+    sync_parent(parent)
+}
+
+#[cfg(windows)]
+pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "expected a directory",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = path
+        .parent()
+        .map(|parent| {
+            if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            }
+        })
+        .ok_or_else(|| io::Error::other("no parent for durable directory"))?;
+    create_dir_all_durable(parent)?;
+    // Publish the empty directory with the same write-through move used
+    // for other atomic state. mkdir alone does not publish its entry durably.
+    let staged = parent.join(format!(".directory-{}.tmp", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&staged)?;
+    match replace_staged_atomic_durable(&staged, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let competing_directory = staged.is_dir() && path.is_dir();
+            let _ = fs::remove_dir(staged);
+            if competing_directory {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn an_existing_directory_retries_a_failed_parent_sync_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("logs");
+    let receipts = parent.join("listener-deliveries");
+    let mut fail_parent = |path: &Path| {
+        if path == parent {
+            assert!(receipts.is_dir(), "failure cut follows creation");
+            Err(io::Error::other("synthetic parent sync failure"))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(create_dir_all_with_parent_sync(&receipts, &mut fail_parent).is_err());
+    assert!(receipts.is_dir());
+
+    let receipt = receipts.join("accepted.json");
+    let result = create_dir_all_with_parent_sync(&receipts, &mut fail_parent)
+        .and_then(|()| write_json_atomic(&receipt, &true));
+    assert!(result.is_err());
+    assert!(
+        !receipt.exists(),
+        "an existing directory is not proof of a durable link"
+    );
+
+    create_dir_all_durable(&receipts).unwrap();
+    write_json_atomic(&receipt, &true).unwrap();
+    assert!(receipt.exists());
+}
+
 pub(crate) fn tmp_path_for(path: &Path) -> PathBuf {
     let file_name = path
         .file_name()
