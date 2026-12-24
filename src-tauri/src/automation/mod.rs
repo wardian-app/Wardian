@@ -381,14 +381,21 @@ impl LiveStepExecutor {
             crate::control::registered_agent_admission(&app.state(), &agent.session_id)
                 .await
                 .map_err(StepError::new)?
-        } else if agent.is_input_ready {
-            AgentAdmission::Ready
-        } else if agent.is_live {
-            AgentAdmission::Busy
-        } else if agent.config.as_ref().is_none_or(|config| config.is_off) {
-            AgentAdmission::Dormant
         } else {
-            AgentAdmission::NotReady
+            let config = agent.config.as_ref().ok_or_else(|| {
+                StepError::new(format!(
+                    "automation role {role} has no registration settings for agent {agent_id}"
+                ))
+            })?;
+            if agent.is_input_ready {
+                AgentAdmission::Ready
+            } else if agent.is_live {
+                AgentAdmission::Busy
+            } else if config.is_off {
+                AgentAdmission::Dormant
+            } else {
+                AgentAdmission::NotReady
+            }
         };
         let route = resolve::choose_agent_route(conversation, busy_policy, admission);
 
@@ -1289,7 +1296,7 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: true,
                 is_input_ready: true,
-                config: None,
+                config: Some(gemini_binding_config(false, Some("provider-session"))),
             },
         );
 
@@ -1338,7 +1345,7 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, Some("provider-session"))),
             },
         );
 
@@ -1364,6 +1371,54 @@ mod tests {
         assert_eq!(out.0["ok"], true);
         assert_eq!(headless.calls(), vec!["plan".to_string()]);
         assert_eq!(live.calls(), Vec::<String>::new());
+    }
+
+    fn gemini_binding_config(is_off: bool, resume_session: Option<&str>) -> AgentConfig {
+        AgentConfig {
+            session_id: "agent-123".into(),
+            provider: "gemini".into(),
+            folder: "/agent-workspace".into(),
+            is_off,
+            resume_session: resume_session.map(ToOwned::to_owned),
+            ..AgentConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_agent_registration_settings_rejects_background_fallback() {
+        let _home = TestWardianHome::new_async().await;
+        let headless = Arc::new(FakeAgentRunner::new().with_response("plan", "{\"ok\":true}"));
+        let binding = AgentBinding {
+            session_id: "agent-123".into(),
+            provider: "gemini".into(),
+            cwd: PathBuf::from("/agent-workspace"),
+            resume_session: Some("provider-session".into()),
+            is_live: false,
+            is_input_ready: false,
+            config: None,
+        };
+        let exec = LiveStepExecutor::new_with_live_runner(
+            headless.clone(),
+            None,
+            PathBuf::from("/run-workspace"),
+            "codex".into(),
+            HashMap::from([("Coder".into(), binding.session_id.clone())]),
+            HashMap::from([(binding.session_id.clone(), binding)]),
+        );
+
+        let error = exec
+            .run_agent_task(AgentTaskRequest {
+                node: "plan".into(),
+                agent: "role:Coder".into(),
+                prompt: "return json".into(),
+                output_schema: None,
+            })
+            .await
+            .expect_err("a saved provider conversation requires a registration snapshot");
+
+        assert!(error.to_string().contains("no registration settings"));
+        assert!(headless.calls().is_empty());
+        assert!(wardian_core::conversation_lease::load_leases().is_empty());
     }
 
     #[tokio::test]
@@ -1624,7 +1679,7 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, Some("provider-session"))),
             },
         );
 
@@ -1676,7 +1731,7 @@ mod tests {
                 resume_session: None,
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, None)),
             },
         );
 
@@ -1720,7 +1775,7 @@ mod tests {
                 resume_session: None,
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, None)),
             },
         );
 
