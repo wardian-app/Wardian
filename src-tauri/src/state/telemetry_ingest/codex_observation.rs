@@ -37,12 +37,6 @@ mod windows {
     static PATH_LOOKUP: RwLock<()> = RwLock::new(());
     const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 
-    #[cfg(test)]
-    pub(in crate::state::telemetry_ingest) fn hold_lookup_for_test(
-    ) -> std::sync::RwLockWriteGuard<'static, ()> {
-        PATH_LOOKUP.write().unwrap()
-    }
-
     fn registry() -> MutexGuard<'static, Registry> {
         REGISTRY.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -333,10 +327,18 @@ mod windows {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[cfg(test)]
+    pub(in crate::state::telemetry_ingest) mod test_support {
+        pub(in crate::state::telemetry_ingest) fn hold_lookup_for_test(
+        ) -> std::sync::RwLockWriteGuard<'static, ()> {
+            super::PATH_LOOKUP.write().unwrap()
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
-pub(super) use windows::hold_lookup_for_test;
+pub(super) use windows::test_support::hold_lookup_for_test;
 #[cfg(windows)]
 pub(super) use windows::{
     canonicalize, open_directory, register_watcher, resumed, settled_revision, Directory,
