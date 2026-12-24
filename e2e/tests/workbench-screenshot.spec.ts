@@ -1,7 +1,8 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 
+import type { AgentTelemetry } from "../../src/types";
 import { surfacePanel, surfaceTab } from "../fixtures/workbench";
 import {
   installWorkbenchIpcMock,
@@ -17,6 +18,21 @@ function publishedChatPage(events: unknown[]) {
     unchanged: false, reset: false, progress: "ready", aliases: [], removed_ids: [],
     detail: null, bytes_read: 0, records_decoded: 0,
   };
+}
+
+const ALPHA_RUNTIME_GENERATION = 7;
+
+async function publishAlphaRuntime(page: Page, currentStatus: string) {
+  const metric: AgentTelemetry = {
+    session_id: "agent-alpha", runtime_generation: ALPHA_RUNTIME_GENERATION, current_status: currentStatus,
+    cpu_usage: 0, memory_mb: 0, uptime_seconds: 0, query_count: 0, init_timestamp: null, log_path: null,
+  };
+  await page.evaluate((runtimeMetric) => {
+    const runtime = (window as unknown as {
+      __WARDIAN_WORKBENCH_IPC_MOCK__: { emit: (event: string, payload: unknown) => void };
+    }).__WARDIAN_WORKBENCH_IPC_MOCK__;
+    runtime.emit("agent-metrics", [runtimeMetric]);
+  }, metric);
 }
 
 const agents: WorkbenchAgentFixture[] = [
@@ -197,7 +213,7 @@ test("renders chat attachment chips while hiding the provider launch screen", as
       version: 2,
     }));
   });
-  await installWorkbenchIpcMock(page, {
+  const mock = await installWorkbenchIpcMock(page, {
     agents: [{
       session_id: "agent-alpha",
       session_name: "Alpha",
@@ -216,6 +232,7 @@ test("renders chat attachment chips while hiding the provider launch screen", as
       durable_token: "chat-attachment-evidence-token-3",
     },
     responses: {
+      update_chat_draft_presence: null,
       load_agent_chat_page: publishedChatPage([
         {
           id: "codex-launch",
@@ -278,6 +295,12 @@ test("renders chat attachment chips while hiding the provider launch screen", as
   await expect(page.getByText("Codex started", { exact: true })).toBeHidden();
   await expect(page.getByTestId("terminal-fallback-row")).toHaveCount(0);
   await expect(page.getByText("Working through the requested refactor now.", { exact: true })).toBeVisible();
+  await publishAlphaRuntime(page, "Idle");
+  await expect.poll(() => mock.calls("update_chat_draft_presence")).toContainEqual(
+    expect.objectContaining({ args: expect.objectContaining({
+      sessionId: "agent-alpha", runtimeGeneration: ALPHA_RUNTIME_GENERATION, attached: true,
+    }) }),
+  );
   await page.getByRole("button", { name: "Attach files" }).click();
   await expect(page.getByText("dashboard.png", { exact: true })).toBeVisible();
   await expect(page.getByText("notes.txt", { exact: true })).toBeVisible();
@@ -407,6 +430,8 @@ test("keeps the offline agent composer send button consistent across empty, popu
       durable_token: "composer-send-button-evidence-token-5",
     },
     responses: {
+      load_agent_chat_page: publishedChatPage([]),
+      update_chat_draft_presence: null,
       list_provider_model_catalog: {
         provider: "codex",
         version: "codex-cli 0.146.0",
@@ -458,15 +483,7 @@ test("keeps the offline agent composer send button consistent across empty, popu
   await card.screenshot({ path: textPath, animations: "disabled" });
   await testInfo.attach("composer-send-text", { path: textPath, contentType: "image/png" });
 
-  await page.evaluate(() => {
-    const runtime = (window as unknown as {
-      __WARDIAN_WORKBENCH_IPC_MOCK__: { emit: (event: string, payload: unknown) => void };
-    }).__WARDIAN_WORKBENCH_IPC_MOCK__;
-    runtime.emit("agent-status-updated", {
-      session_id: "agent-alpha",
-      current_status: "Processing...",
-    });
-  });
+  await publishAlphaRuntime(page, "Processing...");
   const queueButton = page.getByRole("button", { name: "Queue message" });
   await expect(queueButton).toBeEnabled();
   await expect(queueButton).toHaveCSS("background-color", "rgb(146, 106, 9)");

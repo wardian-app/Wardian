@@ -412,6 +412,50 @@ describe("AgentChatView", () => {
     expect(invokeMock.mock.calls.every(([command]) => command === "load_agent_chat_page")).toBe(true);
   });
 
+  it("lets an Off Codex agent edit a draft and requires a claim as soon as a runtime is known", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const attach = deferred<void>();
+    invokeMock.mockImplementation((command) =>
+      command === "update_chat_draft_presence" ? attach.promise : Promise.resolve([]));
+    const agent: AgentConfig = {
+      session_id: "agent-1", session_name: "Alpha", agent_class: "Coder",
+      folder: "/workspace/alpha", provider: "codex", is_off: false,
+    };
+    const view = render(<AgentChatView sessionId="agent-1" agent={agent} status="Idle" deferModelDiscovery />);
+    try {
+      const input = screen.getByRole("textbox", { name: "Message agent" });
+      expect(input).toBeDisabled();
+      view.rerender(<AgentChatView
+        sessionId="agent-1"
+        agent={agent}
+        status="Idle"
+        deferModelDiscovery
+        telemetry={{ session_id: "agent-1", runtime_generation: null, current_status: "Off" }}
+      />);
+      expect(input).toBeEnabled();
+      fireEvent.change(input, { target: { value: "Unsubmitted draft" } });
+      expect(invokeMock.mock.calls.every(([command]) => command === "load_agent_chat_page")).toBe(true);
+
+      view.rerender(<AgentChatView
+        sessionId="agent-1"
+        agent={{ ...agent, is_off: true }}
+        status="Off"
+        deferModelDiscovery
+        telemetry={{ session_id: "agent-1", runtime_generation: 7, current_status: "Off" }}
+        />);
+      expect(input).toBeDisabled();
+      expect(input).toHaveValue("Unsubmitted draft");
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("update_chat_draft_presence",
+        expect.objectContaining({ sessionId: "agent-1", runtimeGeneration: 7, attached: true })));
+      await act(async () => { attach.resolve(); });
+      expect(input).toBeEnabled();
+      expect(input).toHaveValue("Unsubmitted draft");
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("defers history model discovery until keyboard activation and keeps normal model saves", async () => {
     const savedConfig: AgentConfig = {
       session_id: "agent-1", session_name: "Alpha", agent_class: "Coder",

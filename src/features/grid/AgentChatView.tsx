@@ -8,7 +8,7 @@ import type { Dispatch, DragEvent, KeyboardEvent, SetStateAction } from "react";
 import type { AgentChatEvent, AgentConfig, AgentModelSelectionUpdateResult, AgentTelemetry } from "../../types";
 import { ModelReadout } from "../../components/ModelReadout";
 import { observedModelDetails, observedModelFor } from "../../utils/observedModel";
-import { lifecycleHoldMessage } from "../../utils/statusUtils";
+import { lifecycleHoldMessage, normalizeAgentStatus } from "../../utils/statusUtils";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { reasoningEffortForConfig } from "../agents/configUtils";
 import { ProviderModelSelector, type ModelSelection } from "../agents/ProviderModelSelector";
@@ -136,12 +136,15 @@ export function AgentChatView({
   const setActiveDraft = onDraftChange ?? setInternalDraft;
   const draftRevision = useRef(0);
   const activeStatus = status ?? telemetry?.current_status ?? null;
+  const runtimeGeneration = telemetry?.runtime_generation;
+  const runtimeStatus = normalizeAgentStatus(telemetry?.current_status ?? activeStatus ?? undefined);
+  const isOff = runtimeStatus === "Off" || agent?.is_off === true;
   const draftPresence = useDesktopDraftPresence(
     sessionId,
-    telemetry?.runtime_generation,
+    runtimeGeneration,
     presentationVisible && !readOnly,
     activeDraft.length > 0 || attachments.length > 0 || isSubmitting,
-    (agent?.provider ?? provider) === "codex" && !agent?.is_off,
+    (agent?.provider ?? provider) === "codex" && (runtimeGeneration != null || !isOff),
   );
   const disabledReason = lifecycleHoldMessage(activeStatus) ?? (readOnly ? "Read only" : draftPresence.reason);
   const followUp = useChatFollowUp<{
