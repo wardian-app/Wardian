@@ -225,28 +225,6 @@ fn resolve_conversation_agent_target(target: &str) -> Result<String, CliError> {
 // wardian agent
 // ---------------------------------------------------------------------------
 
-fn validate_agent_output(args: &AgentArgs) -> Result<(), CliError> {
-    output::validate_options(&render_options(args))?;
-    if (args.field.is_some() || args.fields.is_some() || args.pretty || args.verbose)
-        && !matches!(
-            args.command,
-            None | Some(
-                AgentCommand::Show { .. }
-                    | AgentCommand::List { .. }
-                    | AgentCommand::Spawn { .. }
-                    | AgentCommand::Clone { .. }
-            )
-        )
-    {
-        return Err(CliError::backend(
-            ExitCode::Generic,
-            "invalid_arguments",
-            "identity output flags apply only to agent show, list, spawn, and clone",
-        ));
-    }
-    Ok(())
-}
-
 fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
     match &args.command {
         Some(AgentCommand::Show { target }) => handle_show(target.as_deref(), &args),
@@ -264,6 +242,9 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
         ),
         Some(AgentCommand::Models { provider, refresh }) => {
             agent_control::models(provider, *refresh)
+        }
+        Some(AgentCommand::RosterProof { .. }) => {
+            unreachable!("owner proof runs without local migrations")
         }
         None => handle_show(args.target.as_deref(), &args),
         Some(AgentCommand::Delete {

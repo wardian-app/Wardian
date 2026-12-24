@@ -268,6 +268,96 @@ async fn database_failure_retains_barrier_and_compensates_from_current_live_rost
     assert!(disk[1].is_off);
 }
 
+#[tokio::test]
+async fn compensated_ordinary_removal_invalidates_an_off_roster_proof() {
+    use wardian_core::{
+        agent_roster_proof::{observe, Disposition, Registration, Sources},
+        db::{self, AgentUpsert},
+    };
+
+    let _env = crate::utils::wardian_test_env_lock_async().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _home = WardianHomeGuard::install(temp.path());
+    db::init_db_at_path(&temp.path().join("state.db")).unwrap();
+    let app = tauri::test::mock_app();
+    app.manage(AppState::new());
+    let state = app.state::<AppState>();
+    let id = uuid::Uuid::new_v4().to_string();
+    let agent = make_test_agent();
+    let config = {
+        let mut config = agent.config.lock().unwrap();
+        config.session_id = id.clone();
+        config.session_name = "Fixture".into();
+        config.provider = "mock".into();
+        config.folder = temp.path().to_string_lossy().into();
+        config.is_off = true;
+        config.clone()
+    };
+    state.agents.lock().await.insert(id.clone(), agent);
+    state.agent_order.lock().await.push(id.clone());
+    crate::manager::try_save_state_snapshot_for_home(temp.path(), std::slice::from_ref(&config))
+        .unwrap();
+    db::upsert_agent(&AgentUpsert {
+        session_id: &id,
+        session_name: &config.session_name,
+        description: "",
+        agent_class: &config.agent_class,
+        provider: &config.provider,
+        workspace: Some(&config.folder),
+        project: None,
+        is_off: true,
+        created_at: None,
+    })
+    .unwrap();
+    db::get_db_conn(|db| {
+        db.execute(
+            "INSERT INTO agent_name_claims VALUES ('Fixture', 'agent', ?1, CURRENT_TIMESTAMP)",
+            [&id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let read = || {
+        let live = [Registration::from(&config)];
+        let saved = persisted(temp.path())
+            .iter()
+            .map(Registration::from)
+            .collect::<Vec<_>>();
+        db::get_db_conn(|db| {
+            Ok(observe(
+                db,
+                &Sources {
+                    live: &live,
+                    saved: &saved,
+                    replacement_ids: &[],
+                    hold_ids: &[],
+                    hold_native_ids: &[],
+                },
+                &[],
+            )?)
+        })
+        .unwrap()
+    };
+    let before = read();
+    assert_eq!(before.entries[0].disposition, Disposition::Current);
+    break_database();
+    let error = remove_agent(
+        id.clone(),
+        Some("Fixture"),
+        state,
+        app.handle().clone(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("Failed to delete agent state"), "{error}");
+    let after = read();
+    assert_eq!(after.entries[0].disposition, Disposition::Current);
+    assert_eq!(after.entries[0].off, Some(true));
+    assert!(after.revision > before.revision);
+    assert_ne!(after.entries[0].incarnation, before.entries[0].incarnation);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_physical_roster_write_returns_error_and_compensates_current_live_state() {
     let _env = crate::utils::wardian_test_env_lock_async().await;

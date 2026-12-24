@@ -1,5 +1,6 @@
 pub mod agent_messaging;
 pub mod agent_replacement;
+pub mod agent_roster_proof;
 pub mod agent_spawn;
 pub mod archive_vacancy;
 pub mod artifacts;

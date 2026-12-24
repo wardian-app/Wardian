@@ -15,6 +15,25 @@ pub(crate) async fn acquire_roster_barrier_with_timeout(
     acquire_roster_barrier_before(Some(tokio::time::Instant::now() + timeout)).await
 }
 
+/// Materialize the startup-confirmed empty source, without replacing a roster
+/// that appeared while startup waited for the owner fence.
+pub(crate) async fn initialize_empty_saved_roster(
+    home: std::path::PathBuf,
+) -> Result<bool, String> {
+    let barrier = acquire_roster_barrier_with_timeout(std::time::Duration::from_secs(2)).await?;
+    run_roster_io(barrier, move || {
+        match std::fs::symlink_metadata(home.join("settings/state.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                super::try_save_state_snapshot_for_home(&home, &[])?;
+                Ok(true)
+            }
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Ok(false),
+        }
+    })
+    .await
+}
+
 async fn acquire_roster_barrier_before(
     deadline: Option<tokio::time::Instant>,
 ) -> Result<AgentRosterBarrier, String> {
@@ -184,6 +203,12 @@ pub(super) fn preserve_excluded_configs(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return Err("Could not read saved agent roster".into()),
     };
+    wardian_core::agent_roster_proof::fence_saved_identity_changes(
+        &home.join("state.db"),
+        &previous,
+        configs,
+    )
+    .map_err(|error| error.to_string())?;
     let mut snapshot = configs.to_vec();
     for saved in previous {
         if removed_id != Some(saved.session_id.as_str())

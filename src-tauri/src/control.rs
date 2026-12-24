@@ -4,6 +4,7 @@ mod archive_adoption;
 mod archive_vacancy;
 mod hold_release;
 mod operator;
+pub(crate) mod owner_roster_proof;
 mod pi_startup;
 use pi_startup::pi_output_has_startup_ready_prompt;
 
@@ -230,14 +231,6 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
             token,
             resource,
         } => agent_messaging::handle_controller(app, request, token, resource).await,
-        ControlRequest::RemoteClientPairingOffer { client_origin } => ok_json(
-            &crate::commands::remote::create_remote_client_pairing_offer(
-                app.clone(),
-                client_origin,
-            )
-            .await
-            .map_err(ControlError::request_failed)?,
-        ),
         ControlRequest::AgentMessaging { request, origin } => {
             agent_messaging::handle(app, request, origin).await
         }
@@ -425,6 +418,8 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
             ok_json(&OkResponse::new())
         }
         request @ (ControlRequest::AgentRename { .. }
+        | ControlRequest::OwnerRosterProof { .. }
+        | ControlRequest::RemoteClientPairingOffer { .. }
         | ControlRequest::AgentReleaseHold { .. }
         | ControlRequest::AgentAdoptArchive { .. }
         | ControlRequest::AgentArchiveVacancy { .. }

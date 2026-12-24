@@ -2206,8 +2206,7 @@ pub(crate) fn persist_restore_retry_config_if_unchanged(
     }
 
     *current_saved_config = restored_config.clone();
-    wardian_core::conversations::write_json_atomic(&state_path, &saved_configs)
-        .map_err(|error| error.to_string())?;
+    super::try_save_state_snapshot_for_home(&home, &saved_configs)?;
     Ok(true)
 }
 

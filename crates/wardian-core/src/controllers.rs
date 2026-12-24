@@ -12,9 +12,15 @@ use std::{
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+/// Audience identifier for the owner-local control operation. It does not
+/// denote an HTTP endpoint.
+pub const OWNER_ROSTER_RESOURCE: &str = "https://wardian.local/authority/roster-proof/v1";
+
 /// Explicit controller permissions. Target operations also require a selected UUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControllerScope {
+    #[serde(rename = "roster:proof")]
+    OwnerRosterProof,
     #[serde(rename = "agents:read")]
     AgentsRead,
     #[serde(rename = "messages:send")]
@@ -141,13 +147,42 @@ impl ControllerStore {
         scopes: Vec<ControllerScope>,
         expires_at: Option<i64>,
     ) -> io::Result<IssuedController> {
+        if resource == OWNER_ROSTER_RESOURCE || scopes.contains(&ControllerScope::OwnerRosterProof)
+        {
+            return Err(invalid("roster proof requires dedicated owner issuance"));
+        }
+        self.issue(name, resource, agent_ids, scopes, expires_at)
+    }
+
+    /// Dedicated owner issuance. This credential has no agent, messaging or
+    /// remote grants and cannot be issued through selected-agent grant creation.
+    pub fn create_owner_roster_proof(
+        &self,
+        name: &str,
+        expires_at: i64,
+    ) -> io::Result<IssuedController> {
+        self.issue(
+            name,
+            OWNER_ROSTER_RESOURCE,
+            Vec::new(),
+            vec![ControllerScope::OwnerRosterProof],
+            Some(expires_at),
+        )
+    }
+
+    fn issue(
+        &self,
+        name: &str,
+        resource: &str,
+        agent_ids: Vec<String>,
+        scopes: Vec<ControllerScope>,
+        expires_at: Option<i64>,
+    ) -> io::Result<IssuedController> {
         validate_resource(resource)?;
         if name.trim().is_empty()
             || name.len() > 100
             || name.chars().any(char::is_control)
-            || agent_ids.is_empty()
-            || agent_ids.len() > 100
-            || scopes.is_empty()
+            || !valid_policy(resource, &agent_ids, &scopes, expires_at)
             || expires_at.is_some_and(|expiry| expiry <= Utc::now().timestamp())
         {
             return Err(invalid("invalid controller grant"));
@@ -241,6 +276,13 @@ impl ControllerStore {
             return Err(denied());
         }
         Ok(principal)
+    }
+
+    /// Authenticate only the dedicated roster-proof audience, with ordinary
+    /// expiry and revocation semantics.
+    pub fn authenticate_owner_roster_proof(&self, token: &str) -> io::Result<()> {
+        self.authenticate_token_for_resource(token, OWNER_ROSTER_RESOURCE)?
+            .authorize(ControllerScope::OwnerRosterProof, None)
     }
 
     /// Registration survives revocation for durable replies; it conveys no access.
@@ -361,9 +403,12 @@ impl ControllerStore {
             || record.principal.name.trim().is_empty()
             || record.principal.name.len() > 100
             || record.principal.name.chars().any(char::is_control)
-            || record.principal.agent_ids.is_empty()
-            || record.principal.agent_ids.len() > 100
-            || record.principal.scopes.is_empty()
+            || !valid_policy(
+                &record.principal.resource,
+                &record.principal.agent_ids,
+                &record.principal.scopes,
+                record.principal.expires_at,
+            )
         {
             return Err(invalid("invalid controller grant record"));
         }
@@ -374,6 +419,24 @@ impl ControllerStore {
         Ok(record)
     }
 }
+
+fn valid_policy(
+    resource: &str,
+    ids: &[String],
+    scopes: &[ControllerScope],
+    expires_at: Option<i64>,
+) -> bool {
+    if resource == OWNER_ROSTER_RESOURCE {
+        return ids.is_empty()
+            && scopes == [ControllerScope::OwnerRosterProof]
+            && expires_at.is_some();
+    }
+    !ids.is_empty()
+        && ids.len() <= 100
+        && !scopes.is_empty()
+        && !scopes.contains(&ControllerScope::OwnerRosterProof)
+}
+
 fn canonical_uuid(id: &str) -> io::Result<()> {
     if Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
         Ok(())

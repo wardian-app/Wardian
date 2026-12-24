@@ -355,6 +355,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     crate::temporary_workers::migrate(conn)?;
     agent_messaging::migrate(conn)?;
     crate::agent_spawn::migrate(conn)?;
+    crate::agent_roster_proof::migrate(conn)?;
     Ok(())
 }
 

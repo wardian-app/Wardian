@@ -75,6 +75,72 @@ fn sql(statement: &str) {
 }
 
 #[test]
+fn exact_bound_removal_retires_the_previously_proved_incarnation() {
+    check_roster_retirement(false);
+}
+
+#[test]
+fn exact_bound_removal_cannot_retire_an_older_proved_native_identity() {
+    check_roster_retirement(true);
+}
+
+fn check_roster_retirement(changed_native: bool) {
+    use crate::agent_roster_proof::{observe, Disposition, Registration, Sources};
+
+    let _env = crate::tests::env_lock();
+    let (_home, mut config) = fixture();
+    config.is_off = true;
+    config.resume_session = Some("first-native".into());
+    let attempt =
+        crate::db::get_db_conn(|conn| Ok(latest(conn, &config.session_id)?.unwrap().id)).unwrap();
+    super::super::finalize_legacy_name(&attempt, &config.session_id, std::slice::from_ref(&config))
+        .unwrap();
+    let rows = [Registration::from(&config)];
+    let read = |rows: &[Registration]| {
+        crate::db::get_db_conn(|conn| {
+            Ok(observe(
+                conn,
+                &Sources {
+                    live: rows,
+                    saved: rows,
+                    replacement_ids: &[],
+                    hold_ids: &[],
+                    hold_native_ids: &[],
+                },
+                &[],
+            )?)
+        })
+        .unwrap()
+        .entries
+        .remove(0)
+    };
+    let current = read(&rows);
+    assert_eq!(current.disposition, Disposition::Current);
+    if changed_native {
+        config.resume_session = Some("next-native".into());
+    }
+    super::super::reserve_legacy_name(
+        &uuid::Uuid::new_v4().to_string(),
+        &config.session_id,
+        super::super::LegacyNamePurpose::Rename,
+        Some(&config.session_name),
+        "Renaming",
+    )
+    .unwrap();
+    let sealed = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(())).unwrap();
+    assert_eq!(read(&[]).disposition, Disposition::Hold);
+    complete_bound_removal(&sealed, &[], &profile(), || Ok(())).unwrap();
+    let retired = read(&[]);
+    if changed_native {
+        assert_eq!(retired.disposition, Disposition::Hold);
+        assert_eq!(retired.incarnation, None);
+    } else {
+        assert_eq!(retired.disposition, Disposition::Retired);
+        assert_eq!(retired.incarnation, current.incarnation);
+    }
+}
+
+#[test]
 fn bound_delete_abort_retains_sealed_proof_across_reopen_then_same_ticket_is_idempotent() {
     let _env = crate::tests::env_lock();
     let (home, config) = fixture();

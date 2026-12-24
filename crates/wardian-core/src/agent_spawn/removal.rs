@@ -410,11 +410,16 @@ pub fn complete_bound_removal(
             return Err("Deletion cannot cover unresolved launch ownership".into());
         }
         fence()?;
+        let had_qualified_row = crate::agent_roster_proof::qualified_removal(&tx, &current.binding.roster)?
+            && crate::db::get_agent_by_session_id_with_conn(&tx, &current.agent_id)?.is_some();
         super::delete_removed_agent_claims(&tx, &current.agent_id)?;
         crate::db::delete_agent_records(&tx, &current.agent_id)?;
         let completed = tx.execute("UPDATE legacy_name_attempts SET phase = 'removed', removal_state = 'done'
             WHERE attempt_id = ?1 AND sequence = ?2", params![current.attempt_id, current.sequence])?;
         if completed != 1 { return Err("Deletion lost its completion fence".into()); }
+        if had_qualified_row {
+            crate::agent_roster_proof::retire(&tx, &current.agent_id)?;
+        }
         tx.commit()?;
         Ok(())
     }).map_err(|error| error.to_string())

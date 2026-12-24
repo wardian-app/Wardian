@@ -27,6 +27,14 @@ pub enum ControllerCommand {
         #[arg(long)]
         expires_at: Option<String>,
     },
+    /// Issue an expiring credential for the local owner's roster-proof command.
+    CreateOwnerRosterProof {
+        #[arg(long)]
+        name: String,
+        /// Absolute RFC3339 expiration time.
+        #[arg(long)]
+        expires_at: String,
+    },
     /// List public grant identities and policy, never credentials or digests.
     List,
     /// Immediately deny future operations with this controller's credential.
@@ -66,6 +74,15 @@ fn handle_store(args: &ControllerArgs, store: &ControllerStore) -> Result<String
             let issued = store
                 .create(name, resource, agent_ids.clone(), scopes.clone(), expiry)
                 .map_err(|e| CliError::generic(e.to_string()))?;
+            serde_json::json!({"controller": issued.principal, "token": issued.token})
+        }
+        ControllerCommand::CreateOwnerRosterProof { name, expires_at } => {
+            let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
+                .map_err(|_| CliError::generic("--expires-at must be RFC3339"))?
+                .timestamp();
+            let issued = store
+                .create_owner_roster_proof(name, expiry)
+                .map_err(|error| CliError::generic(error.to_string()))?;
             serde_json::json!({"controller": issued.principal, "token": issued.token})
         }
         ControllerCommand::List => {
