@@ -2012,7 +2012,9 @@ async fn dispatch_background_task(
     .await;
     let (outcome, information_outcome) = match &result {
         Ok(_) => ("provider_visible", Ok("provider_visible")),
-        Err(error) if error.failed_before_submit() => ("failed_before_submit", Err(false)),
+        Err(error) if error.failed_before_submit() || error.cancelled_before_submit() => {
+            ("failed_before_submit", Err(false))
+        }
         Err(_) => ("uncertain", Err(true)),
     };
     let delivery = state
