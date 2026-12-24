@@ -9,10 +9,10 @@ use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 mod coupled;
 pub use coupled::{
-    cancel_coupled_prepared, lookup_coupled_dispatch, record_coupled_closure,
-    record_coupled_effect, release_coupled_dispatch, CapacityBinding, CoupledClosure,
-    CoupledDispatch, CoupledDispatchIdentity, CoupledDispatchRecord, CoupledEffect, DispatchEffect,
-    DispatchEffectEvidence, RegisteredInvocation,
+    cancel_coupled_prepared, list_closed_unreleased_coupled_dispatches, lookup_coupled_dispatch,
+    record_coupled_closure, record_coupled_effect, release_coupled_dispatch, CapacityBinding,
+    CoupledClosure, CoupledDispatch, CoupledDispatchIdentity, CoupledDispatchRecord, CoupledEffect,
+    DispatchEffect, DispatchEffectEvidence, RegisteredInvocation,
 };
 
 const CREATE_ATTEMPTS: &str = "CREATE TABLE registered_dispatch_attempts (
@@ -86,6 +86,9 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     ))?;
     tx.execute_batch(
         "
+        CREATE INDEX IF NOT EXISTS idx_registered_dispatch_coupled_closed_unreleased
+        ON registered_dispatch_attempts (id)
+        WHERE mode = 'coupled' AND closure IS NOT NULL AND released = 0;
         CREATE TABLE IF NOT EXISTS registered_dispatch_pause_stops (
             agent_id TEXT NOT NULL,
             pause_revision INTEGER NOT NULL,

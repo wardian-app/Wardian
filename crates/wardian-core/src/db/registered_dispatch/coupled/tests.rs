@@ -248,6 +248,59 @@ fn pause_and_resume_aba_fences_a_prepared_coupled_attempt() {
 }
 
 #[test]
+fn closed_recovery_page_preserves_exact_pause_and_excludes_ineligible_attempts() {
+    let conn = Connection::open_in_memory().unwrap();
+    let (identity, lease, capacity) = fixture();
+    init(&conn, &identity);
+    prepare(&conn, identity.clone()).unwrap();
+    bind_lease(&conn, &identity, &lease).unwrap();
+    bind_capacity(&conn, &identity, &capacity).unwrap();
+    assert!(begin_effect(&conn, &identity, &lease, &capacity).unwrap());
+    super::super::request_pause_stops(&conn, &identity.invocation.agent_id, 2).unwrap();
+    let open = require_attempt(&conn, &identity).unwrap();
+    assert_eq!(open.stop, DispatchStopState::Requested);
+    assert!(closed_unreleased_page(&conn, None, 1).unwrap().is_empty());
+    record_closure(&conn, &open, CoupledClosure::ProcessClosed).unwrap();
+
+    let mut fenced = identity.clone();
+    fenced.attempt_id = "second-attempt".into();
+    fenced.invocation.interaction_id = "second-interaction".into();
+    fenced.invocation.lease_owner = "fixture-workflow/second-run".into();
+    prepare(&conn, fenced.clone()).unwrap();
+    let prepared = require_attempt(&conn, &fenced).unwrap();
+    assert!(cancel_prepared(&conn, &prepared).unwrap());
+    record_closure(&conn, &prepared, CoupledClosure::NoResource).unwrap();
+    conn.execute(
+        "INSERT INTO registered_dispatch_attempts (
+            id, interaction_id, agent_id, provider, resume_session, lease_kind,
+            lease_owner, lease_acquisition, mode, effect, closure
+         ) VALUES ('excluded-standalone', 'standalone-interaction', 'standalone-agent',
+                   'mock', 'standalone-session', 'automation_run', 'standalone-run',
+                   'standalone-lease', 'standalone', 'possible', 'process_closed')",
+        [],
+    )
+    .unwrap();
+
+    let first = closed_unreleased_page(&conn, None, 1).unwrap();
+    assert_eq!(first, vec![require_attempt(&conn, &identity).unwrap()]);
+    assert_eq!(first[0].stop, DispatchStopState::Closed);
+    assert!(first[0].pause_requested);
+    assert_eq!(first[0].effect_evidence, None);
+    assert_eq!(first[0].capacity, Some(capacity));
+    let second = closed_unreleased_page(&conn, Some(&identity.attempt_id), 1).unwrap();
+    assert_eq!(second, vec![require_attempt(&conn, &fenced).unwrap()]);
+    assert_eq!(second[0].closure, Some(CoupledClosure::NoResource));
+    assert!(!second[0].pause_requested);
+    assert!(closed_unreleased_page(&conn, Some(&fenced.attempt_id), 1)
+        .unwrap()
+        .is_empty());
+    finish_release(&conn, &first[0]).unwrap();
+    assert_eq!(closed_unreleased_page(&conn, None, 128).unwrap(), second);
+    assert!(closed_unreleased_page(&conn, None, 0).unwrap().is_empty());
+    assert!(closed_unreleased_page(&conn, None, 129).is_err());
+}
+
+#[test]
 fn supervisor_restart_retains_unknown_and_releases_only_exact_closure() {
     let (identity, lease, capacity) = fixture();
     match std::env::var(CHILD_STAGE).as_deref() {

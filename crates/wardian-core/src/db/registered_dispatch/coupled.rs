@@ -78,6 +78,8 @@ pub struct CoupledDispatchRecord {
     pub effect_evidence: Option<DispatchEffectEvidence>,
     pub closure: Option<CoupledClosure>,
     pub stop: DispatchStopState,
+    /// The exact persisted Pause request remains visible after closure.
+    pub pause_requested: bool,
     pub released: bool,
 }
 
@@ -198,6 +200,17 @@ pub fn lookup_coupled_dispatch(
     journal(|conn| lookup(conn, invocation, attempt_id))
 }
 
+/// Read at most 128 positively closed, unreleased coupled attempts in ascending
+/// attempt ID order. `after_attempt_id` is exclusive. Start each new sweep
+/// without a cursor to include attempts closed behind an earlier cursor.
+/// The returned evidence is subject to exact revalidation before settlement.
+pub fn list_closed_unreleased_coupled_dispatches(
+    after_attempt_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CoupledDispatchRecord>, String> {
+    journal(|conn| closed_unreleased_page(conn, after_attempt_id, limit))
+}
+
 /// Fence the exact prepared prefix under exclusive execution authority.
 /// A recovery caller must have replaced the preceding execution authority.
 /// An already fenced, matching prefix is idempotent. No resource closure is
@@ -292,6 +305,17 @@ fn prepare(conn: &Connection, identity: CoupledDispatchIdentity) -> DbResult<Cou
     Ok(CoupledDispatch { identity })
 }
 
+const SELECT_COUPLED: &str = "SELECT a.interaction_id, a.agent_id, a.provider, a.resume_session,
+    a.node_id, a.lease_kind, a.lease_owner, a.owner_incarnation, a.lifecycle_revision,
+    a.capacity_key, a.lease_acquisition, a.capacity_ordinal, a.effect,
+    a.effect_evidence, a.closure, a.released, EXISTS (
+        SELECT 1 FROM registered_dispatch_pause_stops s
+        WHERE s.agent_id = a.agent_id AND s.attempt_id = a.id
+          AND s.lease_acquisition = a.lease_acquisition
+          AND s.owner_incarnation = a.owner_incarnation
+    ), a.id
+    FROM registered_dispatch_attempts a WHERE a.mode = 'coupled'";
+
 fn lookup(
     conn: &Connection,
     invocation: &RegisteredInvocation,
@@ -299,26 +323,36 @@ fn lookup(
 ) -> DbResult<Option<CoupledDispatchRecord>> {
     let record = conn
         .query_row(
-            "SELECT a.interaction_id, a.agent_id, a.provider, a.resume_session, a.node_id,
-                    a.lease_kind, a.lease_owner, a.owner_incarnation, a.lifecycle_revision,
-                    a.capacity_key, a.lease_acquisition, a.capacity_ordinal, a.effect,
-                    a.effect_evidence, a.closure, a.released, EXISTS (
-                        SELECT 1 FROM registered_dispatch_pause_stops s
-                        WHERE s.agent_id = a.agent_id AND s.attempt_id = a.id
-                          AND s.lease_acquisition = a.lease_acquisition
-                          AND s.owner_incarnation = a.owner_incarnation
-                    )
-             FROM registered_dispatch_attempts a WHERE a.id = ?1 AND a.mode = 'coupled'",
+            &format!("{SELECT_COUPLED} AND a.id = ?1"),
             [attempt_id],
-            |row| read_attempt(row, attempt_id),
+            read_attempt,
         )
         .optional()?;
     Ok(record.filter(|record| &record.identity.invocation == invocation))
 }
 
-fn read_attempt(row: &Row<'_>, attempt_id: &str) -> rusqlite::Result<CoupledDispatchRecord> {
+fn closed_unreleased_page(
+    conn: &Connection,
+    after_attempt_id: Option<&str>,
+    limit: usize,
+) -> DbResult<Vec<CoupledDispatchRecord>> {
+    if limit > 128 {
+        return Err("coupled dispatch recovery page limit exceeds 128".into());
+    }
+    let mut query = conn.prepare(&format!(
+        "{SELECT_COUPLED} AND a.closure IS NOT NULL AND a.released = 0 AND a.id > ?1
+         ORDER BY a.id LIMIT ?2"
+    ))?;
+    let rows = query.query_map(
+        params![after_attempt_id.unwrap_or(""), limit as i64],
+        read_attempt,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_attempt(row: &Row<'_>) -> rusqlite::Result<CoupledDispatchRecord> {
     let identity = CoupledDispatchIdentity {
-        attempt_id: attempt_id.to_owned(),
+        attempt_id: row.get(17)?,
         invocation: RegisteredInvocation {
             interaction_id: row.get(0)?,
             agent_id: row.get(1)?,
@@ -362,7 +396,8 @@ fn read_attempt(row: &Row<'_>, attempt_id: &str) -> rusqlite::Result<CoupledDisp
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
     };
-    let stop = match (closure.is_some(), row.get::<_, bool>(16)?) {
+    let pause_requested = row.get(16)?;
+    let stop = match (closure.is_some(), pause_requested) {
         (true, _) => DispatchStopState::Closed,
         (false, true) => DispatchStopState::Requested,
         _ => DispatchStopState::Open,
@@ -375,6 +410,7 @@ fn read_attempt(row: &Row<'_>, attempt_id: &str) -> rusqlite::Result<CoupledDisp
         effect_evidence,
         closure,
         stop,
+        pause_requested,
         released: row.get(15)?,
     })
 }
