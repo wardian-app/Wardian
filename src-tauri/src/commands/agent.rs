@@ -2582,10 +2582,10 @@ pub async fn pause_agent(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    manager::log_debug(&format!(
-        "[WARDIAN] pause_agent called for session: {}",
-        session_id
-    ));
+    let trace = format!("[WARDIAN] pause_agent called for session: {session_id}");
+    manager::log_debug(&trace);
+    let _queued_codex_stop =
+        crate::control::stop_queued_codex_before_pause(&state, &session_id).await?;
     let _lifecycle_lease =
         acquire_agent_lifecycle_transition_lease_for_session(&state, &session_id, "pause").await?;
     let lifecycle_heartbeat = LifecycleLeaseHeartbeat::start(_lifecycle_lease.owner().clone());

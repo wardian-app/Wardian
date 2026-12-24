@@ -64,9 +64,22 @@ preparation turn and worker slot until it returns. Replacement startup waits
 for the turn before reusing the home.
 
 The owner checks cancellation and the preparation deadline again at process
-creation. Socket and initialization waits start only after the corresponding
-boundary. A socket timeout identifies a pre-bind failure while the cause of the
-provider's delayed bind remains unknown.
+creation. For queued background Codex delivery, the admission journal and
+original delivery deadline own the pre-bind wait. Checkpoint age, a missing
+sample, and an in-flight read describe the wait. The owned child may still bind
+after a gap in observed progress. Proxy negotiation and post-bind initialization
+have separate budgets within the original delivery deadline. Exact private-home
+initialization and thread binding precede provider input.
+
+The native delivery ledger records the interaction as queued before the owned
+desktop worker begins startup. The worker owns the execution guard and the
+conversation lease through retirement, including after a caller disconnects.
+Only one queued record can enter dispatch for its generation. Explicit receipt
+observers can keep waiting for provider evidence. Stop, withdrawal, expiry, and
+failure before submission settle the same operation. On Windows, the captured
+Job and child must be verified closed before lease release or replacement.
+Delayed startup cannot select a fallback. Cold catalog latency is tracked
+separately in [#1214](https://github.com/wardian-app/Wardian/issues/1214).
 
 Automatic dispatch uses durable claim ownership. If a native connection is
 unavailable, an existing idle surface route is used only with a provider turn

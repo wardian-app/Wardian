@@ -871,6 +871,13 @@ state that becomes ambiguous after bytes may have crossed is marked uncertain
 and is never replayed through another route. Admission, provider acceptance,
 turn start, and completion remain separate outcomes.
 
+An ordinary desktop send to an Off Codex agent can return `queued` while the
+private app server starts. The delivery ID names the pending operation. Use
+`wardian delivery show <interaction-id>` to inspect it or
+`wardian delivery cancel <interaction-id>` to cancel before submission. Closing the sending surface leaves
+the queued delivery in Wardian's care. A reply or positive turn receipt supplies
+provider evidence.
+
 ## Common Automations
 
 Inspect your neighbors (default):

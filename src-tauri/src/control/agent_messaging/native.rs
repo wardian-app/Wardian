@@ -787,8 +787,10 @@ pub(super) async fn dispatch_background(
     info: &DeliveryTargetInfo,
     task: store::TaskClaim,
     mut lease: PersistedConversationLeaseGuard,
+    local: Arc<crate::delivery::native_broker::CodexBackgroundStart>,
 ) -> Result<(), ControlError> {
     let context = prepare_claim_context(state, &task).await?;
+    lease.retain_on_drop();
     let owner = lease.owner().clone();
     let spec = NativeSessionSpec {
         target_agent_id: info.uuid.clone(),
@@ -803,7 +805,14 @@ pub(super) async fn dispatch_background(
         let run = async {
             state
                 .native_delivery
-                .prepare_codex_background(spec.clone(), &owner, state)
+                .prepare_codex_background(
+                    spec.clone(),
+                    &owner,
+                    state,
+                    tokio::time::Instant::now() + bounded_headless_delivery_timeout(None),
+                    None,
+                    local.clone(),
+                )
                 .await
                 .map_err(|error| crate::delivery::codex_shared::CodexSharedError {
                     code: error.code,
@@ -817,6 +826,15 @@ pub(super) async fn dispatch_background(
                     provider_boundary_crossed: false,
                 });
             }
+            state
+                .interactions
+                .validate_agent_message_claim(&task)
+                .await
+                .map_err(|error| crate::delivery::codex_shared::CodexSharedError {
+                    code: error.code,
+                    message: error.message,
+                    provider_boundary_crossed: false,
+                })?;
             // The owner is ready now. Drain a finite snapshot using only bounded
             // reference pages and one canonical body at a time. Each information
             // claim is settled independently before advancing; no payload vector.
@@ -844,6 +862,13 @@ pub(super) async fn dispatch_background(
                     message: "Background lease was lost before task admission.".into(),
                     provider_boundary_crossed: false,
                 });
+            }
+            if local.is_cancelled() {
+                return Err(
+                    crate::delivery::codex_shared::CodexSharedError::unsupported(
+                        "Codex task startup was stopped",
+                    ),
+                );
             }
             let client = state
                 .native_delivery

@@ -1918,6 +1918,16 @@ async fn dispatch_background_task(
             .await
             .unwrap_or(0)
     };
+    let codex_start = if current.provider == "codex" {
+        Some(
+            state
+                .native_delivery
+                .register_queued_codex_delivery(&info.uuid, generation, lease_guard.owner())
+                .map_err(|error| ControlError::request_failed(error.message))?,
+        )
+    } else {
+        None
+    };
     let Some(claim) = state
         .interactions
         .claim_agent_task(&info.uuid, generation)
@@ -1926,6 +1936,12 @@ async fn dispatch_background_task(
     else {
         return Ok(());
     };
+    if let Some(codex_start) = codex_start {
+        record_headless_status_observation(app, state, &current).await;
+        drop(lifecycle);
+        return native::dispatch_background(app, state, &current, claim, lease_guard, codex_start)
+            .await;
+    }
     let (context, information_claims) = prepare_claim_context_with_information(
         state,
         &claim,
@@ -1947,9 +1963,6 @@ async fn dispatch_background_task(
     };
     record_headless_status_observation(app, state, &current).await;
     drop(lifecycle);
-    if current.provider == "codex" {
-        return native::dispatch_background(app, state, &current, claim, lease_guard).await;
-    }
     // The persisted lease owns the conversation through child exit and cleanup;
     // no lifecycle/global roster lock is held while the provider runs.
     let result = crate::delivery::run_headless_process_prompt(

@@ -1,5 +1,133 @@
 //! Process-free cancellation and prepared-owner admission regressions.
 use super::*;
+
+#[test]
+fn queued_publication_reuses_the_revision_while_stop_waits() {
+    use std::sync::mpsc;
+    let broker = Arc::new(NativeDeliveryBroker::new());
+    let spec = spec(7);
+    let start = broker
+        .register_queued_codex_delivery(
+            &spec.target_agent_id,
+            spec.generation,
+            &wardian_core::conversation_lease::ConversationLeaseOwner {
+                owner_kind: "message_delivery".into(),
+                owner_id: "fixture".into(),
+                acquisition_id: "exact".into(),
+            },
+        )
+        .unwrap();
+    let request = broker
+        .codex_creations
+        .register(&spec.target_agent_id, spec.generation)
+        .unwrap();
+    assert!(Arc::ptr_eq(&start.request.revision, &request.revision));
+    let queued = QueuedCodexStart {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        delivery_id: None,
+        local: start,
+    };
+    let (held, acquired) = mpsc::channel();
+    let (go, check) = mpsc::channel();
+    let (checked, committed) = mpsc::channel();
+    let (stopping, waiting) = mpsc::channel();
+    let (stopped, done) = mpsc::channel();
+    let publisher = {
+        let broker = broker.clone();
+        let queued = queued.clone();
+        let spec = spec.clone();
+        std::thread::spawn(move || {
+            let revision = request.revision.borrow();
+            held.send(()).unwrap();
+            check.recv().unwrap();
+            checked
+                .send(queued.check_at_revision(&broker, &spec, *revision))
+                .unwrap();
+        })
+    };
+    acquired.recv_timeout(Duration::from_secs(2)).unwrap();
+    let stopper = {
+        let broker = broker.clone();
+        let agent = spec.target_agent_id.clone();
+        std::thread::spawn(move || {
+            stopping.send(()).unwrap();
+            broker.codex_creations.cancel(&agent, Some(7)).unwrap();
+            stopped.send(()).unwrap();
+        })
+    };
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(done.recv_timeout(Duration::from_millis(25)).is_err());
+    go.send(()).unwrap();
+    committed
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    done.recv_timeout(Duration::from_secs(2)).unwrap();
+    publisher.join().unwrap();
+    stopper.join().unwrap();
+    assert_eq!(
+        queued.check(&broker, &spec).unwrap_err().code,
+        "cancelled_before_submit"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_publication_refusal_survives_a_retryable_job_join_failure() {
+    let attempts = std::cell::Cell::new(0);
+    let refusal = owner_creation_cancelled(true, "owner was stopped before publication");
+    let result = retire_rejected_owner(refusal, true, || async {
+        let attempt = attempts.get();
+        attempts.set(attempt + 1);
+        if attempt == 0 {
+            Err(CodexSharedError::uncertain("injected incomplete Job join"))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts.get(), 2);
+    let failure = shared_error(result);
+    assert_eq!(failure.code, NativeDeliveryErrorCode::CancelledBeforeSubmit);
+    assert!(!failure.provider_boundary_crossed);
+}
+
+#[tokio::test]
+async fn queued_start_reports_cancellation_when_pause_holds_admission_before_signal() {
+    let broker = Arc::new(NativeDeliveryBroker::new());
+    let spec = spec(7);
+    let local = broker
+        .register_queued_codex_delivery(
+            &spec.target_agent_id,
+            spec.generation,
+            &wardian_core::conversation_lease::ConversationLeaseOwner {
+                owner_kind: "message_delivery".into(),
+                owner_id: "fixture".into(),
+                acquisition_id: "exact".into(),
+            },
+        )
+        .unwrap();
+    let _paused = broker
+        .fence_codex_start_for_pause(&spec.target_agent_id)
+        .unwrap();
+    // The acquisition still observes its original revision in this window.
+    // The later startup registration must honor the admitted Pause anyway.
+    assert!(!local.is_cancelled());
+    let queued = QueuedCodexStart {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        delivery_id: None,
+        local,
+    };
+    assert!(queued.check(&broker, &spec).is_ok());
+    let error = broker
+        .create_shared_codex_with_context(spec, None, None, Some(queued))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        shared_error(error).code,
+        NativeDeliveryErrorCode::CancelledBeforeSubmit
+    );
+}
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -57,11 +185,10 @@ fn spec(generation: u64) -> NativeSessionSpec {
 async fn captured_stop_rejects_new_preparations_until_its_owner_gate_is_released() {
     let broker = Arc::new(NativeDeliveryBroker::new());
     let captured = broker.capture_codex_stop("agent", Some(7)).await.unwrap();
-    assert!(broker
-        .codex_creations
-        .register("agent", 8)
-        .unwrap_err()
-        .contains("stopping"));
+    assert!(matches!(
+        broker.codex_creations.register("agent", 8),
+        Err(CodexCreationRejection::Stopping)
+    ));
     assert!(broker.codex_creations.register("other", 8).is_ok());
     drop(captured);
     assert!(broker.codex_creations.register("agent", 8).is_ok());
@@ -119,7 +246,11 @@ async fn agent_disposal_cancels_detached_creation_before_slot_registration() {
         let barrier = pause_creation(&broker, 7);
         let creating = {
             let broker = broker.clone();
-            tokio::spawn(async move { broker.create_shared_codex(spec(7)).await })
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(spec(7), None, None, None)
+                    .await
+            })
         };
         barrier.reached.notified().await;
         assert!(broker.sessions.lock().await.is_empty());
@@ -154,11 +285,19 @@ async fn exact_generation_disposal_preserves_newer_detached_creation() {
         let new_barrier = pause_creation(&broker, 8);
         let old = {
             let broker = broker.clone();
-            tokio::spawn(async move { broker.create_shared_codex(spec(7)).await })
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(spec(7), None, None, None)
+                    .await
+            })
         };
         let newer = {
             let broker = broker.clone();
-            tokio::spawn(async move { broker.create_shared_codex(spec(8)).await })
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(spec(8), None, None, None)
+                    .await
+            })
         };
         old_barrier.reached.notified().await;
         new_barrier.reached.notified().await;
