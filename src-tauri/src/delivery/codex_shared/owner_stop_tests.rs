@@ -306,6 +306,7 @@ async fn registered_pause_refuses_a_waiting_codex_write_and_closes_its_owner() {
     drop(writer);
     let refused = queued.await.unwrap_err();
     assert!(!refused.provider_boundary_crossed);
+    assert_eq!(refused.code, "cancelled_before_submit");
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
 
     // The durable row predates this observer, exercising recovery after a lost notification.
@@ -388,10 +389,10 @@ async fn wrong_generation_or_missing_tui_exit_cannot_issue_receipt() {
 
 #[tokio::test]
 async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
-    use crate::delivery::registered_process::RegisteredProcessStart;
+    use crate::delivery::registered_process::{RegisteredProcessStart, RegisteredStartTarget};
     use wardian_core::conversation_lease::{acquire_lease, load_leases_checked, ConversationLease};
 
-    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
     let directory = tempfile::tempdir().unwrap();
     let state = crate::state::AppState::new();
     let agent = crate::control::tests::test_agent("owner", "Fixture", "Test");
@@ -423,7 +424,7 @@ async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
     acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
     let start = RegisteredProcessStart::prepare(
         &state,
-        identity,
+        RegisteredStartTarget::capture("owner", identity),
         &config,
         &lease.owner(),
         "dispatch".into(),
@@ -432,7 +433,7 @@ async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
     .await
     .unwrap();
     let gate = start.lock_for_spawn(false).await.unwrap();
-    start.begin_effect().unwrap();
+    gate.begin_effect().unwrap();
     let mut fixture = stop_fixture(
         directory.path(),
         "owner",

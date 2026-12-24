@@ -780,7 +780,7 @@ impl CodexSharedOwner {
                     let guard = registered
                         .lock_for_spawn(false)
                         .await
-                        .map_err(|error| CodexSharedError::unsupported(error.to_string()))?;
+                        .map_err(|error| CodexSharedError::registered_start_error(&error))?;
                     let permit = registered
                         .acquire_client_authority()
                         .await
@@ -806,11 +806,7 @@ impl CodexSharedOwner {
         if let Some(gate) = &registered_gate {
             if let Err(error) = gate.begin_effect() {
                 restore_launch_overlay(&mut launch_config)?;
-                return Err(if error.failed_before_submit() {
-                    CodexSharedError::unsupported(error.to_string())
-                } else {
-                    CodexSharedError::uncertain(error.to_string())
-                });
+                return Err(CodexSharedError::registered_start_error(&error));
             }
         }
         let child_spawn_at = std::time::Instant::now();

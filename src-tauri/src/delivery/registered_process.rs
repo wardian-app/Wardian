@@ -5,7 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use wardian_core::agent_lifecycle_intent::registered_start_revision;
+use wardian_core::agent_lifecycle_intent::{
+    load_agent_lifecycle_intent, registered_start_revision,
+};
 use wardian_core::automation_execution_lock::{
     acquire_headless_execution_guard, HeadlessExecutionGuard,
 };
@@ -78,11 +80,20 @@ impl std::fmt::Debug for RegisteredProcessOwnership {
 }
 
 impl RegisteredProcessOwnership {
-    pub(crate) fn validate_write(&self) -> Result<(), String> {
+    pub(crate) fn validate_write(&self) -> Result<(), HeadlessRunError> {
         require_current_revision(&self.agent_id, self.revision)?;
-        match self.dispatch.pause_stop_state()? {
+        match self
+            .dispatch
+            .pause_stop_state()
+            .map_err(HeadlessRunError::definite)?
+        {
             DispatchStopState::Open => Ok(()),
-            _ => Err("Registered process no longer owns provider writes".into()),
+            DispatchStopState::Requested => Err(HeadlessRunError::cancelled(
+                "Registered process stopped for Pause before provider write",
+            )),
+            DispatchStopState::Closed => Err(HeadlessRunError::definite(
+                "Registered process no longer owns provider writes",
+            )),
         }
     }
 
@@ -117,12 +128,17 @@ impl Drop for RegisteredProcessOwnership {
     }
 }
 
-fn require_current_revision(agent_id: &str, expected: Option<i64>) -> Result<(), String> {
-    if registered_start_revision(agent_id).map_err(|error| error.to_string())? == expected {
-        Ok(())
-    } else {
-        Err("Registered agent lifecycle changed before provider effect".into())
+fn require_current_revision(agent_id: &str, expected: Option<i64>) -> Result<(), HeadlessRunError> {
+    let record = load_agent_lifecycle_intent(agent_id)
+        .map_err(|error| HeadlessRunError::definite(error.to_string()))?;
+    if record.map(|record| record.revision) != expected
+        || record.is_some_and(|record| !record.permits_regular_activation())
+    {
+        return Err(HeadlessRunError::cancelled(
+            "Registered agent lifecycle changed before provider effect",
+        ));
     }
+    Ok(())
 }
 
 impl RegisteredProcessStart {
@@ -135,8 +151,7 @@ impl RegisteredProcessStart {
         interaction_id: &str,
     ) -> Result<Self, HeadlessRunError> {
         let revision = target.revision.map_err(HeadlessRunError::definite)?;
-        require_current_revision(&prepared.session_id, revision)
-            .map_err(HeadlessRunError::definite)?;
+        require_current_revision(&prepared.session_id, revision)?;
         let workspace = acquire_headless_execution_guard().map_err(HeadlessRunError::definite)?;
         let lease = load_leases_checked()
             .map_err(HeadlessRunError::definite)?
@@ -210,13 +225,13 @@ impl RegisteredProcessStart {
         &self,
         outside_native_broker: bool,
     ) -> Result<RegisteredSpawnGuard<'_>, HeadlessRunError> {
-        let guard = self
-            .lifecycle
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| HeadlessRunError::definite("Registered agent lifecycle is busy"))?;
-        require_current_revision(&self.prepared.session_id, self.revision)
-            .map_err(HeadlessRunError::definite)?;
+        let Ok(guard) = self.lifecycle.clone().try_lock_owned() else {
+            require_current_revision(&self.prepared.session_id, self.revision)?;
+            return Err(HeadlessRunError::definite(
+                "Registered agent lifecycle is busy",
+            ));
+        };
+        require_current_revision(&self.prepared.session_id, self.revision)?;
         if outside_native_broker
             && (self.prepared.is_off || matches!(self.launch, RegisteredLaunch::ExplicitDelivery))
             && self
@@ -276,8 +291,7 @@ impl RegisteredProcessStart {
 
 impl RegisteredSpawnGuard<'_> {
     pub(crate) fn begin_effect(&self) -> Result<(), HeadlessRunError> {
-        require_current_revision(&self.start.prepared.session_id, self.start.revision)
-            .map_err(HeadlessRunError::definite)?;
+        require_current_revision(&self.start.prepared.session_id, self.start.revision)?;
         if self
             .start
             .ownership
@@ -287,7 +301,7 @@ impl RegisteredSpawnGuard<'_> {
         {
             Ok(())
         } else {
-            Err(HeadlessRunError::definite(
+            Err(HeadlessRunError::cancelled(
                 "Registered dispatch was fenced before provider effect",
             ))
         }

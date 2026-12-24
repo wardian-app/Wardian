@@ -186,7 +186,7 @@ pub(super) async fn execute(
                 if let Some(prompt) = prompt {
                     ownership
                         .validate_write()
-                        .map_err(HeadlessRunError::uncertain)?;
+                        .map_err(|error| HeadlessRunError::uncertain(error.to_string()))?;
                     let mut stdin = stdin.ok_or_else(|| {
                         HeadlessRunError::uncertain("Registered OpenCode input pipe is unavailable")
                     })?;
@@ -358,7 +358,7 @@ mod tests {
             let Err(refused) = start.lock_for_spawn(outside_native_broker).await else {
                 panic!("stale prepared start crossed Pause and Resume");
             };
-            assert!(refused.failed_before_submit());
+            assert!(refused.cancelled_before_submit());
             drop(start);
             assert!(load_leases_checked()
                 .unwrap()

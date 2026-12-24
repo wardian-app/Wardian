@@ -213,6 +213,13 @@ impl CapturedCodexStop {
 }
 
 impl NativeDeliveryBroker {
+    #[cfg(test)]
+    pub(crate) fn refuse_codex_owner_start_for_test(&self) {
+        self.codex_creation_test
+            .reject_start
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Keep new startup requests out while a lifecycle command joins an exact
     /// background acquisition and then obtains its ordinary lifecycle lease.
     pub(crate) fn fence_codex_start_for_pause(

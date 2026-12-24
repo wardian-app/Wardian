@@ -77,6 +77,16 @@ impl std::fmt::Display for CodexSharedError {
 }
 
 impl CodexSharedError {
+    pub(crate) fn registered_start_error(error: &crate::manager::HeadlessRunError) -> Self {
+        if error.cancelled_before_submit() {
+            Self::startup_interrupted("cancelled_before_submit")
+        } else if error.failed_before_submit() {
+            Self::unsupported(error.message())
+        } else {
+            Self::uncertain(error.message())
+        }
+    }
+
     pub(super) fn startup_interrupted(code: &'static str) -> Self {
         Self {
             code: code.into(),
@@ -683,7 +693,7 @@ impl CodexSharedClient {
                 .upgrade()
                 .ok_or_else(|| CodexSharedError::unsupported("registered writer was retired"))?
                 .validate_write()
-                .map_err(CodexSharedError::unsupported)?;
+                .map_err(|error| CodexSharedError::registered_start_error(&error))?;
         }
         Ok(())
     }

@@ -826,15 +826,18 @@ pub(super) async fn dispatch_background(
         uuid::Uuid::new_v4().to_string(),
         &task.record.id,
     )
-    .await
-    .map_err(|error| ControlError::request_failed(error.to_string()))?;
-    let mut cleanup = crate::delivery::registered_process::CodexDispatchCleanup::new(
-        state.native_delivery.clone(),
-        info.uuid.clone(),
-        task.generation,
-        registered.ownership.clone(),
-    );
-    lease.retain_on_drop();
+    .await;
+    let mut cleanup = registered.as_ref().ok().map(|start| {
+        crate::delivery::registered_process::CodexDispatchCleanup::new(
+            state.native_delivery.clone(),
+            info.uuid.clone(),
+            task.generation,
+            start.ownership.clone(),
+        )
+    });
+    if registered.is_ok() {
+        lease.retain_on_drop();
+    }
     let spec = NativeSessionSpec {
         target_agent_id: info.uuid.clone(),
         provider: info.provider.clone(),
@@ -846,6 +849,9 @@ pub(super) async fn dispatch_background(
     let mut turn_owned = false;
     let result = {
         let run = async {
+            let registered = registered
+                .as_ref()
+                .map_err(crate::delivery::codex_shared::CodexSharedError::registered_start_error)?;
             state
                 .native_delivery
                 .prepare_codex_background(
@@ -983,7 +989,9 @@ pub(super) async fn dispatch_background(
             }
         }
     }
-    cleanup.joined();
+    if let Some(cleanup) = &mut cleanup {
+        cleanup.joined();
+    }
     let publication = if turn_owned {
         // Binding and terminal publication own this claim now. Cleanup cannot
         // settle it a second time or reinterpret an observation failure.

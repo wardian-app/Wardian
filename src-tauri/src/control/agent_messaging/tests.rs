@@ -2095,6 +2095,98 @@ async fn replacement_rejects_stale_claim_and_late_receipt_without_replay() {
 }
 
 #[tokio::test]
+async fn paused_off_codex_start_settles_the_claim_with_one_failure_reply() {
+    use wardian_core::agent_lifecycle_intent::{
+        record_agent_pause_with_vacant_roster, PauseTarget,
+    };
+    use wardian_core::conversation_lease::PersistedConversationLeaseGuard;
+
+    let fixture = TestWardianHome::in_memory_async().await;
+    let state = AppState::new();
+    state.native_delivery.refuse_codex_owner_start_for_test();
+    agent(&state, "sender", "Sender").await;
+    let mut recipient = super::super::tests::test_agent("receiver", "Receiver", "Test");
+    recipient.process_id = None;
+    {
+        let mut config = recipient.config.lock().unwrap();
+        config.provider = "codex".into();
+        config.is_off = true;
+        config.folder = fixture.path().to_string_lossy().into_owned();
+    }
+    *recipient.current_status.lock().unwrap() = "Off".into();
+    state
+        .agents
+        .lock()
+        .await
+        .insert("receiver".into(), recipient);
+
+    let lifecycle = state.lock_agent_lifecycle("receiver").await;
+    let info = delivery_target_info(&state, "receiver").await.unwrap();
+    let generation = state
+        .interactions
+        .start_provider_input_generation("receiver", ProviderInputReadiness::Booting, None)
+        .await
+        .generation;
+    let task = state
+        .interactions
+        .admit_agent_message(store::Admission {
+            sender: "sender",
+            recipient: "receiver",
+            message: "do not submit",
+            idempotency_key: None,
+            task: true,
+            generation,
+        })
+        .await
+        .unwrap();
+    let id = task.record.id;
+    let lease = acquire_headless_message_lease(&info, &id).unwrap();
+    let lease = PersistedConversationLeaseGuard::new(&lease);
+    let local = state
+        .native_delivery
+        .register_queued_codex_delivery("receiver", generation, lease.owner())
+        .unwrap();
+    let claim = state
+        .interactions
+        .claim_agent_task_for_route("receiver", generation, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.id, id);
+    record_agent_pause_with_vacant_roster(
+        "receiver",
+        info.lifecycle_revision.clone().unwrap(),
+        PauseTarget {
+            host_incarnation: crate::commands::agent::host_incarnation(),
+            runtime_generation: None,
+        },
+    )
+    .unwrap();
+    drop(lifecycle);
+    assert!(!local.is_cancelled());
+
+    native::dispatch_background(None, &state, &info, claim, lease, local)
+        .await
+        .expect_err("Pause must refuse the captured start before it can write");
+    assert_eq!(owner(&id), "failed_before_submit");
+    assert_eq!(stored_status(&id), "completed");
+    let reply = state.interactions.structured_reply(&id).await.unwrap();
+    assert_eq!(reply.status, ReplyStatus::Failed);
+    assert_eq!(reply.request_id, id);
+    let page = receive(&state, "sender").await;
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].reply_status, Some(ReplyStatus::Failed));
+    assert_eq!(
+        page.messages[0].parent_interaction_id.as_deref(),
+        Some(id.as_str())
+    );
+    assert!(wardian_core::conversation_lease::load_leases_checked()
+        .unwrap()
+        .iter()
+        .all(|lease| lease.owner_id != id));
+}
+
+#[tokio::test]
 async fn startup_failure_after_generation_replacement_settles_exact_claim_without_replay() {
     let _home = TestWardianHome::new_async().await;
     let state = AppState::new();

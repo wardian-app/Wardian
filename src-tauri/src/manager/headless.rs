@@ -113,6 +113,10 @@ impl HeadlessRunError {
         !self.process_started && self.kind == HeadlessRunErrorKind::DefiniteFailure
     }
 
+    pub(crate) fn cancelled_before_submit(&self) -> bool {
+        !self.process_started && self.kind == HeadlessRunErrorKind::Cancelled
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
