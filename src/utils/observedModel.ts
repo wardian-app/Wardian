@@ -16,8 +16,20 @@ export function observedModelFor(
   return observed;
 }
 
-/** A last turn describes past usage, not necessarily the current selection. */
-export function observedModelText(observed: ObservedModel | undefined, savedFallback?: string): string {
-  if (!observed) return savedFallback ? `Saved · ${savedFallback}` : "Model not reported";
-  return `${observed.source === "selected" ? "Selected" : "Last turn"} · ${observed.model}`;
+export function observedModelName(
+  observed: Pick<ObservedModel, "model"> | undefined,
+  savedFallback?: string,
+): string {
+  return observed?.model ?? (savedFallback || "Model not reported");
+}
+
+/** Explain the evidence separately from the compact model name. */
+export function observedModelDetails(
+  observed: Pick<ObservedModel, "source"> | undefined,
+  savedModel?: string,
+): string {
+  const evidence = observed
+    ? observed.source === "selected" ? "Selected in the provider." : "Reported on the last turn."
+    : "Provider has not reported a model.";
+  return savedModel ? evidence + " Saved model: " + savedModel + "." : evidence;
 }

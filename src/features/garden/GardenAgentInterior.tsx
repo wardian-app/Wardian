@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode 
 import type { AgentConfig } from "../../types";
 import { normalizeAgentConfig } from "../agents/configUtils";
 import { useAgentTelemetryStore } from "../agents/useAgentTelemetryStore";
-import { observedModelFor, observedModelText } from "../../utils/observedModel";
+import { observedModelDetails, observedModelFor, observedModelName } from "../../utils/observedModel";
 import { normalizeAgentStatus } from "../../utils/statusUtils";
 import type { GardenEntityRef } from "./garden.types";
 import type { GardenAutomationInput } from "./gardenProjection";
@@ -151,10 +151,13 @@ function ConfigurationFields({ config, fields }: { config: Record<string, unknow
 
 function IdentityModel({ agent, status }: Pick<GardenAgentInteriorProps, "agent" | "status">) {
   const off = normalizeAgentStatus(status) === "Off";
-  const label = useAgentTelemetryStore(state =>
-    observedModelText(observedModelFor(agent, state.telemetry[agent.session_id], off), agent.model),
-  );
-  return <span className="truncate" title={label}>{label}</span>;
+  const observed = useAgentTelemetryStore(state => observedModelFor(agent, state.telemetry[agent.session_id], off));
+  const name = observedModelName(observed, agent.model);
+  const detail = observedModelDetails(observed, agent.model || "Provider default");
+  return <>
+    <span className="truncate" title={name + " · " + detail}>{name}</span>
+    <span className="sr-only">{detail}</span>
+  </>;
 }
 
 /** Content only: the parent owns the membrane, camera, selection, and navigation. */

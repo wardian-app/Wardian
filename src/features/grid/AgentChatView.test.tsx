@@ -2957,7 +2957,9 @@ Visible second line`, exit_code: 0 });
 
     await user.click(screen.getByRole("button", { name: "Show Terminal" }));
     await user.click(screen.getByRole("button", { name: "Show Chat" }));
-    expect(screen.getByText("Last turn · observed")).toBeVisible();
+    const modelReadout = screen.getByText("observed", { exact: true });
+    expect(modelReadout).toBeVisible();
+    expect(modelReadout).toHaveAccessibleDescription("Reported on the last turn. Saved model: gpt-5.6-luna.");
     expect(await screen.findByLabelText("Model")).toHaveValue("gpt-5.6-luna");
     expect(screen.getByLabelText("Effort")).toHaveValue("high");
 

@@ -607,16 +607,32 @@ test.describe("Custom Agent Clone", () => {
     }, model);
     const form = page.locator("form").filter({ has: page.getByLabel("Provider", { exact: true }) });
     await changeModel("claude-sonnet-4-6");
-    await expect(sourceRow).toContainText("Last turn · claude-sonnet-4-6");
+    await expect(sourceRow.getByText("claude-sonnet-4-6", { exact: true })).toBeVisible();
     await changeModel("claude-opus-4-6");
-    await expect(form).toContainText("Last turn · claude-opus-4-6");
-    await expect(form).toContainText("Saved · Provider default");
-    await expect(sourceRow).toContainText("Last turn · claude-opus-4-6");
-    await form.getByText("Last turn · claude-opus-4-6").evaluate((element) => element.scrollIntoView({ block: "center" }));
-    await page.screenshot({
-      path: path.join("e2e", "screenshots", "observed-model", new Date().toISOString().replace(/[:.]/g, "-"), "last-turn.png"),
-      animations: "disabled",
-    });
+    const rowModel = sourceRow.getByText("claude-opus-4-6", { exact: true });
+    const modelReadout = form.locator("summary").filter({ hasText: /^claude-opus-4-6$/ });
+    const detail = "Reported on the last turn. Saved model: Provider default.";
+    await expect(rowModel).toBeVisible();
+    await expect(rowModel).toHaveAttribute("title", "claude-opus-4-6 · " + detail);
+    await expect(sourceRow).toHaveAccessibleDescription("claude-opus-4-6. " + detail);
+    await expect(modelReadout).toBeVisible();
+    await expect(form.getByText(detail, { exact: true })).not.toBeVisible();
+    const screenshots = process.env.WARDIAN_MODEL_READOUT_SCREENSHOTS;
+    if (screenshots) {
+      await page.getByTestId("agent-watchlist").screenshot({
+        path: path.join(screenshots, "desktop-model-roster.png"),
+        animations: "disabled",
+      });
+    }
+    await modelReadout.focus();
+    await page.keyboard.press("Enter");
+    await expect(form.getByText(detail, { exact: true })).toBeVisible();
+    if (screenshots) {
+      await modelReadout.locator("..").screenshot({
+        path: path.join(screenshots, "desktop-model-source.png"),
+        animations: "disabled",
+      });
+    }
 
     await page.getByLabel("Provider").selectOption("codex");
     const model = page.getByLabel("Model", { exact: true });

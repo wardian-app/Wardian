@@ -112,8 +112,12 @@ describe("ConfigureAgentPanel", () => {
     rerender(<ConfigureAgentPanel {...props} agents={[current]} telemetry={{ [agent.session_id]: metrics }} />);
     expect(screen.getByLabelText("Model")).toHaveValue("draft");
     expect(screen.getByLabelText(/Description/)).toHaveValue("Unsaved");
-    expect(screen.getByText("Last turn · actual")).toBeVisible();
-    expect(screen.getByText("Saved · saved")).toBeVisible();
+    const modelReadout = screen.getByText("actual", { exact: true });
+    expect(modelReadout).toBeVisible();
+    expect(modelReadout).toHaveAccessibleDescription("Reported on the last turn. Saved model: saved.");
+    expect(screen.getByText("Reported on the last turn. Saved model: saved.")).not.toBeVisible();
+    await user.click(modelReadout);
+    expect(screen.getByText("Reported on the last turn. Saved model: saved.")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
     expect(invokeMock).toHaveBeenCalledWith("update_agent_config", {
       newConfig: expect.objectContaining({ model: "draft", description: "Unsaved", resume_session: "new" }),
