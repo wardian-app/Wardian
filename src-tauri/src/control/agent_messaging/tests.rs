@@ -2188,7 +2188,7 @@ async fn paused_off_codex_start_settles_the_claim_with_one_failure_reply() {
 
 #[tokio::test]
 async fn startup_failure_after_generation_replacement_settles_exact_claim_without_replay() {
-    let _home = TestWardianHome::new_async().await;
+    let _home = TestWardianHome::in_memory_async().await;
     let state = AppState::new();
     agent(&state, "sender", "Sender").await;
     agent(&state, "receiver", "Receiver").await;

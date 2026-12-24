@@ -4193,7 +4193,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn headless_status_observations_follow_the_lease_lifecycle() {
-        let _home = TestWardianHome::new_async().await;
+        let _home = TestWardianHome::in_memory_async().await;
         let state = AppState::new();
         insert_test_agent(&state, "agent-1", "CoderOne", "Coder").await;
         {
