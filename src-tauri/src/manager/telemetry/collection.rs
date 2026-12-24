@@ -7,19 +7,53 @@ use crate::manager::claude::{claude_project_dirs, claude_session_log};
 mod resource_tests;
 mod resources;
 
+/// Check the original child, never a process reopened by PID. Its handle
+/// (or unreaped Unix child) pins the PID while the runtime owns it.
+fn managed_child(child: &mut dyn portable_pty::Child, pid: Option<u32>) -> bool {
+    if pid.is_none() || child.process_id() != pid {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // A process can exit with STILL_ACTIVE as its exit code. Check the
+        // signalled state directly, without duplicating a handle per tick.
+        child.as_raw_handle().is_some_and(|handle| {
+            // SAFETY: the child remains borrowed for this zero-time poll.
+            (unsafe { winapi::um::synchapi::WaitForSingleObject(handle.cast(), 0) })
+                == winapi::shared::winerror::WAIT_TIMEOUT
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(child.try_wait(), Ok(None))
+    }
+}
+
 pub(super) async fn collect_agent_metrics_with_sampler(
     state: &AppState,
-    sample_processes: impl FnOnce(
-            Arc<tokio::sync::Mutex<sysinfo::System>>,
-            Vec<String>,
-            Vec<(String, Option<u32>)>,
-        ) -> Option<SystemProcessSnapshot>
+    sample_processes: impl FnOnce(Arc<ProcessSampler>, Vec<String>, Vec<AgentRoot>) -> Option<SystemProcessSnapshot>
         + Send
         + 'static,
 ) -> (Vec<AgentTelemetry>, status::StatusFollowUp) {
     let collect_started = std::time::Instant::now();
-    let mut snapshots: Vec<AgentSnapshot> = {
-        let agents = state.agents.lock().await;
+    let (mut snapshots, agent_roots) = {
+        let mut agents = state.agents.lock().await;
+        let agent_roots = agents
+            .iter_mut()
+            .map(|(session, agent)| {
+                let pid = agent.process_id;
+                let managed = agent
+                    .child_process
+                    .as_deref_mut()
+                    .is_some_and(|child| managed_child(child, pid));
+                AgentRoot {
+                    session: session.clone(),
+                    pid,
+                    generation: agent.runtime_generation,
+                    managed,
+                }
+            })
+            .collect::<Vec<_>>();
         let snapshots: Vec<AgentSnapshot> = agents
             .iter()
             .map(|(sid, agent)| {
@@ -58,7 +92,7 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                 .map(|snapshot| (snapshot.session_id.clone(), snapshot.current_status.clone()))
                 .collect::<Vec<_>>(),
         );
-        snapshots
+        (snapshots, agent_roots)
     };
     for snapshot in &snapshots {
         snapshot.capture_initial_status(state);
@@ -78,20 +112,17 @@ pub(super) async fn collect_agent_metrics_with_sampler(
     let sys_metrics = state.system_metrics.clone();
     let result = tokio::task::spawn_blocking(move || {
         let pass_started = std::time::Instant::now();
-        let session_ids = snapshots
+        let mut session_ids = snapshots
             .iter()
             .map(|snap| snap.session_id.clone())
             .collect::<Vec<_>>();
+        session_ids.sort_unstable();
         let active_leases = wardian_core::conversation_lease::load_leases();
         let lease_now = chrono::Utc::now().to_rfc3339();
         let mut results = Vec::new();
         let mut provider_statuses = Vec::new();
         let mut background_captures = Vec::new();
         let mut last_user_query_timestamps = latest_user_query_timestamps();
-        let agent_roots = snapshots
-            .iter()
-            .map(|snap| (snap.session_id.clone(), snap.process_id))
-            .collect::<Vec<_>>();
         let system_snapshot = sample_processes(sys_metrics, session_ids, agent_roots);
         let mut slow_agents = Vec::new();
         observe_codex_indexes();
@@ -104,27 +135,18 @@ pub(super) async fn collect_agent_metrics_with_sampler(
             let mut mem = 0.0;
             let mut uptime = 0;
             let mut related_process_ids = BTreeSet::new();
+            let mut cpu_ready = false;
 
-            if let (Some(system_snapshot), Some(pid)) = (&system_snapshot, snap.process_id) {
-                #[cfg(windows)]
-                let discovered_roots = system_snapshot
-                    .session_roots
-                    .get(&snap.session_id)
-                    .cloned()
-                    .unwrap_or_default();
-                #[cfg(not(windows))]
-                let discovered_roots = Vec::new();
-
-                related_process_ids = collect_related_pids(
-                    Some(pid),
-                    &discovered_roots,
-                    &system_snapshot.children_map,
-                );
+            if let Some(system_snapshot) = &system_snapshot {
+                related_process_ids = system_snapshot.related(snap.process_id, &snap.session_id);
                 let mut raw_cpu = 0.0;
+                cpu_ready = !system_snapshot.uncertain.contains(&snap.session_id)
+                    && snap.process_id.is_none_or(|pid| system_snapshot.processes.contains_key(&pid));
                 let mut memory_bytes = 0_u64;
                 for pid in &related_process_ids {
                     if let Some(process) = system_snapshot.processes.get(pid) {
-                        raw_cpu += process.cpu_usage;
+                        cpu_ready &= process.cpu_usage.is_some();
+                        raw_cpu += process.cpu_usage.unwrap_or_default();
                         memory_bytes = memory_bytes.saturating_add(process.memory);
                         uptime = std::cmp::max(uptime, process.run_time);
                     }
@@ -132,19 +154,15 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                 cpu = normalize_cpu_usage(raw_cpu, system_snapshot.logical_cpu_count);
                 mem = bytes_to_mib(memory_bytes);
 
-                // Phase 3: Uptime Alignment
-                // If we have a 'Born' date, calculate total lifetime uptime while active.
-                // Otherwise, fallback to the OS process runtime gathered above.
-                if let Ok(born_lock) = snap.init_timestamp.lock() {
-                    if let Some(ref born_str) = *born_lock {
-                        if let Ok(born_dt) = chrono::DateTime::parse_from_rfc3339(born_str) {
-                            let now = chrono::Utc::now();
-                            let duration =
-                                now.signed_duration_since(born_dt.with_timezone(&chrono::Utc));
-                            let secs = duration.num_seconds();
-                            if secs > 0 {
-                                uptime = secs as u64;
-                            }
+                // Align lifetime with the active runtime's birth when available.
+                if !related_process_ids.is_empty() {
+                    let born = snap.init_timestamp.lock().ok().and_then(|value| {
+                        chrono::DateTime::parse_from_rfc3339(value.as_deref()?).ok()
+                    });
+                    if let Some(born) = born {
+                        let secs = chrono::Utc::now().signed_duration_since(born).num_seconds();
+                        if secs > 0 {
+                            uptime = secs as u64;
                         }
                     }
                 }
@@ -158,11 +176,9 @@ pub(super) async fn collect_agent_metrics_with_sampler(
 
             // Detect whether the agent process is still alive. If system sampling
             // is skipped, liveness is unknown and must not force a status change.
-            let process_alive = system_snapshot.as_ref().map(|system_snapshot| {
-                related_process_ids
-                    .iter()
-                    .any(|pid| system_snapshot.processes.contains_key(pid))
-            });
+            let process_alive = system_snapshot.as_ref()
+                .filter(|sample| !sample.uncertain.contains(&snap.session_id))
+                .map(|sample| related_process_ids.iter().any(|pid| sample.processes.contains_key(pid)));
 
             let mut q_count = *snap.query_count.lock().unwrap();
             let mut i_ts = snap.init_timestamp.lock().unwrap().clone();
@@ -617,7 +633,8 @@ pub(super) async fn collect_agent_metrics_with_sampler(
             if (snap.provider == "opencode"
                 || snap.provider == "claude"
                 || snap.provider == "antigravity")
-                && (snap.process_id.is_none() || process_alive == Some(true))
+                && ((snap.process_id.is_none() && related_process_ids.is_empty() && system_snapshot.is_some())
+                    || (process_alive == Some(true) && cpu_ready))
             {
                 let current_status = snap.telemetry_status();
                 let last_output_at = *snap.last_output_at.lock().unwrap();

@@ -27,6 +27,45 @@ Located in `src-tauri/src/state/app_state.rs`, the `AppState` is managed as a Ta
   design record `docs/specs/2026-09-09-provider-log-forward-acquisition.md`
   defines the bounded cursor, continuity, and privacy contract.
 
+### Process telemetry
+
+Creating app state starts with an empty sampler. The first telemetry tick
+discovers process relationships, then samples memory and CPU counters for the
+application and tracked trees. The application total excludes agent trees.
+The inventory refreshes after 30 seconds or a roster, PID or generation
+change. Windows session marker discovery has a separate 60-second interval
+and invalidates on session membership changes.
+
+When a cached tree loses its last sampled process, one structural refresh
+checks all such trees for surviving children before publishing Off. It shares
+the original time budget and leaves Windows marker discovery on its own
+schedule. On Windows a separate Tool Help snapshot must reach normal
+exhaustion. Discovery must cover its PIDs and parent edges for current
+trees and previously tracked processes, including reparented descendants.
+Only confirmed exits outside these trees may be missing, since an unobserved
+process could carry a session marker. An interrupted walk or unresolved
+disagreement leaves liveness unknown and preserves
+the previous inventory, status and last PID. A previously empty tree cannot
+repeat a negative from cache.
+The managed child must confirm the root PID before its first observed start
+time can establish ownership. Unconfirmed or incomplete samples cannot
+establish inactivity.
+
+If a parent exits and the OS reparents a known descendant, the sampler keeps
+the descendant with the same runtime while its PID and nonzero start time
+still match. A child that starts and is reparented between scans can leave
+no observed relationship to its original parent.
+
+CPU is a delta between spaced samples of the same process, normalized across
+logical processors. Windows reads cumulative process times directly to avoid
+a system-wide CPU query per process. Memory and liveness can be available
+before the first CPU interval. A display zero during warm-up or a cached
+value during a gap cannot establish inactivity or authorize sleep.
+
+The status pass waits up to three seconds. A slow collector retains its
+permit until completion. Overlapping passes skip sampling, keep liveness
+unknown and can reuse display values for the same runtime.
+
 ## 🤖 ActiveAgent (The Session Handle)
 Located in `src-tauri/src/state/active_agent.rs`, this struct represents a single live or hibernating agent session.
 

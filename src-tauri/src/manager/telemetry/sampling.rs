@@ -1,6 +1,6 @@
 //! Bounds how long a status pass waits for the operating system's process table.
 
-use super::{refresh_system_process_snapshot, SystemProcessSnapshot};
+use super::{AgentRoot, ProcessSampler, SystemProcessSnapshot};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,21 +51,24 @@ fn sample_within_budget<T: Send + 'static>(
     }
 }
 
-/// [`refresh_system_process_snapshot`] under [`PROCESS_SAMPLE_BUDGET`].
+/// Reserve the collector before spawning. A timed-out worker retains the permit
+/// until its OS calls finish, even if the caller stops waiting.
 pub(super) fn sample_processes(
-    sys_metrics: Arc<tokio::sync::Mutex<sysinfo::System>>,
+    sys_metrics: Arc<ProcessSampler>,
     session_ids: Vec<String>,
-    agent_roots: Vec<(String, Option<u32>)>,
+    agent_roots: Vec<AgentRoot>,
 ) -> Option<SystemProcessSnapshot> {
+    let mut collector = sys_metrics.collector.clone().try_lock_owned().ok()?;
     sample_within_budget(PROCESS_SAMPLE_BUDGET, move || {
-        refresh_system_process_snapshot(&sys_metrics, &session_ids, &agent_roots)
+        let snapshot = collector.refresh(&session_ids, &agent_roots)?;
+        sys_metrics.update_app(&snapshot, &agent_roots);
+        Some(snapshot)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn a_sample_within_budget_is_returned() {
@@ -76,31 +79,21 @@ mod tests {
 
     #[test]
     fn a_sample_that_overruns_returns_none_without_waiting_for_it() {
-        let finished = Arc::new(AtomicBool::new(false));
-        let signal = finished.clone();
-        let started = std::time::Instant::now();
-
-        let sample = sample_within_budget(Duration::from_millis(50), move || {
-            std::thread::sleep(Duration::from_millis(600));
-            signal.store(true, Ordering::SeqCst);
+        let sampler = Arc::new(ProcessSampler::default());
+        let permit = sampler.collector.clone().try_lock_owned().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let sample = sample_within_budget(Duration::from_millis(10), move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(permit);
+            finished.send(()).unwrap();
             Some(7)
         });
-
         assert_eq!(sample, None);
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the pass must not wait out the slow sample"
-        );
-        // The slow refresh still completes in the background, so whatever it
-        // stores in the shared caches reaches later passes.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !finished.load(Ordering::SeqCst) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "sample never finished"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(sample_processes(sampler.clone(), vec![], vec![]).is_none());
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(sampler.collector.try_lock().is_ok());
     }
 
     #[test]

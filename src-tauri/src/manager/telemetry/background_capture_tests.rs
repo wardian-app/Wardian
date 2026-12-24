@@ -8,12 +8,14 @@ use std::task::Poll;
 mod adoption_throughput_tests;
 
 fn stopped_sample(
-    _: Arc<tokio::sync::Mutex<sysinfo::System>>,
+    _: Arc<ProcessSampler>,
     _: Vec<String>,
-    _: Vec<(String, Option<u32>)>,
+    _: Vec<AgentRoot>,
 ) -> Option<SystemProcessSnapshot> {
     Some(SystemProcessSnapshot {
         logical_cpu_count: 1,
+        retired: HashSet::new(),
+        uncertain: HashSet::new(),
         children_map: Arc::new(HashMap::new()),
         processes: Arc::new(HashMap::new()),
         sys_refresh: std::time::Duration::ZERO,

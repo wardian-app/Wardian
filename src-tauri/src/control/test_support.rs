@@ -246,17 +246,29 @@ impl TestWardianHome {
     }
 
     fn from_guard(lock: tokio::sync::MutexGuard<'static, ()>) -> Self {
-        let temp = tempfile::tempdir().expect("temp wardian home");
-        let previous_home = std::env::var_os("WARDIAN_HOME");
-        std::env::set_var("WARDIAN_HOME", temp.path());
-        let fixture = Self {
-            _lock: lock,
-            previous_home,
-            _temp: temp,
-        };
+        let fixture = Self::isolated_home(lock);
         wardian_core::db::init_db_at_path(&fixture.path().join("state.db"))
             .expect("init test database");
         fixture
+    }
+
+    /// For tests using only the shared connection. A file-backed home is
+    /// required when opening other connections or exercising persistence.
+    pub(crate) async fn in_memory_async() -> Self {
+        let fixture = Self::isolated_home(crate::utils::wardian_test_env_lock_async().await);
+        wardian_core::db::init_db_at_path(Path::new(":memory:")).expect("init in-memory test DB");
+        fixture
+    }
+
+    fn isolated_home(lock: tokio::sync::MutexGuard<'static, ()>) -> Self {
+        let temp = tempfile::tempdir().expect("temp wardian home");
+        let previous_home = std::env::var_os("WARDIAN_HOME");
+        std::env::set_var("WARDIAN_HOME", temp.path());
+        Self {
+            _lock: lock,
+            previous_home,
+            _temp: temp,
+        }
     }
 
     pub(crate) fn path(&self) -> &std::path::Path {

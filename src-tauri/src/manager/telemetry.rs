@@ -20,6 +20,9 @@ use crate::providers::pi::PiProvider;
 #[path = "telemetry/background_capture_tests.rs"]
 mod background_capture_tests;
 mod collection;
+mod inventory;
+use inventory::AgentRoot;
+pub(crate) use inventory::ProcessSampler;
 mod log_read;
 pub(crate) mod model;
 use collection::collect_agent_metrics_with_sampler;
@@ -57,73 +60,6 @@ static TELEMETRY_AGENT_WORK_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLo
 
 static GEMINI_FALLBACK_SCAN_ATTEMPTS: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
     OnceLock::new();
-
-static LAST_APP_TELEMETRY: OnceLock<Mutex<AppTelemetry>> = OnceLock::new();
-
-fn last_app_telemetry_cache() -> &'static Mutex<AppTelemetry> {
-    LAST_APP_TELEMETRY.get_or_init(|| {
-        Mutex::new(AppTelemetry {
-            cpu_usage: 0.0,
-            memory_mb: 0.0,
-        })
-    })
-}
-
-#[cfg(windows)]
-struct SessionRootsCache {
-    roots: HashMap<String, Vec<u32>>,
-    refreshed_at: std::time::Instant,
-    session_key: Vec<String>,
-}
-
-#[cfg(windows)]
-static SESSION_ROOTS_CACHE: OnceLock<Mutex<Option<SessionRootsCache>>> = OnceLock::new();
-
-#[cfg(windows)]
-fn session_roots_cache() -> &'static Mutex<Option<SessionRootsCache>> {
-    SESSION_ROOTS_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(windows)]
-fn sorted_session_key(session_ids: &[String]) -> Vec<String> {
-    let mut key = session_ids.to_vec();
-    key.sort_unstable();
-    key
-}
-
-#[cfg(windows)]
-fn session_root_discovery_due(session_ids: &[String]) -> bool {
-    let Ok(cache) = session_roots_cache().lock() else {
-        return true;
-    };
-    match cache.as_ref() {
-        Some(cache) => {
-            cache.refreshed_at.elapsed() >= SESSION_ROOT_DISCOVERY_TTL
-                || cache.session_key != sorted_session_key(session_ids)
-        }
-        None => true,
-    }
-}
-
-#[cfg(windows)]
-fn cached_session_roots() -> HashMap<String, Vec<u32>> {
-    session_roots_cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.as_ref().map(|cache| cache.roots.clone()))
-        .unwrap_or_default()
-}
-
-#[cfg(windows)]
-fn store_session_roots(session_ids: &[String], roots: HashMap<String, Vec<u32>>) {
-    if let Ok(mut cache) = session_roots_cache().lock() {
-        *cache = Some(SessionRootsCache {
-            roots,
-            refreshed_at: std::time::Instant::now(),
-            session_key: sorted_session_key(session_ids),
-        });
-    }
-}
 
 /// Cap the fallback scan to the most recently modified chat files; a session
 /// being discovered was active recently, and unbounded scans have to read
@@ -767,7 +703,8 @@ impl AgentSnapshot {
 
 #[derive(Debug, Clone)]
 struct ProcessSample {
-    cpu_usage: f32,
+    // No interval yet, or a counter could not be read. Never evidence of inactivity.
+    cpu_usage: Option<f32>,
     memory: u64,
     run_time: u64,
 }
@@ -783,7 +720,9 @@ struct ProcessMarkerSnapshot {
 
 #[derive(Debug, Clone)]
 struct SystemProcessSnapshot {
+    uncertain: HashSet<String>,
     logical_cpu_count: usize,
+    retired: HashSet<String>,
     children_map: Arc<HashMap<u32, Vec<u32>>>,
     processes: Arc<HashMap<u32, ProcessSample>>,
     sys_refresh: std::time::Duration,
@@ -791,59 +730,22 @@ struct SystemProcessSnapshot {
     session_roots: HashMap<String, Vec<u32>>,
 }
 
-#[derive(Debug, Clone)]
-struct ProcessInventoryCache {
-    agent_key: Vec<(String, Option<u32>)>,
-    children_map: Arc<HashMap<u32, Vec<u32>>>,
-    processes: Arc<HashMap<u32, ProcessSample>>,
-    logical_cpu_count: usize,
-    refreshed_at: std::time::Instant,
-}
-
-static PROCESS_INVENTORY_CACHE: OnceLock<Mutex<Option<ProcessInventoryCache>>> = OnceLock::new();
-
-fn process_inventory_cache() -> &'static Mutex<Option<ProcessInventoryCache>> {
-    PROCESS_INVENTORY_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn process_inventory_agent_key(
-    agent_roots: &[(String, Option<u32>)],
-) -> Vec<(String, Option<u32>)> {
-    let mut key = agent_roots.to_vec();
-    key.sort_unstable();
-    key
-}
-
-fn tracked_process_ids(
-    cache: &ProcessInventoryCache,
-    agent_roots: &[(String, Option<u32>)],
-) -> BTreeSet<u32> {
-    let mut tracked = BTreeSet::new();
-    // App telemetry reuses the same system sample. Keep the desktop process
-    // tree current on fast refreshes without refreshing unrelated processes.
-    tracked.extend(collect_related_pids(
-        Some(std::process::id()),
-        &[],
-        cache.children_map.as_ref(),
-    ));
-    #[cfg(windows)]
-    let session_roots = cached_session_roots();
-    for (session_id, process_id) in agent_roots {
+impl SystemProcessSnapshot {
+    fn related(&self, pid: Option<u32>, session: &str) -> BTreeSet<u32> {
         #[cfg(windows)]
-        let discovered_roots = session_roots
-            .get(session_id)
+        let discovered = self
+            .session_roots
+            .get(session)
             .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .unwrap_or_default();
         #[cfg(not(windows))]
-        let discovered_roots: &[u32] = &[];
-
-        tracked.extend(collect_related_pids(
-            *process_id,
-            discovered_roots,
-            cache.children_map.as_ref(),
-        ));
+        let discovered = &[];
+        collect_related_pids(
+            pid.filter(|_| !self.retired.contains(session)),
+            discovered,
+            &self.children_map,
+        )
     }
-    tracked
 }
 
 struct TelemetryAgentWorkGuard {
@@ -904,197 +806,6 @@ fn discover_session_roots_from_process_markers(
     }
 
     roots
-}
-
-fn refresh_system_process_snapshot(
-    sys_metrics: &tokio::sync::Mutex<sysinfo::System>,
-    #[cfg_attr(not(windows), allow(unused_variables))] session_ids: &[String],
-    agent_roots: &[(String, Option<u32>)],
-) -> Option<SystemProcessSnapshot> {
-    let mut sys = match sys_metrics.try_lock() {
-        Ok(sys) => sys,
-        Err(_) => {
-            crate::utils::logging::log_debug(
-                "[Wardian] Telemetry skipped system sampling because previous refresh is still running",
-            );
-            return None;
-        }
-    };
-
-    let agent_key = process_inventory_agent_key(agent_roots);
-    let mut inventory_cache = process_inventory_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let inventory_due = inventory_cache.as_ref().is_none_or(|cache| {
-        cache.agent_key != agent_key
-            || cache.refreshed_at.elapsed() >= PROCESS_INVENTORY_REFRESH_TTL
-    });
-    #[cfg(windows)]
-    // Process-ID changes invalidate the lightweight inventory cache, but they
-    // do not mean that every process's command line and environment need to
-    // be re-read. Provider restarts are common, and coupling them to marker
-    // discovery turns a cheap inventory refresh into an expensive Windows PEB
-    // scan. Marker discovery has its own session/TTL invalidation above.
-    let discovery_due = session_root_discovery_due(session_ids);
-    #[cfg(not(windows))]
-    let discovery_due = false;
-
-    // A full refresh walks every process and, when discovery is due, reads
-    // every command line/environment block. Between those refreshes, sample
-    // only the last known agent trees. New descendants are picked up on the
-    // next inventory refresh, while existing agents retain five-second CPU,
-    // memory, and liveness updates.
-    let refresh_kind = sysinfo::ProcessRefreshKind::nothing()
-        .with_cpu()
-        .with_memory();
-    #[cfg(windows)]
-    let refresh_kind = if discovery_due {
-        refresh_kind
-            .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
-            .with_environ(sysinfo::UpdateKind::OnlyIfNotSet)
-    } else {
-        refresh_kind
-    };
-    let sys_refresh_started = std::time::Instant::now();
-    if inventory_due || discovery_due {
-        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, refresh_kind);
-    } else {
-        let tracked = tracked_process_ids(
-            inventory_cache
-                .as_ref()
-                .expect("an inventory cache is required for a tracked refresh"),
-            agent_roots,
-        );
-        let tracked_pids = tracked
-            .iter()
-            .map(|pid| sysinfo::Pid::from_u32(*pid))
-            .collect::<Vec<_>>();
-        if !tracked_pids.is_empty() {
-            sys.refresh_processes_specifics(
-                sysinfo::ProcessesToUpdate::Some(&tracked_pids),
-                true,
-                refresh_kind,
-            );
-        }
-    }
-    let sys_refresh = sys_refresh_started.elapsed();
-
-    if !inventory_due && !discovery_due {
-        let tracked = tracked_process_ids(
-            inventory_cache
-                .as_ref()
-                .expect("an inventory cache is required for a tracked refresh"),
-            agent_roots,
-        );
-        let mut processes = inventory_cache
-            .as_ref()
-            .expect("an inventory cache is required for a tracked refresh")
-            .processes
-            .as_ref()
-            .clone();
-        for pid in tracked {
-            let key = sysinfo::Pid::from_u32(pid);
-            if let Some(process) = sys.process(key) {
-                processes.insert(
-                    pid,
-                    ProcessSample {
-                        cpu_usage: process.cpu_usage(),
-                        memory: process.memory(),
-                        run_time: process.run_time(),
-                    },
-                );
-            } else {
-                processes.remove(&pid);
-            }
-        }
-        let processes = Arc::new(processes);
-        let cache = inventory_cache
-            .as_mut()
-            .expect("an inventory cache is required for a tracked refresh");
-        cache.processes = processes.clone();
-        return Some(SystemProcessSnapshot {
-            logical_cpu_count: cache.logical_cpu_count,
-            children_map: cache.children_map.clone(),
-            processes,
-            sys_refresh,
-            #[cfg(windows)]
-            session_roots: cached_session_roots(),
-        });
-    }
-
-    let logical_cpu_count = sys.cpus().len();
-    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-    #[cfg(windows)]
-    let mut process_markers = Vec::new();
-
-    for (pid, process) in sys.processes() {
-        let pid = pid.as_u32();
-        if let Some(parent) = process.parent() {
-            children_map.entry(parent.as_u32()).or_default().push(pid);
-        }
-        #[cfg(windows)]
-        if discovery_due {
-            process_markers.push(ProcessMarkerSnapshot {
-                pid,
-                process_name: process.name().to_string_lossy().to_string(),
-                command_line: process
-                    .cmd()
-                    .iter()
-                    .map(|part| part.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                environ: process
-                    .environ()
-                    .iter()
-                    .map(|entry| entry.to_string_lossy().to_string())
-                    .collect::<Vec<_>>(),
-            });
-        }
-    }
-
-    #[cfg(windows)]
-    let session_roots = if discovery_due {
-        let roots = discover_session_roots_from_process_markers(session_ids, &process_markers);
-        store_session_roots(session_ids, roots.clone());
-        roots
-    } else {
-        cached_session_roots()
-    };
-
-    let mut cache = ProcessInventoryCache {
-        agent_key,
-        children_map: Arc::new(children_map),
-        processes: Arc::new(HashMap::new()),
-        logical_cpu_count,
-        refreshed_at: std::time::Instant::now(),
-    };
-    let tracked = tracked_process_ids(&cache, agent_roots);
-    let processes = tracked
-        .into_iter()
-        .filter_map(|pid| {
-            sys.process(sysinfo::Pid::from_u32(pid)).map(|process| {
-                (
-                    pid,
-                    ProcessSample {
-                        cpu_usage: process.cpu_usage(),
-                        memory: process.memory(),
-                        run_time: process.run_time(),
-                    },
-                )
-            })
-        })
-        .collect::<HashMap<_, _>>();
-    cache.processes = Arc::new(processes);
-    let snapshot = SystemProcessSnapshot {
-        logical_cpu_count,
-        children_map: cache.children_map.clone(),
-        processes: cache.processes.clone(),
-        sys_refresh,
-        #[cfg(windows)]
-        session_roots,
-    };
-    *inventory_cache = Some(cache);
-    Some(snapshot)
 }
 
 fn set_snapshot_status_from_log(snap: &AgentSnapshot, next_status: &str, is_initial_replay: bool) {
@@ -1418,92 +1129,7 @@ pub(crate) fn commit_telemetry_status_observation(
 }
 
 pub async fn get_app_metrics(state: &AppState) -> AppTelemetry {
-    let agent_roots: Vec<(String, u32)> = {
-        let agents = state.agents.lock().await;
-        agents
-            .iter()
-            .filter_map(|(session_id, agent)| {
-                agent
-                    .process_id
-                    .map(|process_id| (session_id.clone(), process_id))
-            })
-            .collect()
-    };
-    let sys_metrics = state.system_metrics.clone();
-    tokio::task::spawn_blocking(move || {
-        // Reuse the snapshot refreshed by get_all_metrics in the telemetry loop.
-        // Refreshing again immediately would reset sysinfo's CPU deltas.
-        let Ok(sys) = sys_metrics.try_lock() else {
-            crate::utils::logging::log_debug(
-                "[Wardian] App telemetry reusing last sample because system sampling is still running",
-            );
-            return last_app_telemetry_cache()
-                .lock()
-                .map(|telemetry| telemetry.clone())
-                .unwrap_or(AppTelemetry {
-                    cpu_usage: 0.0,
-                    memory_mb: 0.0,
-                });
-        };
-        let logical_cpu_count = sys.cpus().len();
-
-        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (pid, process) in sys.processes() {
-            if let Some(parent) = process.parent() {
-                children_map
-                    .entry(parent.as_u32())
-                    .or_default()
-                    .push(pid.as_u32());
-            }
-        }
-
-        let mut excluded_roots: BTreeSet<u32> = BTreeSet::new();
-        // Reuse the marker-discovered roots cached by the telemetry loop;
-        // rebuilding them here would re-convert every process's environment
-        // block on each tick.
-        #[cfg(windows)]
-        let session_roots = cached_session_roots();
-        for (session_id, process_id) in &agent_roots {
-            excluded_roots.insert(*process_id);
-            #[cfg(not(windows))]
-            let _ = session_id;
-            #[cfg(windows)]
-            {
-                for discovered_pid in session_roots
-                    .get(session_id)
-                    .into_iter()
-                    .flat_map(|pids| pids.iter().copied())
-                {
-                    excluded_roots.insert(discovered_pid);
-                }
-            }
-        }
-        let excluded_roots: Vec<u32> = excluded_roots.into_iter().collect();
-        let related_process_ids =
-            collect_app_process_pids(std::process::id(), &excluded_roots, &children_map);
-        let mut raw_cpu = 0.0;
-        let mut memory_bytes = 0_u64;
-        for pid in &related_process_ids {
-            if let Some(process) = sys.process(sysinfo::Pid::from_u32(*pid)) {
-                raw_cpu += process.cpu_usage();
-                memory_bytes = memory_bytes.saturating_add(process.memory());
-            }
-        }
-
-        let telemetry = AppTelemetry {
-            cpu_usage: normalize_cpu_usage(raw_cpu, logical_cpu_count),
-            memory_mb: bytes_to_mib(memory_bytes),
-        };
-        if let Ok(mut last) = last_app_telemetry_cache().lock() {
-            *last = telemetry.clone();
-        }
-        telemetry
-    })
-    .await
-    .unwrap_or(AppTelemetry {
-        cpu_usage: 0.0,
-        memory_mb: 0.0,
-    })
+    state.system_metrics.app_metrics()
 }
 
 #[cfg(test)]

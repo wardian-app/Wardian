@@ -2998,7 +2998,7 @@ mod tests {
             2
         );
 
-        let state = AppState::with_system_metrics(sysinfo::System::new());
+        let state = AppState::default();
         let desktop = crate::commands::inbox::list_automation_inbox_terminal_runs_page(0)
             .await
             .unwrap()
@@ -3176,7 +3176,7 @@ mod tests {
         );
         save_persisted_queue_items(&saved).unwrap();
 
-        let state = AppState::with_system_metrics(sysinfo::System::new());
+        let state = AppState::default();
         let runtime = remote_runtime_inbox_items(&state).await.unwrap();
         state.set_remote_inbox_runtime_items(0, runtime);
         let visible = remote_queue_items(&state).await.unwrap();
@@ -3244,7 +3244,7 @@ mod tests {
         unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
         wardian_core::db::init_db_at_path(std::path::Path::new(":memory:"))
             .expect("initialize state db");
-        let state = AppState::with_system_metrics(sysinfo::System::new());
+        let state = AppState::default();
         let notification = state
             .interactions
             .create_notification_durable(
