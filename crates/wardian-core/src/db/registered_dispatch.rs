@@ -11,7 +11,7 @@ mod coupled;
 pub use coupled::{
     cancel_coupled_prepared, lookup_coupled_dispatch, record_coupled_closure,
     record_coupled_effect, release_coupled_dispatch, CapacityBinding, CoupledClosure,
-    CoupledDispatch, CoupledDispatchIdentity, CoupledDispatchRecord, DispatchEffect,
+    CoupledDispatch, CoupledDispatchIdentity, CoupledDispatchRecord, CoupledEffect, DispatchEffect,
     DispatchEffectEvidence, RegisteredInvocation,
 };
 

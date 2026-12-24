@@ -4,8 +4,11 @@ use crate::conversation_lease::{
     ConversationLease, ConversationLeaseOwner,
 };
 use crate::db::get_db_conn;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use std::error::Error;
+use std::time::Duration;
 
 /// Immutable invocation and conversation identity selected before acquisition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +88,30 @@ pub struct CoupledDispatch {
     identity: CoupledDispatchIdentity,
 }
 
+/// One-use transition supplied only after pinning the lease. Commit it inside
+/// W05's short exact-receipt permission gate.
+pub struct CoupledEffect<'a> {
+    conn: &'a Connection,
+    identity: &'a CoupledDispatchIdentity,
+    lease: &'a ConversationLease,
+    capacity: &'a CapacityBinding,
+    admitted: &'a mut bool,
+}
+
+impl CoupledEffect<'_> {
+    /// Commit while W05 serializes cancellation against this receipt. This
+    /// connection never waits for a SQLite busy lock or takes the shared
+    /// journal mutex. A failed commit confers no launch permission.
+    pub fn commit(self, current_capacity: &CapacityBinding) -> Result<(), String> {
+        if current_capacity != self.capacity {
+            return Err("live capacity receipt does not match the coupled dispatch".into());
+        }
+        *self.admitted = begin_effect(self.conn, self.identity, self.lease, self.capacity)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
 type DbResult<T> = Result<T, Box<dyn Error>>;
 
 impl CoupledDispatch {
@@ -113,9 +140,10 @@ impl CoupledDispatch {
     }
 
     /// Call under lifecycle exclusion immediately before the provider effect.
-    /// The caller must keep current trigger, cancellation, owner, and W05
-    /// authority fenced through this transition and through the actual effect.
-    /// The callback checks current W05 authority for the exact submitted record.
+    /// Pin the exact lease before entering W05's short permission gate. The
+    /// callback must commit the transition inside that gate, after validating
+    /// the live submitted receipt and cancellation state. Release the W05
+    /// writer before spawn, with lifecycle and owner exclusion still held.
     /// Only a successful true result allows the original caller to proceed.
     /// Every other result requires reconciliation before any retry.
     pub fn begin_effect(
@@ -123,20 +151,41 @@ impl CoupledDispatch {
         lease: &ConversationLease,
         capacity: &CapacityBinding,
         now: &str,
-        verify_current_capacity: impl FnOnce(&CapacityBinding) -> Result<bool, String>,
+        with_capacity_permission: impl FnOnce(CoupledEffect<'_>) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let ready = journal(|conn| {
+        let db_path = journal(|conn| {
             let record = require_attempt(conn, &self.identity)?;
-            Ok(ready_for_effect(&record, lease, capacity))
+            if !ready_for_effect(&record, lease, capacity) {
+                return Ok(None);
+            }
+            Ok(Some(
+                conn.path()
+                    .filter(|path| !path.is_empty())
+                    .ok_or("coupled dispatch requires a durable journal connection")?
+                    .to_owned(),
+            ))
         })?;
-        if !ready {
+        let Some(db_path) = db_path else {
             return Ok(false);
-        }
+        };
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|error| error.to_string())?;
+        conn.busy_timeout(Duration::ZERO)
+            .map_err(|error| error.to_string())?;
+        // This connection commits independently of W05 and must retain the
+        // same durability as the primary file-backed journal.
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|error| error.to_string())?;
         pin_registered_dispatch_lease(lease, now)?;
-        if !verify_current_capacity(capacity)? {
-            return Ok(false);
-        }
-        journal(|conn| begin_effect(conn, &self.identity, lease, capacity))
+        let mut admitted = false;
+        with_capacity_permission(CoupledEffect {
+            conn: &conn,
+            identity: &self.identity,
+            lease,
+            capacity,
+            admitted: &mut admitted,
+        })?;
+        Ok(admitted)
     }
 }
 
