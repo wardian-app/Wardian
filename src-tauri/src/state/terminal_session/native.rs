@@ -269,7 +269,7 @@ mod tests {
         );
 
         let (result, ()) = tokio::join!(
-            broker.send_composer_input("fixture", generation, b"next".to_vec()),
+            broker.send_composer_input_fenced("fixture", generation, b"next".to_vec(), None),
             async {
                 let input = input_rx.recv().await.unwrap();
                 let written = input.write_with(|bytes| {

@@ -388,13 +388,6 @@ impl PiBridgeOwner {
         let _ = self.command_tx.try_send(BridgeCommand::Shutdown);
     }
 
-    pub async fn deliver(
-        &self,
-        envelope: NativeMessageEnvelope,
-    ) -> Result<PiBridgeReceipt, PiBridgeError> {
-        self.deliver_with_authority(envelope, None).await
-    }
-
     pub(crate) async fn deliver_with_authority(
         &self,
         envelope: NativeMessageEnvelope,

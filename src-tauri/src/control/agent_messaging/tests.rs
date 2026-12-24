@@ -1,5 +1,5 @@
 //! Messaging authorization, ownership, correlation, and queue progression tests.
-use super::super::test_support::TestWardianHome;
+use super::super::test_support::{next_pending_task_id, TestWardianHome};
 use super::*;
 use crate::control::tests::install_test_terminal_runtime;
 use std::sync::{
@@ -1393,11 +1393,7 @@ async fn request_context_dispatches_pending_opencode_worker() {
             .map(|record| record.phase),
         Some(NativeDeliveryPhase::ProviderAccepted)
     );
-    assert!(
-        store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(next_pending_task_id("receiver").unwrap().is_none());
 
     assert_eq!(owner(&admitted.record.id), "provider_accepted");
     let debug_log = std::fs::read_to_string(home.path().join("wardian_debug.log"))
@@ -1554,11 +1550,7 @@ async fn attached_opencode_terminal_native_phase_does_not_replay_or_release_task
     assert_eq!(stored_status(&failed_task.record.id), "awaiting_reply");
     assert_eq!(stored_status(&uncertain_task.record.id), "awaiting_reply");
     assert_eq!(stored_status(&dispatching_task.record.id), "awaiting_reply");
-    assert!(
-        store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(next_pending_task_id("receiver").unwrap().is_none());
     assert_eq!(post_count.load(Ordering::SeqCst), 0);
     assert_eq!(
         wardian_core::db::native_delivery(&dispatching_task.record.id)
@@ -1832,11 +1824,11 @@ async fn off_info_stays_off_task_receipt_is_async_and_receiver_reply_is_correlat
             .status,
         "off"
     );
-    assert!(
-        store::with_db(|conn| store::claim_next_task(conn, "receiver", 0))
-            .unwrap()
-            .is_none()
-    );
+    assert!(store::with_db(
+        |conn| store::claim_next_task_matching(conn, "receiver", 0, |_, _| true)
+    )
+    .unwrap()
+    .is_none());
     // An admission must return even while the receiver's lifecycle is owned.
     // Awaiting execution here would block on this guard and fail the timeout.
     let lifecycle = state.lock_agent_lifecycle("receiver").await;
@@ -1875,11 +1867,11 @@ async fn off_info_stays_off_task_receipt_is_async_and_receiver_reply_is_correlat
     assert_eq!(received.messages[0].message.as_bytes(), literal.as_bytes());
     assert_eq!(received.messages[1].interaction_id, request_id);
     assert_eq!(owner(&request_id), "receiver_available");
-    assert!(
-        store::with_db(|conn| store::claim_next_task(conn, "receiver", 0))
-            .unwrap()
-            .is_none()
-    );
+    assert!(store::with_db(
+        |conn| store::claim_next_task_matching(conn, "receiver", 0, |_, _| true)
+    )
+    .unwrap()
+    .is_none());
     assert_eq!(receive(&state, "receiver").await, received);
     let reply_request = || Request::Reply {
         request_id: request_id.clone(),
@@ -2696,11 +2688,7 @@ async fn concurrent_off_tasks_progress_after_lease_release_without_idle_event() 
         "started\nstarted\n"
     );
     assert!(!active_conversation_lease_for_delivery(&info));
-    assert!(
-        store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(next_pending_task_id("receiver").unwrap().is_none());
     let rows: Vec<(String, String)> = store::with_db(|conn| {
         let mut statement = conn.prepare("SELECT d.owner,i.status FROM agent_message_delivery d JOIN interactions i ON i.id=d.interaction_id WHERE d.operation='followup_task'")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -3112,11 +3100,7 @@ async fn retired_records_survive_restore_and_idle_without_pty_or_v2_replay() {
             "legacy restore/idle must never write PTY"
         );
         assert!(receive(&restored, "receiver").await.messages.is_empty());
-        assert!(
-            store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(next_pending_task_id("receiver").unwrap().is_none());
         assert_eq!(wardian_core::db::list_mailbox_messages().unwrap(), rows);
         assert_eq!(
             wardian_core::db::list_interaction_records().unwrap(),

@@ -257,6 +257,17 @@ pub struct NativeSessionSpec {
     pub config: AgentConfig,
 }
 
+/// A canonical message for an attached OpenCode owner generation.
+pub(crate) struct OpenCodeFollowup<'a> {
+    pub target_agent_id: &'a str,
+    pub generation: u64,
+    pub message_id: &'a str,
+    pub context: &'a str,
+    pub config: &'a AgentConfig,
+    pub workspace: &'a std::path::Path,
+    pub authority: Option<&'a super::admission::ProviderWriteAuthority>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeDispatchReceipt {
     pub record: NativeDeliveryRecord,
@@ -1466,17 +1477,19 @@ impl NativeDeliveryBroker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn opencode_http_followup(
         &self,
-        target_agent_id: &str,
-        generation: u64,
-        message_id: &str,
-        context: &str,
-        config: &AgentConfig,
-        workspace: &std::path::Path,
-        authority: Option<&super::admission::ProviderWriteAuthority>,
+        request: OpenCodeFollowup<'_>,
     ) -> Result<String, NativeBrokerError> {
+        let OpenCodeFollowup {
+            target_agent_id,
+            generation,
+            message_id,
+            context,
+            config,
+            workspace,
+            authority,
+        } = request;
         let context: Value = serde_json::from_str(context).map_err(|parse_error| {
             error(
                 NativeDeliveryErrorCode::UnsupportedOperation,

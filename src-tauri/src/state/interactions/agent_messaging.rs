@@ -314,32 +314,6 @@ impl InteractionState {
     /// Only the in-process automation runner can select host provenance; control
     /// requests still pass managed-agent authentication and ordinary admission.
     /// The receipt hook runs once admission succeeds, before notifying the mailbox.
-    #[cfg(test)]
-    pub(crate) async fn admit_host_automation_task(
-        &self,
-        run_id: &str,
-        node: &str,
-        recipient: &str,
-        message: &str,
-        on_admitted: impl FnOnce() + Send,
-    ) -> Result<store::Admitted, AgentMessagingError> {
-        self.admit_host_automation_task_for_run(
-            run_id,
-            node,
-            recipient,
-            message,
-            AutomationTaskFence::new(
-                self.current_provider_input_generation(recipient)
-                    .await
-                    .unwrap_or(0),
-                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-                None,
-            ),
-            on_admitted,
-        )
-        .await
-    }
-
     pub(crate) async fn admit_host_automation_task_for_run(
         &self,
         run_id: &str,
@@ -585,6 +559,31 @@ mod test_support {
     use super::*;
 
     impl InteractionState {
+        pub(crate) async fn admit_host_automation_task(
+            &self,
+            run_id: &str,
+            node: &str,
+            recipient: &str,
+            message: &str,
+            on_admitted: impl FnOnce() + Send,
+        ) -> Result<store::Admitted, AgentMessagingError> {
+            self.admit_host_automation_task_for_run(
+                run_id,
+                node,
+                recipient,
+                message,
+                AutomationTaskFence::new(
+                    self.current_provider_input_generation(recipient)
+                        .await
+                        .unwrap_or(0),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                    None,
+                ),
+                on_admitted,
+            )
+            .await
+        }
+
         /// Serialize receiver claims with deletion for legacy regression fixtures.
         pub(crate) async fn receive_agent_messages(
             &self,

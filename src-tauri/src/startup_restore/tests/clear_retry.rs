@@ -366,9 +366,13 @@ async fn released_clear_allows_one_restore_and_one_durable_task_claim() {
                         runtime.runtime_generation = Some(2);
                         publication.publish(state, runtime).await;
                         agent_messaging::with_db(|conn| {
-                            let claim =
-                                agent_messaging::claim_next_task(conn, &config.session_id, 2)?
-                                    .expect("one pending task");
+                            let claim = agent_messaging::claim_next_task_matching(
+                                conn,
+                                &config.session_id,
+                                2,
+                                |_, _| true,
+                            )?
+                            .expect("one pending task");
                             assert_eq!(claim.record.id, task_id);
                             agent_messaging::finish_claim(conn, &claim, "provider_accepted")
                         })
@@ -405,7 +409,7 @@ async fn released_clear_allows_one_restore_and_one_durable_task_claim() {
     assert_eq!(repeated.record.id, queued.record.id);
     assert_eq!(repeated.delivery_state, "provider_accepted");
     assert!(agent_messaging::with_db(|conn| {
-        agent_messaging::claim_next_task(conn, &config.session_id, 2)
+        agent_messaging::claim_next_task_matching(conn, &config.session_id, 2, |_, _| true)
     })
     .unwrap()
     .is_none());

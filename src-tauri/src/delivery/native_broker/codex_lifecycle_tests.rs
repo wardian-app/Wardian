@@ -119,7 +119,11 @@ async fn agent_disposal_cancels_detached_creation_before_slot_registration() {
         let barrier = pause_creation(&broker, 7);
         let creating = {
             let broker = broker.clone();
-            tokio::spawn(async move { broker.create_shared_codex(spec(7)).await })
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(spec(7), None, None, None)
+                    .await
+            })
         };
         barrier.reached.notified().await;
         assert!(broker.sessions.lock().await.is_empty());
@@ -154,11 +158,19 @@ async fn exact_generation_disposal_preserves_newer_detached_creation() {
         let new_barrier = pause_creation(&broker, 8);
         let old = {
             let broker = broker.clone();
-            tokio::spawn(async move { broker.create_shared_codex(spec(7)).await })
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(spec(7), None, None, None)
+                    .await
+            })
         };
         let newer = {
             let broker = broker.clone();
-            tokio::spawn(async move { broker.create_shared_codex(spec(8)).await })
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(spec(8), None, None, None)
+                    .await
+            })
         };
         old_barrier.reached.notified().await;
         new_barrier.reached.notified().await;

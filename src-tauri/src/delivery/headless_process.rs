@@ -42,14 +42,6 @@ pub struct HeadlessProcessPromptResult {
     _ownership: Option<Arc<RegisteredProcessOwnership>>,
 }
 
-#[cfg(test)]
-pub async fn run_headless_process_prompt(
-    state: &crate::state::AppState,
-    request: HeadlessProcessPromptRequest,
-) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
-    run_headless_process_prompt_with_authority(state, request, None, None, None).await
-}
-
 pub(crate) async fn run_headless_process_prompt_with_authority(
     state: &crate::state::AppState,
     request: HeadlessProcessPromptRequest,
@@ -276,6 +268,13 @@ pub(crate) fn sanitize_headless_error(error: &str, prompt: &str) -> String {
 mod tests {
     use super::*;
     use wardian_core::control::{DeliveryTransportKind, InteractionBodyRef};
+
+    async fn run_headless_process_prompt(
+        state: &crate::state::AppState,
+        request: HeadlessProcessPromptRequest,
+    ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+        run_headless_process_prompt_with_authority(state, request, None, None, None).await
+    }
 
     struct TestEnv {
         _lock: tokio::sync::MutexGuard<'static, ()>,

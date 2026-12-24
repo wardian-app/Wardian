@@ -4,7 +4,7 @@
 use super::*;
 use crate::control::agent_messaging::tests::origin;
 use crate::control::agent_messaging::{handle_in_state, Request, Response};
-use crate::control::test_support::TestWardianHome;
+use crate::control::test_support::{next_pending_task_id, TestWardianHome};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::future::{poll_fn, Future};
@@ -1086,14 +1086,14 @@ async fn codex_deferral_rechecks_idle_after_release_when_normal_dispatch_was_con
                     CodexTurnActivity::Idle("A".into()));
                 // Simulate the ordinary idle dispatch opportunity while T is
                 // still dispatching. U is terminal, so no task can be claimed.
-                assert!(store::with_db(|conn| store::next_pending_task_id(conn, RECIPIENT))
+                assert!(next_pending_task_id(RECIPIENT)
                     .unwrap().is_none(), "the normal idle opportunity finds no pending task");
                 assert!(store::with_db(|conn| store::owns_claim(conn, &claim)).unwrap());
 
                 drop(records);
                 reply.await.expect("U releases mutation_lock after cache publication");
                 let dispatch_opportunity = deferred.await.expect("T deferral settles");
-                assert_eq!(store::with_db(|conn| store::next_pending_task_id(conn, RECIPIENT))
+                assert_eq!(next_pending_task_id(RECIPIENT)
                     .unwrap().as_deref(), Some(task.record.id.as_str()));
                 assert!(!store::with_db(|conn| store::owns_claim(conn, &claim)).unwrap());
                 assert_eq!(store::with_db(|conn| store::load(conn, &task.record.id)).unwrap().status,

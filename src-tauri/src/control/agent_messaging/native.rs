@@ -3,6 +3,7 @@ use super::*;
 use crate::delivery::native_broker::{
     log_opencode_dispatch_diagnostic, NativeBrokerError, NativeDeliveryAdmission,
     NativeSessionSpec, OpenCodeDispatchDiagnosticReason, OpenCodeDispatchDiagnosticStage,
+    OpenCodeFollowup,
 };
 use wardian_core::agent_messaging::AgentMessageContext;
 use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
@@ -244,15 +245,15 @@ pub(super) async fn dispatch_attached_reply(
             }
             state
                 .native_delivery
-                .opencode_http_followup(
-                    recipient,
+                .opencode_http_followup(OpenCodeFollowup {
+                    target_agent_id: recipient,
                     generation,
-                    &claim.record.id,
+                    message_id: &claim.record.id,
                     context,
-                    &info.config,
-                    &info.cwd,
-                    None,
-                )
+                    config: &info.config,
+                    workspace: &info.cwd,
+                    authority: None,
+                })
                 .await
         }
         _ => Err(native_broker_error(
@@ -580,15 +581,15 @@ pub(super) async fn dispatch_attached_task_with_request(
                     );
                     state
                         .native_delivery
-                        .opencode_http_followup(
-                            &info.uuid,
+                        .opencode_http_followup(OpenCodeFollowup {
+                            target_agent_id: &info.uuid,
                             generation,
-                            &claim.record.id,
-                            &context,
-                            &info.config,
-                            &info.cwd,
-                            authority.as_ref(),
-                        )
+                            message_id: &claim.record.id,
+                            context: &context,
+                            config: &info.config,
+                            workspace: &info.cwd,
+                            authority: authority.as_ref(),
+                        })
                         .await
                 }
                 Err(error) => {

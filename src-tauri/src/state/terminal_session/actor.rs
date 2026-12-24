@@ -1332,16 +1332,6 @@ impl TerminalSessionBroker {
 
     /// Sends task-composer input only to the runtime generation that supplied
     /// the delivery boundary, while honoring the debug input-only pause.
-    pub async fn send_composer_input(
-        &self,
-        session_id: &str,
-        runtime_generation: u64,
-        bytes: Vec<u8>,
-    ) -> Result<(), TerminalBrokerError> {
-        self.send_composer_input_fenced(session_id, runtime_generation, bytes, None)
-            .await
-    }
-
     pub(crate) async fn send_composer_input_fenced(
         &self,
         session_id: &str,

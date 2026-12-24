@@ -20,8 +20,8 @@ pub use caller_threads::{
 };
 pub use provider_claims::{
     claim_information, claim_reply_continuation, claim_wakeable_information,
-    fence_conversation_deliveries, information_highwater, message_context, next_pending_task_id,
-    owns_claim, pending_information, pending_reply_continuations, pending_wakeable_information,
+    fence_conversation_deliveries, information_highwater, message_context, owns_claim,
+    pending_information, pending_reply_continuations, pending_wakeable_information,
     release_before_write, reply_continuation_is_pending, set_reply_continuation_state,
     stale_wakeable_information,
 };
@@ -1145,16 +1145,6 @@ fn reconcile_claude_mod_receipt_with_conn(conn: &Connection, id: &str) -> Result
     Ok(())
 }
 
-pub fn claim_next_task(
-    conn: &Connection,
-    recipient: &str,
-    generation: u64,
-) -> Result<Option<TaskClaim>> {
-    claim_next_task_matching(conn, recipient, generation, |_, admitted| {
-        admitted == generation
-    })
-}
-
 /// Automation prompts admitted to the live worker must stay live-only even
 /// if the agent is paused before the worker can claim them.
 pub fn claim_next_task_matching(
@@ -1289,3 +1279,6 @@ pub fn finish_claim(conn: &Connection, claim: &TaskClaim, state: &str) -> Result
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::claim_next_task;

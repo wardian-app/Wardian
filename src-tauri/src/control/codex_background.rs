@@ -2,6 +2,7 @@
 //!
 //! The caller owns the workspace execution guard. This module keeps the
 //! conversation lease until the exact shared owner exits, on every outcome.
+use super::message_delivery::{deliver_native_message, native_delivery_failure_detail};
 use super::*;
 use crate::delivery::native_broker::{NativeBrokerError, NativeSessionSpec};
 use crate::delivery::registered_process::{CodexDispatchCleanup, RegisteredProcessStart};

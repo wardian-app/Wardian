@@ -338,15 +338,6 @@ impl NativeDeliveryBroker {
         first_error.map_or(Ok(()), Err)
     }
 
-    #[cfg(test)]
-    async fn create_shared_codex(
-        self: &Arc<Self>,
-        spec: NativeSessionSpec,
-    ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
-        self.create_shared_codex_with_context(spec, None, None, None)
-            .await
-    }
-
     async fn create_shared_codex_with_context(
         self: &Arc<Self>,
         spec: NativeSessionSpec,

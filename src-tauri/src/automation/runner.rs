@@ -1158,7 +1158,7 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn live_automation_distinguishes_wait_and_queue_on_the_same_conversation() {
-        use wardian_core::db::agent_messaging as store;
+        use crate::control::test_support::next_pending_task_id;
         let _home = crate::control::test_support::TestWardianHome::new_async().await;
         let state = crate::state::AppState::new();
         let agent = crate::control::tests::test_agent("receiver", "Receiver", "Test");
@@ -1176,7 +1176,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + spec.timeout;
         let mut wait = std::pin::pin!(admit_live_task_for_run(&state, &spec, None, deadline));
         assert!(futures_util::poll!(&mut wait).is_pending());
-        let next = || store::with_db(|conn| store::next_pending_task_id(conn, "receiver")).unwrap();
+        let next = || next_pending_task_id("receiver").unwrap();
         assert!(next().is_none());
         let queued = LiveAgentRunSpec {
             run_id: "queued-run".into(),
