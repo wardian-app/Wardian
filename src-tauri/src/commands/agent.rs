@@ -1,4 +1,4 @@
-use crate::manager::{self, roster_io::save_live_state};
+use crate::manager;
 use crate::providers::antigravity::AntigravityProvider;
 use crate::providers::ProviderFactory;
 use crate::state::conversation_archive::effective_conversation_logging;
@@ -9,7 +9,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use wardian_core::agent_lifecycle_intent::{
+    advance_agent_lifecycle_intent, load_agent_lifecycle_intent, AgentLifecycleIntent,
+};
 use wardian_core::conversations::{ConversationBoundaryReason, ConversationLoggingSetting};
 use wardian_core::models::{
     AgentConfig, AgentSessionPersistence, AgentSessionPersistenceOverride, DeployedSkillRef,
@@ -25,6 +28,7 @@ mod codex_onboarding;
 #[path = "agent/config_persistence.rs"]
 mod config_persistence;
 mod conversation_boundary;
+pub(crate) mod dormancy;
 mod lifecycle_heartbeat;
 use conversation_boundary::finalize_conversation_boundary;
 pub(crate) use lifecycle_heartbeat::LifecycleLeaseHeartbeat;
@@ -38,9 +42,14 @@ pub use settings::{
     AgentSettingIntent, AgentSettingLiveStatus, AgentSettingUpdateResult,
 };
 mod name_claims;
+pub(crate) mod power;
 #[cfg(test)]
 #[path = "agent/provider_log_tests.rs"]
 pub(crate) mod provider_log_tests;
+#[cfg(test)]
+pub(crate) use power::reconcile_confirmed_pause;
+pub(crate) use power::{host_incarnation, project_confirmed_pause};
+pub use power::{pause_agent, resume_agent};
 mod removal;
 mod spawn;
 mod worktree_enable;
@@ -48,7 +57,8 @@ pub(crate) use agent_lifecycle::reset_agent_session_delivery;
 use agent_lifecycle::{
     acquire_agent_lifecycle_guard, hold_previous_provider_before_rotation, lock_agent_lifecycle,
     lock_agent_roster_for_best_effort_save, lock_agent_roster_for_save, lock_rename_mutation,
-    stop_native_owner, stop_native_owner_with_before_capture, PendingRuntime,
+    stop_native_owner, stop_native_owner_with_before_capture,
+    stop_native_owner_with_pause_confirmation, PendingRuntime,
 };
 use agent_naming::{
     generated_agent_name, persisted_agent_session_names, resolve_requested_spawn_session_name,
@@ -2550,6 +2560,25 @@ fn agent_has_running_process(agent: &ActiveAgent) -> bool {
         || !agent.background_processes.is_empty()
 }
 
+fn validate_pause_recovery_binding(agent: &ActiveAgent) -> Result<(), String> {
+    let config = agent
+        .config
+        .lock()
+        .map_err(|_| "Agent configuration lock poisoned")?;
+    if agent_has_running_process(agent)
+        && !config
+            .resume_session
+            .as_deref()
+            .is_some_and(|session| !session.trim().is_empty())
+    {
+        return Err(
+            "Pause is unavailable until this runtime has a saved provider session for recovery"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_agent_removal(
     agent: &ActiveAgent,
     expected_name: Option<&str>,
@@ -2573,330 +2602,6 @@ fn validate_agent_removal(
             current_name
         ));
     }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn pause_agent(
-    session_id: String,
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<(), String> {
-    let trace = format!("[WARDIAN] pause_agent called for session: {session_id}");
-    manager::log_debug(&trace);
-    let _queued_codex_stop =
-        crate::control::stop_queued_codex_before_pause(&state, &session_id).await?;
-    let _lifecycle_lease =
-        acquire_agent_lifecycle_transition_lease_for_session(&state, &session_id, "pause").await?;
-    let lifecycle_heartbeat = LifecycleLeaseHeartbeat::start(_lifecycle_lease.owner().clone());
-    let _lifecycle_guard = lock_agent_lifecycle(&state, &session_id).await;
-    lifecycle_heartbeat.ensure_active("pause")?;
-    stop_native_owner(&state, &session_id, false).await?;
-    let mut roster = lock_agent_roster_for_best_effort_save(&state).await;
-    let (mut termination, status_arc) = {
-        let Some(agent) = roster.agents.get_mut(&session_id) else {
-            return Err(format!("Agent {} not found", session_id));
-        };
-
-        lifecycle_heartbeat.ensure_active("pause")?;
-        let termination = take_agent_runtime_for_termination(agent);
-        let status_arc = replace_agent_status_incarnation(agent, "Off");
-        {
-            let mut config = agent.config.lock().unwrap();
-            config.is_off = true;
-        }
-
-        (termination, status_arc)
-    };
-    let (_lifecycle_guard, _lifecycle_lease, lifecycle_heartbeat) = roster
-        .save((_lifecycle_guard, _lifecycle_lease, lifecycle_heartbeat))
-        .await?;
-    manager::publish_agent_status(&app, &session_id, &status_arc);
-
-    if let Some(runtime_generation) = termination.runtime_generation {
-        lifecycle_heartbeat.ensure_active("pause")?;
-        if let Err(error) = state
-            .terminal_sessions
-            .pause_runtime(&session_id, runtime_generation)
-            .await
-        {
-            manager::log_debug(&format!(
-                "[WARDIAN] terminal broker pause failed for {session_id}: {error}"
-            ));
-        }
-    }
-
-    lifecycle_heartbeat.ensure_active("pause")?;
-    manager::terminate_rotated_agent_process(&mut termination, None).await?;
-
-    let _lifecycle_context = save_live_state(
-        &state,
-        (_lifecycle_guard, _lifecycle_lease, lifecycle_heartbeat),
-    )
-    .await?;
-
-    let _ = app.emit("agents-updated", ());
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn resume_agent(
-    session_id: String,
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<(), String> {
-    manager::log_debug(&format!(
-        "[WARDIAN] resume_agent called for session: {}",
-        session_id
-    ));
-    let lifecycle_lease =
-        acquire_agent_lifecycle_transition_lease_for_session(&state, &session_id, "resume").await?;
-    let mut lifecycle_heartbeat = LifecycleLeaseHeartbeat::start(lifecycle_lease.owner().clone());
-    let _lifecycle_guard = lock_agent_lifecycle(&state, &session_id).await;
-    lifecycle_heartbeat.ensure_active("resume")?;
-    let initial_config = lifecycle_config_for_session(&state, &session_id).await?;
-    let starts_fresh =
-        resolved_session_persistence(&initial_config) == AgentSessionPersistence::Fresh;
-    let codex_stops_before_preflight = starts_fresh && initial_config.provider == "codex";
-    if codex_stops_before_preflight {
-        stop_native_owner_with_before_capture(&state, &session_id, false, |agent| {
-            hold_previous_provider_before_rotation(agent, &lifecycle_lease)
-        })
-        .await?;
-    } else {
-        stop_native_owner(&state, &session_id, false).await?;
-    }
-    let snapshot = {
-        let agents = state.agents.lock().await;
-        let agent = agents
-            .get(&session_id)
-            .ok_or_else(|| format!("Agent {} not found", session_id))?;
-        capture_resume_runtime_snapshot(agent)
-    };
-    lifecycle_heartbeat.ensure_active("resume")?;
-
-    // Detach the paused runtime's status incarnation before a new provider is
-    // spawned. A late event from the old PTY must not become current while the
-    // replacement is bootstrapping.
-    let staged_status_arc = {
-        let mut agents = state.agents.lock().await;
-        let agent = agents
-            .get_mut(&session_id)
-            .ok_or_else(|| format!("Agent {} not found", session_id))?;
-        lifecycle_heartbeat.ensure_active("resume")?;
-        replace_agent_status_incarnation(agent, "Processing...")
-    };
-    manager::publish_agent_status(&app, &session_id, &staged_status_arc);
-
-    let status_before_resume = snapshot.current_status.clone();
-    let mut config = snapshot.config.clone();
-    let fresh_pending_boundary =
-        if starts_fresh {
-            crate::commands::chat::archive_agent_chat_events_until_stable_for_lifecycle(
-                &state,
-                &session_id,
-            )
-            .await
-            .map_err(|error| {
-                format!("Failed to acquire the closing provider log before fresh resume: {error}")
-            })?;
-            let snapshot =
-                match crate::commands::chat::agent_archive_capture_snapshot(&state, &session_id)
-                    .await
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        restore_agent_status_after_failed_runtime_start(
-                            &state,
-                            &app,
-                            &session_id,
-                            &status_before_resume,
-                        )
-                        .await;
-                        return Err(format!(
-                    "Failed to capture the closing conversation before fresh resume: {error}"
-                ));
-                    }
-                };
-            let pending = match prepare_conversation_boundary(snapshot) {
-                Ok(pending) => pending,
-                Err(error) => {
-                    restore_agent_status_after_failed_runtime_start(
-                        &state,
-                        &app,
-                        &session_id,
-                        &status_before_resume,
-                    )
-                    .await;
-                    return Err(format!(
-                        "Failed to prepare the closing conversation before fresh resume: {error}"
-                    ));
-                }
-            };
-            if let Err(error) = stage_conversation_boundary(&state, &pending) {
-                restore_agent_status_after_failed_runtime_start(
-                    &state,
-                    &app,
-                    &session_id,
-                    &status_before_resume,
-                )
-                .await;
-                return Err(format!(
-                    "Failed to stage the closing conversation before fresh resume: {error}"
-                ));
-            }
-            Some(pending)
-        } else {
-            None
-        };
-    let persistence_override = config.session_persistence;
-    config.session_persistence = if starts_fresh {
-        AgentSessionPersistenceOverride::Fresh
-    } else {
-        AgentSessionPersistenceOverride::Resume
-    };
-    if let Err(error) = prepare_resume_config_for_runtime(&mut config, snapshot.query_count) {
-        restore_agent_status_after_failed_runtime_start(
-            &state,
-            &app,
-            &session_id,
-            &status_before_resume,
-        )
-        .await;
-        return Err(error);
-    }
-    config.session_persistence = persistence_override;
-    if let Err(error) = prepare_provider_owned_fresh_identity(&mut config).await {
-        restore_agent_status_after_failed_runtime_start(
-            &state,
-            &app,
-            &session_id,
-            &status_before_resume,
-        )
-        .await;
-        return Err(error);
-    }
-    let pending = PendingRuntime::prepare(&config, &state.terminal_sessions)?;
-    lifecycle_heartbeat.ensure_active("resume")?;
-    let (mut old_runtime, previous_hold_owner) = {
-        let mut agents = state.agents.lock().await;
-        let agent = agents
-            .get_mut(&session_id)
-            .ok_or_else(|| format!("Agent {} not found", session_id))?;
-        let previous_hold_owner = if starts_fresh && !codex_stops_before_preflight {
-            hold_previous_provider_before_rotation(agent, &lifecycle_lease)?
-        } else {
-            None
-        };
-        (
-            take_agent_runtime_for_termination(agent),
-            previous_hold_owner,
-        )
-    };
-    if let Some(runtime_generation) = old_runtime.runtime_generation {
-        if let Err(error) = state
-            .terminal_sessions
-            .terminate_and_remove_runtime(&session_id, runtime_generation)
-            .await
-        {
-            manager::log_debug(&format!(
-                "[WARDIAN] old terminal runtime already unavailable during resume {session_id}: {error}"
-            ));
-        }
-    }
-    manager::terminate_rotated_agent_process(&mut old_runtime, previous_hold_owner.as_ref())
-        .await?;
-    let mut publication_disposition = manager::SpawnPublicationDisposition::new();
-    let unpublished_failure = publication_disposition.failure_signal();
-    let mut new_active = match spawn_replacement_under_lifecycle_lease(
-        app.clone(),
-        config.clone(),
-        !starts_fresh,
-        (!starts_fresh)
-            .then_some(snapshot.init_timestamp.clone())
-            .flatten(),
-        ReplacementSpawnLease {
-            lease: lifecycle_lease,
-            unpublished_failure: unpublished_failure.clone(),
-        },
-        &mut lifecycle_heartbeat,
-        "resume",
-    )
-    .await
-    {
-        Ok(active) => pending.attach(active),
-        Err(error) => {
-            restore_agent_status_after_failed_runtime_start(&state, &app, &session_id, "Error")
-                .await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = lifecycle_heartbeat.ensure_active("resume") {
-        let error = new_active.stop_after_failure(error).await;
-        let error = retain_uncertain_replacement_until_expiry(&unpublished_failure, error);
-        restore_agent_status_after_failed_runtime_start(&state, &app, &session_id, "Error").await;
-        return Err(error);
-    }
-    restore_runtime_state_after_resume(&mut new_active, &snapshot, starts_fresh);
-    promote_fresh_provider_session_after_resume(&config.provider, &mut new_active);
-    let new_config = new_active.config.lock().unwrap().clone();
-    let new_created_at = new_active.init_timestamp.lock().unwrap().clone();
-    let new_status_arc = new_active.current_status.clone();
-    let (pending_new_active, commit_result) = new_active
-        .commit_after_roster_admission(
-            agent_lifecycle::PendingRuntimeAdmissionContext::new(
-                (&state, &app, &session_id),
-                (&lifecycle_heartbeat, &unpublished_failure),
-                "resume",
-            ),
-            |pending, agents, order, barrier| {
-                commit_resume_replacement(
-                    &state,
-                    agents,
-                    order,
-                    &session_id,
-                    pending.slot(),
-                    &snapshot.config,
-                    snapshot.init_timestamp.as_deref(),
-                    &new_config,
-                    new_created_at.as_deref(),
-                    starts_fresh,
-                    fresh_pending_boundary.as_ref(),
-                    barrier,
-                )
-            },
-        )
-        .await?;
-    let (mut old_agent, session_close_context, replacement_journal) = commit_result;
-    publication_disposition.commit();
-    manager::publish_agent_status(&app, &session_id, &new_status_arc);
-
-    manager::terminate_rotated_agent_process(&mut old_agent, None).await?;
-
-    let _ = app.emit(
-        "agent-terminal-cleared",
-        terminal_cleared_payload(&session_id),
-    );
-    let _ = app.emit("agents-updated", ());
-    let _ = app.emit(
-        "agent-pty-output-ready",
-        terminal_cleared_payload(&session_id),
-    );
-    if let Some(context) = session_close_context {
-        if let Err(error) =
-            crate::automation::session_close::invoke_matching(app.clone(), context).await
-        {
-            return Err(format!(
-                "The agent resumed, but its session-close automation was not durably accepted: {error}"
-            ));
-        }
-    }
-    if let Err(error) = replacement_journal.complete() {
-        manager::log_debug(&format!(
-            "[WARDIAN] resume journal cleanup deferred for {session_id}: {error}"
-        ));
-    }
-    drop(pending_new_active);
     Ok(())
 }
 
@@ -3242,6 +2947,7 @@ fn commit_resume_replacement(
     new_created_at: Option<&str>,
     starts_fresh: bool,
     pending_archive: Option<&PendingConversationBoundary>,
+    dormant_revision: Option<i64>,
     barrier: wardian_core::agent_replacement::AgentRosterBarrier,
 ) -> Result<
     (
@@ -3372,9 +3078,33 @@ fn commit_resume_replacement(
     if let Err(error) =
         journal.advance(wardian_core::agent_replacement::ReplacementPhase::BoundaryCommitted)
     {
+        if dormant_revision.is_some() {
+            let rollback_error = rollback_agent_replacement(
+                journal,
+                &previous_state_snapshot,
+                previous_config,
+                previous_created_at,
+            );
+            return Err(format!(
+                "Failed to checkpoint the exact dormant replacement: {error}{rollback_error}"
+            ));
+        }
         manager::log_debug(&format!(
             "[WARDIAN] resume boundary checkpoint deferred for {session_id}: {error}"
         ));
+    }
+    if let Some(revision) = dormant_revision {
+        if let Err(error) = dormancy::complete_restore_binding(new_config, revision) {
+            let rollback_error = rollback_agent_replacement(
+                journal,
+                &previous_state_snapshot,
+                previous_config,
+                previous_created_at,
+            );
+            return Err(format!(
+                "Failed to admit the exact dormant replacement: {error}{rollback_error}"
+            ));
+        }
     }
 
     let inserted = pending_new_active
@@ -3475,6 +3205,20 @@ async fn clear_agent_session_inner(
     let _lifecycle_guard =
         acquire_agent_lifecycle_guard(&state, &session_id, lifecycle.guard).await;
     lifecycle_heartbeat.ensure_active("clear")?;
+    if let Some(record) =
+        load_agent_lifecycle_intent(&session_id).map_err(|error| error.to_string())?
+    {
+        if record.dormant {
+            return Err("Resume this agent before creating a new session".to_string());
+        }
+        match record.intent {
+            AgentLifecycleIntent::Paused => {
+                return Err("Resume this agent before creating a new session".to_string());
+            }
+            AgentLifecycleIntent::Retired => return Err("This agent is retired".to_string()),
+            AgentLifecycleIntent::Active | AgentLifecycleIntent::Off => {}
+        }
+    }
     let (codex_stops_before_preflight, original_config) =
         reset_agent_session_delivery(&state, &session_id, |agent| {
             hold_previous_provider_before_rotation(agent, &lifecycle_lease)
@@ -4565,6 +4309,18 @@ mod tests {
             #[cfg(windows)]
             job_object: None,
         }
+    }
+
+    #[test]
+    fn pause_leaves_a_live_runtime_without_a_recovery_binding_running() {
+        let mut agent = make_test_agent();
+        agent.runtime_generation = Some(7);
+        assert!(super::validate_pause_recovery_binding(&agent).is_err());
+        assert_eq!(agent.runtime_generation, Some(7));
+        assert_eq!(*agent.current_status.lock().unwrap(), "Idle");
+
+        agent.config.lock().unwrap().resume_session = Some("saved-provider-session".into());
+        assert!(super::validate_pause_recovery_binding(&agent).is_ok());
     }
 
     pub(super) fn use_isolated_resume_setting(
@@ -8924,6 +8680,7 @@ Add-Content -LiteralPath $env:WARDIAN_COMMAND_SMOKE_LOG -Value $lines
                 None,
                 true,
                 Some(&pending_boundary),
+                None,
                 roster_barrier,
             ) {
                 Ok(_) => panic!("boundary failure must abort fresh resume replacement"),
@@ -8978,6 +8735,7 @@ Add-Content -LiteralPath $env:WARDIAN_COMMAND_SMOKE_LOG -Value $lines
                 None,
                 true,
                 Some(&pending_boundary),
+                None,
                 roster_barrier,
             )
             .expect("retry fresh-resume replacement")

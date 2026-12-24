@@ -1,5 +1,5 @@
 use crate::state::terminal_session::{
-    TerminalBrokerError, TerminalClientIdentity, TerminalSessionBroker,
+    DraftPresentation, TerminalBrokerError, TerminalClientIdentity, TerminalSessionBroker,
 };
 use crate::state::AppState;
 use serde::Deserialize;
@@ -50,6 +50,31 @@ pub struct TerminalPresentationResizeRequest {
 
 fn command_error(error: TerminalBrokerError) -> String {
     error.to_string()
+}
+
+/// Register the exact desktop editor before it accepts draft input. Release
+/// only after the editor verifies a clean detach. A disconnected editor is
+/// treated as potentially holding a draft for its captured runtime.
+#[tauri::command]
+pub async fn update_chat_draft_presence(
+    session_id: String,
+    runtime_generation: u64,
+    presentation_id: String,
+    attached: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let presentation = uuid::Uuid::parse_str(&presentation_id)
+        .map_err(|_| "Invalid draft presentation ID".to_string())?;
+    state
+        .terminal_sessions
+        .update_draft_presence(
+            &session_id,
+            runtime_generation,
+            DraftPresentation::Desktop(presentation),
+            attached,
+        )
+        .await
+        .map_err(command_error)
 }
 
 pub(crate) async fn register_terminal_presentation_with_broker(

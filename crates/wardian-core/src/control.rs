@@ -698,6 +698,9 @@ pub struct AgentReleaseHoldResponse {
     pub resume_session: String,
     pub acquisition_id: String,
     pub authorization_id: String,
+    /// The exact hold was released. Retry Pause to refresh the saved status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_projection_pending: bool,
 }
 
 /// Native source identity captured when the operator approved the archive range.

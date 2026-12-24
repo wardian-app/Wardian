@@ -50,7 +50,19 @@ async fn publish_restored_agent(
     let state = app.state::<AppState>();
     let status = publication.publish(&state, agent).await;
     manager::publish_agent_status(app, session_id, &status);
-    crate::control::spawn_agent_messaging_after_restore(app, session_id);
+    if matches!(
+        wardian_core::agent_lifecycle_intent::load_agent_lifecycle_intent(session_id),
+        Ok(None)
+            | Ok(Some(
+                wardian_core::agent_lifecycle_intent::AgentLifecycleRecord {
+                    intent: wardian_core::agent_lifecycle_intent::AgentLifecycleIntent::Active,
+                    dormant: false,
+                    ..
+                }
+            ))
+    ) {
+        crate::control::spawn_agent_messaging_after_restore(app, session_id);
+    }
     let _ = app.emit("agents-updated", ());
 }
 
@@ -192,6 +204,11 @@ async fn retry_startup_conflict_restore(
     retry: StartupConflictRestoreRetry,
     publication: startup_restore::RestorePublication,
 ) {
+    if let Some(agent) = restore_without_authorized_start(config.clone(), initial_timestamp.clone())
+    {
+        publish_restored_agent(&app_handle, &publication, &config.session_id, agent).await;
+        return;
+    }
     let mut publication_disposition = manager::SpawnPublicationDisposition::new();
     let saved_configs_for_check = expected_saved_configs.clone();
     let launch_config_for_check = config.clone();
@@ -359,6 +376,45 @@ async fn retry_startup_conflict_restore(
         }
     }
     schedule_restored_agent_archive_sync(app_handle, config.session_id);
+}
+
+/// Durable retirement takes precedence over the saved launch configuration,
+/// including when a previous desktop exited before confirming the stop.
+fn restore_without_authorized_start(
+    mut config: AgentConfig,
+    born: Option<String>,
+) -> Option<crate::state::ActiveAgent> {
+    use wardian_core::agent_lifecycle_intent::{load_agent_lifecycle_intent, AgentLifecycleIntent};
+
+    let (status, explanation) = match load_agent_lifecycle_intent(&config.session_id) {
+        Ok(None) => return None,
+        Ok(Some(record)) if record.dormant && record.pause_stop_confirmed => ("Dormant", ""),
+        Ok(Some(record)) if record.dormant => (
+            "Stop unconfirmed",
+            "Wardian could not confirm the previous runtime stopped before sleep.",
+        ),
+        Ok(Some(record)) => match record.intent {
+            AgentLifecycleIntent::Active => return None,
+            AgentLifecycleIntent::Paused if record.pause_stop_confirmed => ("Paused", ""),
+            AgentLifecycleIntent::Paused => (
+                "Stop unconfirmed",
+                "Wardian could not confirm the previous runtime stopped.",
+            ),
+            AgentLifecycleIntent::Off | AgentLifecycleIntent::Retired => ("Off", ""),
+        },
+        Err(_) => (
+            "Error",
+            "Wardian could not read the agent's lifecycle intent.",
+        ),
+    };
+    config.is_off = true;
+    Some(restored_agent_without_process(
+        config,
+        status,
+        explanation.to_string(),
+        None,
+        born,
+    ))
 }
 
 fn restored_agent_without_process(
@@ -829,6 +885,19 @@ pub fn run() {
                                 }
                                 seen_names.insert(sanitized_name.clone());
                                 config.session_name = sanitized_name;
+                                let last_born = db_created_at_map
+                                    .get(&config.session_id)
+                                    .cloned()
+                                    .flatten();
+
+                                if let Some(agent) = restore_without_authorized_start(
+                                    config.clone(), last_born.clone(),
+                                ) {
+                                    publish_restored_agent(
+                                        &app_handle, &publication, &config.session_id, agent,
+                                    ).await;
+                                    continue;
+                                }
 
                                 config.system_include_directories =
                                     Some(utils::fs::resolve_system_include_directories(
@@ -863,11 +932,6 @@ pub fn run() {
                                     ).await;
                                     continue;
                                 }
-                                let last_born = db_created_at_map
-                                    .get(&config.session_id)
-                                    .cloned()
-                                    .flatten();
-
                                 let placeholder = restored_agent_without_process(
                                     config.clone(),
                                     "Restoring",
@@ -943,6 +1007,14 @@ pub fn run() {
                                     let Ok(_permit) = restore_slots.clone().acquire_owned().await else {
                                         return;
                                     };
+                                    if let Some(agent) = restore_without_authorized_start(
+                                        config.clone(), last_born.clone(),
+                                    ) {
+                                        publish_restored_agent(
+                                            &app_handle, &publication, &config.session_id, agent,
+                                        ).await;
+                                        return;
+                                    }
                                     let mut publication_disposition =
                                         manager::SpawnPublicationDisposition::new();
                                     let spawn_result = match commands::agent::prepare_provider_owned_fresh_identity(
@@ -1223,8 +1295,9 @@ pub fn run() {
             commands::agent_roster::agent_roster_restored,
             commands::telemetry::list_agent_metrics,
             commands::agent::kill_agent,
-            commands::agent::pause_agent,
-            commands::agent::resume_agent,
+            commands::agent::power::pause_agent,
+            commands::agent::power::resume_agent,
+            commands::agent::dormancy::agent_dormancy_report,
             commands::agent::clear_agent_session,
             commands::agent::rename_agent,
             commands::agent::reorder_agents,
@@ -1290,6 +1363,7 @@ pub fn run() {
             commands::terminal::resize_agent_terminal,
             commands::terminal::read_agent_pty,
             commands::terminal_session::register_terminal_presentation,
+            commands::terminal_session::update_chat_draft_presence,
             commands::terminal_session::update_terminal_presentation,
             commands::terminal_session::unregister_terminal_presentation,
             commands::terminal_session::report_terminal_presentation_viewport,

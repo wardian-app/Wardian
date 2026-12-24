@@ -41,15 +41,24 @@ fn renew(owner: &ConversationLeaseOwner) -> Result<(), NativeBrokerError> {
     }
 }
 
-/// Stop a local background owner bound to the exact pause-blocking acquisition.
-/// A lease belonging to a different runtime stays under ordinary admission.
-pub(crate) async fn stop_queued_codex_before_pause(
+/// Join the local queued worker for the current Pause and its exact acquisition.
+pub(crate) async fn join_queued_codex_for_pause(
     state: &AppState,
     agent_id: &str,
+    pause_revision: i64,
 ) -> Result<Option<crate::delivery::native_broker::CodexStopAdmission>, String> {
     // Registration happens under this short gate on both background routes.
     // Drop it before waiting for cleanup or taking the publication gate.
     let lifecycle = state.lock_agent_lifecycle(agent_id).await;
+    use wardian_core::agent_lifecycle_intent::{load_agent_lifecycle_intent, AgentLifecycleIntent};
+    if !load_agent_lifecycle_intent(agent_id)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|intent| {
+            intent.intent == AgentLifecycleIntent::Paused && intent.revision == pause_revision
+        })
+    {
+        return Err("Pause changed before joining the queued Codex start".into());
+    }
     let info = delivery_target_info(state, agent_id)
         .await
         .map_err(|error| error.message)?;
@@ -300,7 +309,7 @@ impl BackgroundDelivery {
         let owner = lease.owner().clone();
         let registered = RegisteredProcessStart::prepare(
             state,
-            info.config_identity.clone(),
+            info.registered_start_target(),
             &info.config,
             &owner,
             uuid::Uuid::new_v4().to_string(),
@@ -351,7 +360,9 @@ impl BackgroundDelivery {
                         registered: registered
                             .as_ref()
                             .map_err(|error| {
-                                failure(error.message(), !error.failed_before_submit())
+                                crate::delivery::native_broker::codex_shared_error(
+                                    crate::delivery::codex_shared::CodexSharedError::registered_start_error(error),
+                                )
                             })?
                             .clone(),
                     },
@@ -502,8 +513,111 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn paused_queued_codex_settles_as_pre_submit_cancellation() {
+        use wardian_core::agent_lifecycle_intent::{
+            record_agent_pause_with_vacant_roster, PauseTarget,
+        };
+
+        let fixture = super::super::test_support::TestWardianHome::in_memory_async().await;
+        let state = AppState::new();
+        state.native_delivery.refuse_codex_owner_start_for_test();
+        let id = "11111111-1111-4111-8111-111111111123";
+        let delivery_id = "queued-before-pause";
+        let mut agent = super::super::tests::test_agent(id, "ColdCodex", "Test");
+        agent.process_id = None;
+        {
+            let mut config = agent.config.lock().unwrap();
+            config.provider = "codex".into();
+            config.is_off = true;
+            config.folder = fixture.path().to_string_lossy().into_owned();
+        }
+        *agent.current_status.lock().unwrap() = "Off".into();
+        state.agents.lock().await.insert(id.into(), agent);
+
+        let lifecycle = state.lock_agent_lifecycle(id).await;
+        let info = delivery_target_info(&state, id).await.unwrap();
+        let execution =
+            wardian_core::automation_execution_lock::acquire_headless_execution_guard().unwrap();
+        let lease = acquire_headless_message_lease(&info, delivery_id).unwrap();
+        let mut lease = PersistedConversationLeaseGuard::new(&lease);
+        let generation = state
+            .interactions
+            .start_provider_input_generation(id, ProviderInputReadiness::Booting, None)
+            .await
+            .generation;
+        let local = state
+            .native_delivery
+            .register_queued_codex_delivery(id, generation, lease.owner())
+            .unwrap();
+        let (record, first) = state
+            .native_delivery
+            .admit_codex_start(crate::delivery::native_broker::NativeDeliveryAdmission {
+                interaction_id: delivery_id.into(),
+                message_id: delivery_id.into(),
+                target_agent_id: id.into(),
+                sender_agent_id: None,
+                provider: "codex".into(),
+                generation,
+                operation: wardian_core::native_transport::NativeMessageOperation::StartTurn,
+                caller_idempotency_key: None,
+                parent_interaction_id: None,
+                deadline_at: None,
+                body: "Do not submit".into(),
+            })
+            .await
+            .unwrap();
+        assert!(first);
+        assert_eq!(record.phase, NativeDeliveryPhase::Queued);
+        lease.retain_on_drop();
+        record_agent_pause_with_vacant_roster(
+            id,
+            info.lifecycle_revision.clone().unwrap(),
+            PauseTarget {
+                host_incarnation: crate::commands::agent::host_incarnation(),
+                runtime_generation: None,
+            },
+        )
+        .unwrap();
+        drop(lifecycle);
+        // The durable commit can reach the worker before the stop signal does.
+        assert!(!local.is_cancelled());
+        let timeout = Duration::from_secs(5);
+        let result = BackgroundDelivery {
+            info,
+            record,
+            deadline: Instant::now() + timeout,
+            timeout,
+            input_mode: MessageInputMode::Message,
+            queue_policy: QueuePolicy::QueueIfBusy,
+            client_send_authority: None,
+            lease,
+            local,
+            _execution: execution,
+        }
+        .run(None, &state)
+        .await;
+        let HeadlessMessageDelivery::Completed(detail) = result else {
+            panic!("the queued worker must settle after Pause");
+        };
+        assert_eq!(detail.error.unwrap().code, "cancelled_before_submit");
+        assert_eq!(
+            state.native_delivery.get(delivery_id).unwrap().phase,
+            NativeDeliveryPhase::Cancelled
+        );
+        assert!(wardian_core::conversation_lease::load_leases_checked()
+            .unwrap()
+            .iter()
+            .all(|lease| lease.owner_id != delivery_id));
+    }
+
+    #[tokio::test]
     async fn pause_joins_either_exact_background_acquisition_even_before_a_native_row() {
-        let fixture = super::super::test_support::TestWardianHome::new_async().await;
+        use wardian_core::agent_lifecycle_intent::{
+            advance_agent_lifecycle_intent, record_agent_pause_with_vacant_roster,
+            AgentLifecycleIntent, PauseTarget,
+        };
+
+        let fixture = super::super::test_support::TestWardianHome::in_memory_async().await;
         let state = Arc::new(AppState::new());
         let id = "11111111-1111-4111-8111-111111111122";
         let agent = super::super::tests::test_agent(id, "ColdCodex", "Test");
@@ -515,8 +629,9 @@ mod tests {
         }
         *agent.current_status.lock().unwrap() = "Off".into();
         state.agents.lock().await.insert(id.into(), agent);
-        let info = delivery_target_info(&state, id).await.unwrap();
+        let mut previous_pause = None;
         for owner_id in ["direct-before-admission", "agent_messaging_fixture"] {
+            let info = delivery_target_info(&state, id).await.unwrap();
             let generation = state
                 .interactions
                 .start_provider_input_generation(id, ProviderInputReadiness::Booting, None)
@@ -532,6 +647,23 @@ mod tests {
                 .register_queued_codex_delivery(id, generation, lease.owner())
                 .unwrap();
             assert!(state.native_delivery.get(owner_id).is_err());
+            let lifecycle = state.lock_agent_lifecycle(id).await;
+            let paused = record_agent_pause_with_vacant_roster(
+                id,
+                info.lifecycle_revision.unwrap(),
+                PauseTarget {
+                    host_incarnation: crate::commands::agent::host_incarnation(),
+                    runtime_generation: None,
+                },
+            )
+            .unwrap();
+            drop(lifecycle);
+            if let Some(stale_revision) = previous_pause {
+                assert!(join_queued_codex_for_pause(&state, id, stale_revision)
+                    .await
+                    .is_err());
+                assert!(!start.is_cancelled());
+            }
             let (seen, signalled) = tokio::sync::oneshot::channel();
             let (release, closure) = tokio::sync::oneshot::channel();
             let worker = tokio::spawn(async move {
@@ -543,8 +675,9 @@ mod tests {
                 lease.release().unwrap();
             });
             let stop_state = state.clone();
-            let pause =
-                tokio::spawn(async move { stop_queued_codex_before_pause(&stop_state, id).await });
+            let pause = tokio::spawn(async move {
+                join_queued_codex_for_pause(&stop_state, id, paused.revision).await
+            });
             let reached = tokio::time::timeout(Duration::from_secs(2), signalled).await;
             let finished_before_exit = pause.is_finished();
             let retained = wardian_core::conversation_lease::load_leases_checked()
@@ -560,6 +693,9 @@ mod tests {
             worker.await.unwrap();
             assert!(pause.await.unwrap().unwrap().is_some());
             assert!(retained && !finished_before_exit);
+            advance_agent_lifecycle_intent(id, Some(paused.revision), AgentLifecycleIntent::Active)
+                .unwrap();
+            previous_pause = Some(paused.revision);
         }
     }
 

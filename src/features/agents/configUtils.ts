@@ -240,7 +240,7 @@ export function requiresRestart(oldConfig: AgentConfig, newConfig: AgentConfig):
   const keys = Object.keys(newConfig) as (keyof AgentConfig)[];
   
   for (const key of keys) {
-    if (key === "session_name" || key === "session_id" || key === "description" || key === "session_persistence" || key === "conversation_logging") continue;
+    if (key === "session_name" || key === "session_id" || key === "description" || key === "session_persistence" || key === "conversation_logging" || key === "dormancy_idle_seconds") continue;
     
     const oldVal = oldConfig[key];
     const newVal = newConfig[key];

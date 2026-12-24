@@ -212,6 +212,134 @@ async fn receipt_requires_exact_binding_supported_unload_and_verified_exit() {
 }
 
 #[tokio::test]
+async fn registered_pause_refuses_a_waiting_codex_write_and_closes_its_owner() {
+    use crate::delivery::registered_process::{RegisteredProcessStart, RegisteredStartTarget};
+    use wardian_core::agent_lifecycle_intent::{
+        load_agent_lifecycle_intent, record_agent_pause_with_vacant_roster, PauseTarget,
+    };
+    use wardian_core::conversation_lease::{acquire_lease, ConversationLease};
+
+    let home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+    let state = crate::state::AppState::new();
+    let agent_id = "registered-codex";
+    let agent = crate::control::tests::test_agent(agent_id, "Synthetic worker", "Coder");
+    let identity = agent.config.clone();
+    let config = {
+        let mut config = identity.lock().unwrap();
+        config.provider = "codex".into();
+        config.folder = home.path().to_string_lossy().into_owned();
+        config.is_off = true;
+        config.clone()
+    };
+    *agent.current_status.lock().unwrap() = "Off".into();
+    state.agents.lock().await.insert(agent_id.into(), agent);
+    let now = chrono::Utc::now();
+    let lease = ConversationLease {
+        agent_id: agent_id.into(),
+        provider: config.provider.clone(),
+        resume_session: String::new(),
+        owner_kind: "message_delivery".into(),
+        owner_id: "codex-pause-fixture".into(),
+        acquisition_id: uuid::Uuid::new_v4().to_string(),
+        owner_node_id: None,
+        mode: "background_fresh".into(),
+        started_at: now.to_rfc3339(),
+        heartbeat_at: now.to_rfc3339(),
+        expires_at: (now + chrono::Duration::minutes(1)).to_rfc3339(),
+    };
+    acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
+    let start = RegisteredProcessStart::prepare(
+        &state,
+        RegisteredStartTarget::capture(agent_id, identity),
+        &config,
+        &lease.owner(),
+        "codex-pause-attempt".into(),
+        &lease.owner_id,
+    )
+    .await
+    .unwrap();
+    let spawn = start.lock_for_spawn(false).await.unwrap();
+    spawn.begin_effect().unwrap();
+    let fixture = stop_fixture(home.path(), agent_id, 7, "thread", WriterCase::Owned).await;
+    *fixture.owner.registered_ownership.lock().await = Some(start.ownership.clone());
+    fixture
+        .owner
+        .client
+        .bind_registered_writer(&start.ownership)
+        .unwrap();
+    state
+        .native_delivery
+        .install_stop_test_owner(agent_id, 7, Some(7), fixture.owner.clone())
+        .await;
+    drop(spawn);
+
+    let client = &fixture.owner.client;
+    client
+        .request_with_timeout("thread/loaded/list", json!({}), Duration::from_secs(2))
+        .await
+        .unwrap();
+    let writer = client.writer.lock().await;
+    let mut queued = Box::pin(client.request_with_timeout(
+        "thread/loaded/list",
+        json!({}),
+        Duration::from_secs(2),
+    ));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    let lifecycle = state.lock_agent_lifecycle(agent_id).await;
+    let target = PauseTarget {
+        host_incarnation: crate::commands::agent::host_incarnation(),
+        runtime_generation: None,
+    };
+    assert!(!state
+        .native_delivery
+        .has_owner_outside_registered_dispatch(agent_id)
+        .await
+        .unwrap());
+    record_agent_pause_with_vacant_roster(agent_id, None, target).unwrap();
+    assert!(
+        !load_agent_lifecycle_intent(agent_id)
+            .unwrap()
+            .unwrap()
+            .pause_stop_confirmed
+    );
+    drop(lifecycle);
+    drop(writer);
+    let refused = queued.await.unwrap_err();
+    assert!(!refused.provider_boundary_crossed);
+    assert_eq!(refused.code, "cancelled_before_submit");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+
+    // The durable row predates this observer, exercising recovery after a lost notification.
+    state.native_delivery.watch_registered_pause(
+        agent_id.into(),
+        7,
+        fixture.owner.clone(),
+        start.ownership.clone(),
+    );
+    drop(start);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state
+            .native_delivery
+            .has_agent_owner(agent_id)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the exact registered owner did not exit");
+    assert!(
+        load_agent_lifecycle_intent(agent_id)
+            .unwrap()
+            .unwrap()
+            .pause_stop_confirmed
+    );
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn cancelled_before_runtime_capture_preserves_the_live_registered_owner() {
     let _home = crate::control::test_support::TestWardianHome::new_async().await;
     let directory = tempfile::tempdir().unwrap();
@@ -261,10 +389,10 @@ async fn wrong_generation_or_missing_tui_exit_cannot_issue_receipt() {
 
 #[tokio::test]
 async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
-    use crate::delivery::registered_process::RegisteredProcessStart;
+    use crate::delivery::registered_process::{RegisteredProcessStart, RegisteredStartTarget};
     use wardian_core::conversation_lease::{acquire_lease, load_leases_checked, ConversationLease};
 
-    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
     let directory = tempfile::tempdir().unwrap();
     let state = crate::state::AppState::new();
     let agent = crate::control::tests::test_agent("owner", "Fixture", "Test");
@@ -296,7 +424,7 @@ async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
     acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
     let start = RegisteredProcessStart::prepare(
         &state,
-        identity,
+        RegisteredStartTarget::capture("owner", identity),
         &config,
         &lease.owner(),
         "dispatch".into(),
@@ -305,7 +433,7 @@ async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
     .await
     .unwrap();
     let gate = start.lock_for_spawn(false).await.unwrap();
-    start.begin_effect().unwrap();
+    gate.begin_effect().unwrap();
     let mut fixture = stop_fixture(
         directory.path(),
         "owner",
@@ -349,6 +477,10 @@ async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
 
 #[tokio::test]
 async fn private_receipt_cannot_release_another_thread_agent_or_generation() {
+    use wardian_core::agent_lifecycle_intent::{
+        bind_agent_pause_hold, confirm_agent_pause_stop, load_agent_lifecycle_intent,
+        record_agent_pause, PauseTarget,
+    };
     use wardian_core::conversation_lease::{load_leases_checked, save_leases, ConversationLease};
     let home = crate::control::test_support::TestWardianHome::new_async().await;
     let fixture = stop_fixture(home.path(), "owner", 7, "thread", WriterCase::Owned).await;
@@ -381,13 +513,39 @@ async fn private_receipt_cannot_release_another_thread_agent_or_generation() {
         foreign.resume_session = thread.into();
         save_leases(std::slice::from_ref(&foreign)).unwrap();
         assert!(receipt
-            .release_hold(&foreign, generation)
+            .release_hold(&foreign, generation, |_| Ok(()))
             .unwrap_err()
             .contains("does not match"));
         assert_eq!(load_leases_checked().unwrap(), vec![foreign]);
     }
     save_leases(std::slice::from_ref(&hold)).unwrap();
-    receipt.release_hold(&hold, 7).unwrap();
+    let target = PauseTarget {
+        host_incarnation: [1; 16],
+        runtime_generation: Some(5),
+    };
+    let pause = record_agent_pause("owner", None, target).unwrap();
+    bind_agent_pause_hold("owner", pause.revision, &hold.acquisition_id).unwrap();
+    let interruption = receipt
+        .release_hold(&hold, 7, |exact| {
+            confirm_agent_pause_stop(&exact.agent_id, pause.revision, target)
+                .map_err(|error| error.to_string())?;
+            Err("interrupted before hold removal".into())
+        })
+        .unwrap_err();
+    assert_eq!(interruption, "interrupted before hold removal");
+    wardian_core::db::init_db_at_path(&home.path().join("state.db")).unwrap();
+    assert!(
+        load_agent_lifecycle_intent("owner")
+            .unwrap()
+            .unwrap()
+            .pause_stop_confirmed
+    );
+    assert_eq!(load_leases_checked().unwrap(), vec![hold.clone()]);
+    receipt.release_hold(&hold, 7, |_| Ok(())).unwrap();
     assert!(load_leases_checked().unwrap().is_empty());
+    wardian_core::db::init_db_at_path(&home.path().join("state.db")).unwrap();
+    let restored = load_agent_lifecycle_intent("owner").unwrap().unwrap();
+    assert_eq!(restored.revision, pause.revision);
+    assert!(restored.pause_stop_confirmed);
     fixture.cleanup().await;
 }

@@ -217,8 +217,11 @@ mod tests {
             pending = input_rx.recv() => pending.expect("native input request"),
             result = &mut input => panic!("input completed before native write receipt: {result:?}"),
         };
-        assert_eq!(pending.bytes, b"owned".to_vec());
-        pending.completion.send(Ok(())).expect("write receipt");
+        let result = pending.write_with(|bytes| {
+            assert_eq!(bytes, b"owned");
+            Ok(())
+        });
+        pending.completion.send(result).expect("write receipt");
         input.await.expect("owner input");
     }
 
@@ -268,6 +271,14 @@ mod tests {
             ))
         );
 
+        assert_eq!(
+            broker
+                .quiesce_runtime_input("fixture", generation, None, || {
+                    Err(TerminalBrokerError::InvalidRequest("pause_commit_failed"))
+                })
+                .await,
+            Err(TerminalBrokerError::InvalidRequest("pause_commit_failed"))
+        );
         let (result, ()) = tokio::join!(
             broker.send_composer_input_fenced("fixture", generation, b"next".to_vec(), None),
             async {
@@ -280,6 +291,11 @@ mod tests {
             }
         );
         result.unwrap();
+        let quiescence = broker
+            .quiesce_runtime_input("fixture", generation, None, || Ok(()))
+            .await
+            .unwrap();
+        assert!(!quiescence.has_unverified_write);
     }
 
     #[tokio::test]

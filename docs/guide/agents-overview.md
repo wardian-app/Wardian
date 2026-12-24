@@ -33,6 +33,28 @@ agent wait for its restoration to finish. Once a save succeeds, later resume
 actions use the saved settings, including the choice to start a fresh provider
 conversation. This also applies to paused agents.
 
+**Pause** records an operator decision before Wardian stops the provider.
+**Paused** means the stop was confirmed. The agent and Saved Chat remain
+available. Choose **Resume** when you want to start it again. An ordinary
+**Off** agent still offers **Start Session**.
+Pause requires a saved provider session on a running agent so Wardian can
+identify the exact previous writer during recovery.
+
+**Stop unconfirmed** means Wardian lacks proof that the old writer exited.
+**Retry Pause** can finish stopping an owner Wardian still holds. If a saved
+conversation remains held after a restart, use the exact
+[previous-owner recovery procedure](../developer/pty-lifecycle.md) before resuming.
+
+**Sleep after verified idle** in Agent Configuration saves a preference and
+defaults to **Never**. Automatic sleep is currently inactive. Agent Configuration
+can report whether the running provider has the required idle and restore
+evidence. A draft, an open decision, a held conversation lease, or an
+unsupported runtime prevents eligibility.
+**Dormant** means a policy stop was verified. The preserved conversation is
+available through **Resume**. An uncertain policy stop appears as **Stop unconfirmed**.
+If an editor closed with a draft, open Chat and use **Discard closed draft** to
+release that editor's claim. Drafts in the current editor stay in place.
+
 If startup finds an active automation run using an agent's provider session, it
 keeps the agent visible as **Headless** until that exact run releases its
 conversation lease. Wardian then makes one guarded restore attempt when the

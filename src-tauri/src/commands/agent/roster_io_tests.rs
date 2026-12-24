@@ -208,6 +208,71 @@ async fn cancelled_roster_save_retains_physical_and_lifecycle_exclusion() {
     assert_eq!(persisted[0].session_id, "agent-1");
 }
 
+#[tokio::test]
+async fn cancelled_stop_reconciliation_preserves_roster_write_order() {
+    use wardian_core::agent_lifecycle_intent::{
+        confirm_agent_pause_stop, record_agent_pause, PauseTarget,
+    };
+
+    let home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+    let target = PauseTarget {
+        host_incarnation: [1; 16],
+        runtime_generation: None,
+    };
+    let paused = record_agent_pause("agent-1", None, target).unwrap();
+    confirm_agent_pause_stop("agent-1", paused.revision, target).unwrap();
+    let state = std::sync::Arc::new(AppState::new());
+    for id in ["agent-1", "agent-2"] {
+        let agent = make_test_agent();
+        agent.config.lock().unwrap().session_id = id.into();
+        state.agents.lock().await.insert(id.into(), agent);
+        state.agent_order.lock().await.push(id.into());
+    }
+    let (probe, entered, release, supervisor) = controlled_gate();
+    let task_state = state.clone();
+    let reconcile = tokio::spawn(async move {
+        let _lifecycle = task_state.lock_agent_lifecycle("agent-1").await;
+        crate::manager::ROSTER_IO_PROBE
+            .scope(
+                std::cell::RefCell::new(Some(probe)),
+                crate::commands::agent::reconcile_confirmed_pause(
+                    &task_state,
+                    "agent-1",
+                    paused.revision,
+                ),
+            )
+            .await
+    });
+    let entered = tokio::time::timeout(std::time::Duration::from_secs(3), entered).await;
+    reconcile.abort();
+    let cancelled = matches!(reconcile.await, Err(error) if error.is_cancelled());
+    let barrier_retained = wardian_core::agent_replacement::acquire_agent_roster_barrier(false)
+        .is_ok_and(|barrier| barrier.is_none());
+    let other = state.clone();
+    let (attempt, waiting) = tokio::sync::oneshot::channel();
+    let newer_write = tokio::spawn(async move {
+        crate::manager::roster_io::ROSTER_BARRIER_ATTEMPT
+            .scope(std::cell::RefCell::new(Some(attempt)), async {
+                let roster = super::lock_agent_roster_for_save(&other).await?;
+                roster.agents["agent-2"].config.lock().unwrap().session_name =
+                    "New settings".into();
+                roster.save(()).await
+            })
+            .await
+    });
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
+    let _ = release.send(());
+    newer_write.await.unwrap().unwrap();
+    supervisor.join().unwrap();
+    assert!(matches!(entered, Ok(Ok(()))));
+    assert!(matches!(waiting, Ok(Ok(()))));
+    assert!(cancelled && barrier_retained);
+    let saved = std::fs::read(home.path().join("settings/state.json")).unwrap();
+    let saved: Vec<AgentConfig> = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved[1].session_id, "agent-2");
+    assert_eq!(saved[1].session_name, "New settings");
+}
+
 async fn background_fixture(state: &AppState) -> crate::delivery::native_broker::NativeSessionSpec {
     let agent = make_test_agent();
     {

@@ -16,13 +16,87 @@ function choose(file = new File(["note"], "note.txt", { type: "text/plain" })) {
 }
 describe("remote attachment composer", () => {
   beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    const held = new Set<string>();
+    Object.defineProperty(navigator, "locks", { configurable: true, value: {
+      request: async (name: string, _options: LockOptions, callback: LockGrantedCallback) => {
+        if (held.has(name)) return callback(null);
+        held.add(name);
+        try { return await callback({ name, mode: "exclusive" }); } finally { held.delete(name); }
+      },
+      query: async () => ({ held: [...held].map((name) => ({ name, mode: "exclusive" })) }),
+    } });
     vi.spyOn(remoteClient, "uploadAttachment").mockResolvedValue(metadata);
     vi.spyOn(remoteClient, "deleteAttachment").mockResolvedValue(undefined);
     vi.spyOn(remoteClient, "getAttachment").mockRejectedValue(new RemoteRequestError("missing", 404));
     vi.spyOn(remoteClient, "sendPrompt").mockResolvedValue({ ok: true, state: "accepted" });
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:preview"), revokeObjectURL: vi.fn() }));
   });
-  afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
+  afterEach(() => { Reflect.deleteProperty(navigator, "locks"); vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
+  it("only accepts a draft after registration and retains its claim when an edited surface closes", async () => {
+    let acknowledge!: (receipt: { runtime_generation: number }) => void;
+    const presence = vi.spyOn(remoteClient, "updateDraftPresence")
+      .mockResolvedValue({ runtime_generation: 18 })
+      .mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve; }));
+    const view = render(<RemoteAttachmentComposer agent={{ ...agent, draft_presence: true }}
+      disabledReason={null} sendText={sendText} onAccepted={onAccepted} />);
+    const editor = screen.getByRole("textbox", { name: "Prompt Coder" });
+    expect(editor).toBeDisabled();
+    await waitFor(() => expect(presence).toHaveBeenCalledWith("agent-1", expect.any(String)));
+    await act(async () => acknowledge({ runtime_generation: 17 }));
+    expect(editor).toBeEnabled();
+    fireEvent.change(editor, { target: { value: "draft to preserve" } });
+    view.unmount();
+    await act(async () => {});
+    expect(presence).toHaveBeenCalledTimes(1);
+    const closedId = presence.mock.calls[0][1];
+    const reopenedView = render(<RemoteAttachmentComposer agent={{ ...agent, draft_presence: true }}
+      disabledReason={null} sendText={sendText} onAccepted={onAccepted} />);
+    const reopened = screen.getByRole("textbox", { name: "Prompt Coder" });
+    await waitFor(() => expect(reopened).toBeEnabled());
+    fireEvent.change(reopened, { target: { value: "current draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discard closed draft" }));
+    await waitFor(() => expect(presence).toHaveBeenCalledWith("agent-1", closedId, 17));
+    expect(reopened).toHaveValue("current draft");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Discard closed draft" })).not.toBeInTheDocument());
+    fireEvent.change(reopened, { target: { value: "" } });
+    reopenedView.unmount();
+    await act(async () => {});
+  });
+  it.each([
+    { rejected: false, generation: 17 },
+    { rejected: false, generation: null },
+    { rejected: true, generation: null },
+  ])("recovers a closed attach attempt with rejection $rejected and lookup generation $generation", async ({ rejected, generation }) => {
+    let acknowledge: ((receipt: { runtime_generation: number }) => void) | undefined;
+    const presence = vi.spyOn(remoteClient, "updateDraftPresence").mockResolvedValue({ runtime_generation: 22 });
+    if (rejected) presence.mockRejectedValueOnce(new Error("request failed before acceptance"));
+    else presence.mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve; }));
+    const lookup = vi.spyOn(remoteClient, "findDraftPresence").mockResolvedValue({ runtime_generation: generation });
+    const cancel = vi.spyOn(remoteClient, "discardDraftPresenceAttempt").mockResolvedValue({ runtime_generation: null });
+    const props = { agent: { ...agent, draft_presence: true }, disabledReason: null, sendText, onAccepted };
+    const prior = render(<RemoteAttachmentComposer {...props} />);
+    await waitFor(() => expect(presence).toHaveBeenCalledOnce());
+    if (rejected) await screen.findByRole("button", { name: "Discard closed draft" });
+    const lostId = presence.mock.calls[0][1];
+    prior.unmount();
+    sessionStorage.clear();
+    render(<RemoteAttachmentComposer {...props} />);
+    const current = screen.getByRole("textbox", { name: "Prompt Coder" });
+    await waitFor(() => expect(current).toBeEnabled());
+    const currentId = presence.mock.calls[1][1];
+    expect(currentId).not.toBe(lostId);
+    fireEvent.change(current, { target: { value: "current editor's draft" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Discard closed draft" }));
+    if (generation == null) await waitFor(() => expect(cancel).toHaveBeenCalledExactlyOnceWith("agent-1", lostId));
+    else await waitFor(() => expect(presence).toHaveBeenCalledWith("agent-1", lostId, generation));
+    expect(lookup).toHaveBeenCalledExactlyOnceWith("agent-1", lostId);
+    expect(presence).not.toHaveBeenCalledWith("agent-1", currentId, 22);
+    expect(current).toHaveValue("current editor's draft");
+    if (acknowledge) await act(async () => acknowledge?.({ runtime_generation: 17 }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Discard closed draft" })).not.toBeInTheDocument());
+  });
   it("offers compact Files and Camera pickers with a rear camera hint", () => {
     setup();
     fireEvent.click(screen.getByRole("button", { name: "Attach file" }));

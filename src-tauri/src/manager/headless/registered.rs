@@ -137,7 +137,7 @@ pub(super) async fn execute(
         }
     };
     check_cancellation()?;
-    registered.begin_effect()?;
+    lifecycle.begin_effect()?;
     if let Err(error) = check_cancellation() {
         registered
             .ownership
@@ -184,6 +184,9 @@ pub(super) async fn execute(
             );
             let input = async {
                 if let Some(prompt) = prompt {
+                    ownership
+                        .validate_write()
+                        .map_err(|error| HeadlessRunError::uncertain(error.to_string()))?;
                     let mut stdin = stdin.ok_or_else(|| {
                         HeadlessRunError::uncertain("Registered OpenCode input pipe is unavailable")
                     })?;
@@ -198,8 +201,10 @@ pub(super) async fn execute(
                 }
                 Ok::<(), HeadlessRunError>(())
             };
-            tokio::pin!(completion, input);
+            let pause_stop = ownership.wait_for_pause_stop();
+            tokio::pin!(completion, input, pause_stop);
             tokio::select! {
+                _ = &mut pause_stop => Err(HeadlessRunError::uncertain("Registered process stopped for Pause")),
                 _ = &mut caller_gone => Err(HeadlessRunError::uncertain("Registered process caller left before completion")),
                 status = &mut completion => if provider == "opencode" && status.is_ok() {
                     Err(HeadlessRunError::uncertain("OpenCode exited before input completed"))
@@ -208,6 +213,7 @@ pub(super) async fn execute(
                 },
                 written = &mut input => match written {
                     Ok(()) => tokio::select! {
+                        _ = &mut pause_stop => Err(HeadlessRunError::uncertain("Registered process stopped for Pause")),
                         _ = &mut caller_gone => Err(HeadlessRunError::uncertain("Registered process caller left before completion")),
                         status = &mut completion => status,
                     },
@@ -269,12 +275,191 @@ pub(super) async fn execute(
     outcome.map_err(HeadlessRunError::with_started_process)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::{test_support::TestWardianHome, tests::test_agent};
     use wardian_core::conversation_lease::{acquire_lease, load_leases_checked, ConversationLease};
 
+    use crate::delivery::registered_process::RegisteredStartTarget;
+    use wardian_core::agent_lifecycle_intent::{
+        advance_agent_lifecycle_intent, confirm_agent_pause_stop, load_agent_lifecycle_intent,
+        record_agent_pause, AgentLifecycleIntent, PauseTarget,
+    };
+
+    fn registered_fixture(
+        agent_id: &str,
+        home: &std::path::Path,
+    ) -> (
+        crate::state::ActiveAgent,
+        wardian_core::models::AgentConfig,
+        ConversationLease,
+    ) {
+        let agent = test_agent(agent_id, "Synthetic worker", "Coder");
+        {
+            let mut config = agent.config.lock().unwrap();
+            config.provider = "claude".into();
+            config.folder = home.to_string_lossy().into_owned();
+            config.is_off = true;
+        }
+        *agent.current_status.lock().unwrap() = "Off".into();
+        let config = agent.config.lock().unwrap().clone();
+        let now = chrono::Utc::now();
+        let lease = ConversationLease {
+            agent_id: agent_id.into(),
+            provider: config.provider.clone(),
+            resume_session: String::new(),
+            owner_kind: "message_delivery".into(),
+            owner_id: format!("request-{agent_id}"),
+            acquisition_id: uuid::Uuid::new_v4().to_string(),
+            owner_node_id: None,
+            mode: "background_fresh".into(),
+            started_at: now.to_rfc3339(),
+            heartbeat_at: now.to_rfc3339(),
+            expires_at: (now + chrono::Duration::minutes(1)).to_rfc3339(),
+        };
+        acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
+        (agent, config, lease)
+    }
+
+    #[tokio::test]
+    async fn pause_resume_does_not_reauthorize_prepared_headless_or_codex_start() {
+        let home = TestWardianHome::in_memory_async().await;
+        let state = crate::state::AppState::new();
+        for (agent_id, outside_native_broker) in [("headless", true), ("codex", false)] {
+            let (agent, config, lease) = registered_fixture(agent_id, home.path());
+            let identity = agent.config.clone();
+            state.agents.lock().await.insert(agent_id.into(), agent);
+            let start = RegisteredProcessStart::prepare(
+                &state,
+                RegisteredStartTarget::capture(agent_id, identity),
+                &config,
+                &lease.owner(),
+                format!("attempt-{agent_id}"),
+                &lease.owner_id,
+            )
+            .await
+            .unwrap();
+            let gate = state.lock_agent_lifecycle(agent_id).await;
+            let target = PauseTarget {
+                host_incarnation: crate::commands::agent::host_incarnation(),
+                runtime_generation: None,
+            };
+            let pause = record_agent_pause(agent_id, None, target).unwrap();
+            confirm_agent_pause_stop(agent_id, pause.revision, target).unwrap();
+            advance_agent_lifecycle_intent(
+                agent_id,
+                Some(pause.revision),
+                AgentLifecycleIntent::Active,
+            )
+            .unwrap();
+            drop(gate);
+
+            let Err(refused) = start.lock_for_spawn(outside_native_broker).await else {
+                panic!("stale prepared start crossed Pause and Resume");
+            };
+            assert!(refused.cancelled_before_submit());
+            drop(start);
+            assert!(load_leases_checked()
+                .unwrap()
+                .iter()
+                .all(|entry| entry.owner() != lease.owner()));
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_pause_stops_the_exact_owned_headless_child() {
+        let home = TestWardianHome::in_memory_async().await;
+        let state = crate::state::AppState::new();
+        let (agent, config, lease) = registered_fixture("headless", home.path());
+        let identity = agent.config.clone();
+        state.agents.lock().await.insert("headless".into(), agent);
+        let start = RegisteredProcessStart::prepare(
+            &state,
+            RegisteredStartTarget::capture("headless", identity),
+            &config,
+            &lease.owner(),
+            "headless-attempt".into(),
+            &lease.owner_id,
+        )
+        .await
+        .unwrap();
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+            command.creation_flags(0x08000000);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        };
+        command.current_dir(home.path());
+        let started = tokio::sync::Notify::new();
+        let after_spawn = || started.notify_one();
+        let options = HeadlessRunOptions {
+            cwd: home.path(),
+            prompt: "synthetic prompt",
+            wardian_session_id: "headless",
+            memory_agent_id: Some("headless"),
+            resume_session: None,
+            output_format: "json",
+            provider_name: &config.provider,
+            config_override: Some(&config),
+            timeout: Duration::from_secs(10),
+            lease_owner: Some(lease.owner()),
+            cancellation_marker: None,
+            after_spawn: Some(&after_spawn),
+        };
+        let mut run = Box::pin(execute(command, &options, None, &start));
+        tokio::select! {
+            _ = started.notified() => {}
+            result = &mut run => panic!("registered child failed before Pause: {result:?}"),
+        }
+        let gate = state
+            .try_lock_agent_lifecycle("headless")
+            .await
+            .expect("supervisor released lifecycle");
+        let target = PauseTarget {
+            host_incarnation: crate::commands::agent::host_incarnation(),
+            runtime_generation: None,
+        };
+        let pause = record_agent_pause("headless", None, target).unwrap();
+        confirm_agent_pause_stop("headless", pause.revision, target).unwrap();
+        assert!(
+            !load_agent_lifecycle_intent("headless")
+                .unwrap()
+                .unwrap()
+                .pause_stop_confirmed
+        );
+        drop(gate);
+
+        let result = run.as_mut().await.unwrap_err();
+        assert!(!result.failed_before_submit());
+        assert!(result.to_string().contains("stopped for Pause"));
+        assert!(
+            load_agent_lifecycle_intent("headless")
+                .unwrap()
+                .unwrap()
+                .pause_stop_confirmed
+        );
+        drop(run);
+        drop(start);
+        assert!(load_leases_checked()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.owner() != lease.owner()));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn successful_provider_root_closes_its_remaining_group_and_releases_the_lease() {
         let home = TestWardianHome::new_async().await;
@@ -306,7 +491,7 @@ mod tests {
         acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
         let start = RegisteredProcessStart::prepare(
             &state,
-            identity,
+            crate::delivery::registered_process::RegisteredStartTarget::capture("worker", identity),
             &config,
             &lease.owner(),
             "test-attempt".into(),

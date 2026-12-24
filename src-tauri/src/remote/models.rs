@@ -483,6 +483,8 @@ pub struct RemoteAgentSummary {
     pub session_name: String,
     pub agent_class: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft_presence: bool,
     pub workspace: String,
     pub status: String,
     pub latest_text: Option<String>,

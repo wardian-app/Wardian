@@ -472,6 +472,9 @@ describe("agent status presentation", () => {
     ["Action Needed", "Action Needed", "Action Required"],
     ["failed", "Error", "Error"],
     ["offline", "Off", "Off"],
+    ["paused", "Paused", "Paused"],
+    ["dormant", "Dormant", "Dormant"],
+    ["stop_unconfirmed", "Stop unconfirmed", "Stop unconfirmed"],
   ])("normalizes %s for every agent surface", (raw, normalized, label) => {
     expect(normalizeAgentStatus(raw)).toBe(normalized);
     expect(formatAgentStatusLabel(raw)).toBe(label);
@@ -485,6 +488,17 @@ describe("agent status presentation", () => {
     expect(getAgentStatusColorToken("Error")).toBe("var(--color-wardian-error)");
     expect(getAgentStatusTextClass("Error")).toBe("text-wardian-error");
   });
+
+  it.each(["Paused", "Dormant", "Stop unconfirmed"])(
+    "preserves %s across saved Off and stale terminal activity",
+    (status) => {
+      const metrics = { current_status: status } as AgentTelemetry;
+      expect(deriveCurrentThought("Action Required", "Stale thought", metrics, true)).toEqual({
+        thought: status,
+        status,
+      });
+    },
+  );
 });
 
 describe("extractQueueContent", () => {

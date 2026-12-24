@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -14,7 +14,9 @@ use wardian_core::control::{
 use wardian_core::conversation_lease::ConversationLeaseOwner;
 use wardian_core::models::AgentConfig;
 
-use super::registered_process::{RegisteredProcessOwnership, RegisteredProcessStart};
+use super::registered_process::{
+    RegisteredProcessOwnership, RegisteredProcessStart, RegisteredStartTarget,
+};
 
 #[derive(Debug, Clone)]
 pub struct HeadlessProcessPromptRequest {
@@ -47,7 +49,7 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
     request: HeadlessProcessPromptRequest,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
     after_spawn: Option<&(dyn Fn() + Sync)>,
-    registered_identity: Option<Arc<Mutex<AgentConfig>>>,
+    registered_identity: Option<RegisteredStartTarget>,
 ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
     let has_client_send_authority = client_send_authority.is_some();
     let interaction = match request.interaction_id.clone() {
@@ -587,7 +589,7 @@ mod tests {
                 request.clone(),
                 None,
                 Some(&after_spawn),
-                Some(identity.clone()),
+                Some(RegisteredStartTarget::capture("agent-1", identity.clone())),
             );
             tokio::pin!(first);
             tokio::select! {
@@ -609,7 +611,7 @@ mod tests {
             request,
             None,
             Some(&after_spawn),
-            Some(identity),
+            Some(RegisteredStartTarget::capture("agent-1", identity)),
         )
         .await
         .unwrap_err();

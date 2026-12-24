@@ -12,8 +12,11 @@ The UI invokes these functions via `invoke("command_name", { args })`.
 - **`spawn_agent`**: Spawns a new PTY session from an `AgentConfig`.
 - **`kill_agent`**: Internal compatibility alias that force-deletes the owning
   agent after the UI has confirmed the destructive action.
-- **`pause_agent`**: Suspends the PTY (killing the process but keeping the config).
-- **`resume_agent`**: Restarts a paused PTY session.
+- **`pause_agent`** records a durable operator pause and quiesces the captured
+  terminal before provider teardown. An error after the intent commits can
+  leave `Stop unconfirmed` until exact closure is verified.
+- **`resume_agent`** starts an agent on explicit operator request. A paused
+  agent requires verified closure of the previous runtime before a new one starts.
 - **`send_input_to_agent`**: Routes raw keystrokes to an agent's `stdin`.
 - **`send_binary_input_to_agent`**: Routes raw byte sequences from xterm to an agent's `stdin` without UTF-8 re-encoding.
 

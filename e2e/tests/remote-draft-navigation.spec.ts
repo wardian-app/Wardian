@@ -5,8 +5,12 @@ test("Remote Chat restores separate drafts when switching agents in the same tab
   const agents = ["Alpha", "Beta"].map((name) => ({
     session_id: name.toLowerCase(), session_name: name, agent_class: "Coder",
     provider: "codex", workspace: "<agent-workspace>", status: "Idle", latest_text: null,
+    draft_presence: true,
   }));
   const submitted: string[] = [];
+  const releasedDrafts: string[] = [];
+  const lastDraft = new Map<string, string>();
+  let publishAgents = () => {};
   let alphaConversation = "alpha-conversation";
   let betaConversation = "beta-conversation";
   let csrfNonce = "fixture-csrf";
@@ -20,6 +24,14 @@ test("Remote Chat restores separate drafts when switching agents in the same tab
   await page.setViewportSize({ width: 430, height: 860 });
   await page.route("**/remote/api/**", async (route) => {
     const endpoint = new URL(route.request().url()).pathname;
+    const draft = endpoint.match(/^\/remote\/api\/agents\/(alpha|beta)\/draft-presence$/);
+    if (draft) {
+      const body = route.request().postDataJSON();
+      if (body.release_generation == null) lastDraft.set(draft[1], body.presentation_id);
+      else releasedDrafts.push(body.presentation_id);
+      await route.fulfill({ json: { runtime_generation: 7 } });
+      return;
+    }
     const chat = endpoint.match(/^\/remote\/api\/agents\/(alpha|beta)\/chat$/);
     if (chat) {
       const session_id = chat[1];
@@ -42,6 +54,16 @@ test("Remote Chat restores separate drafts when switching agents in the same tab
       await route.fulfill({ status, json: { ok: status === 200 } });
       return;
     }
+    if (endpoint === "/remote/api/agents/action") {
+      const { action, target } = route.request().postDataJSON();
+      if (action === "pause" || action === "resume") {
+        expect(target).toBe("alpha");
+        agents[0].status = action === "pause" ? "Paused" : "Idle";
+        await route.fulfill({ json: { ok: true } });
+        publishAgents();
+        return;
+      }
+    }
     if (endpoint === "/remote/api/agents/action" && route.request().postDataJSON()?.action === "clear") {
       expect(route.request().postDataJSON().target).toBe("beta");
       betaConversation = "beta-successor-conversation";
@@ -61,7 +83,8 @@ test("Remote Chat restores separate drafts when switching agents in the same tab
     await route.fulfill({ json: responses[endpoint] ?? {} });
   });
   await page.routeWebSocket("**/remote/api/status-stream", (socket) => {
-    socket.onMessage(() => socket.send(JSON.stringify({ type: "agent_status", agents })));
+    publishAgents = () => socket.send(JSON.stringify({ type: "agent_status", agents }));
+    socket.onMessage(publishAgents);
   });
   await page.goto("/remote", { waitUntil: "domcontentloaded" });
 
@@ -73,13 +96,28 @@ test("Remote Chat restores separate drafts when switching agents in the same tab
   const back = () => page.getByRole("button", { name: "Back to remote agents" }).click();
   const alphaDraft = "Check the cache before deploying the sample.";
   const betaDraft = "Summarize the validation results.";
-  await (await open("Alpha")).fill(alphaDraft);
+  const originalAlpha = await open("Alpha");
+  await originalAlpha.fill(alphaDraft);
+  const alphaClaim = lastDraft.get("alpha");
+  expect(alphaClaim).toBeTruthy();
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
+  await expect(originalAlpha).toBeDisabled();
+  await expect(originalAlpha).toHaveValue(alphaDraft);
+  const pausedScreenshot = process.env.WARDIAN_DURABLE_PAUSE_SCREENSHOT;
+  if (pausedScreenshot) await page.screenshot({ path: pausedScreenshot, animations: "disabled" });
   await back();
   const beta = await open("Beta");
   await expect(beta).toHaveValue("");
   await beta.fill(betaDraft);
   await back();
   await expect(await open("Alpha")).toHaveValue(alphaDraft);
+  await expect(originalAlpha).toBeDisabled();
+  expect(lastDraft.get("alpha")).toBe(alphaClaim);
+  expect(releasedDrafts).not.toContain(alphaClaim);
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await expect(originalAlpha).toBeEnabled();
+  await expect(originalAlpha).toHaveValue(alphaDraft);
   const screenshots = process.env.WARDIAN_REMOTE_DRAFT_SCREENSHOT_DIR;
   if (screenshots) await page.screenshot({ path: path.join(screenshots, "restored-draft.png"), animations: "disabled" });
   await back();

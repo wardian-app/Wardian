@@ -90,15 +90,19 @@ pub(crate) async fn run_roster_io<T: Send + 'static>(
     barrier: AgentRosterBarrier,
     operation: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    run_roster_io_with_barrier(barrier, move |_barrier| operation()).await
+}
+
+async fn run_roster_io_with_barrier<T: Send + 'static>(
+    barrier: AgentRosterBarrier,
+    operation: impl FnOnce(AgentRosterBarrier) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     #[cfg(test)]
     let probe = super::ROSTER_IO_PROBE
         .try_with(|probe| probe.borrow_mut().take())
         .ok()
         .flatten();
-    let operation = move || {
-        let _barrier = barrier;
-        operation()
-    };
+    let operation = move || operation(barrier);
     #[cfg(test)]
     let operation =
         move || super::ROSTER_IO_PROBE.sync_scope(std::cell::RefCell::new(probe), operation);
@@ -163,6 +167,20 @@ pub(crate) async fn write_snapshot_strict(
     configs: Vec<AgentConfig>,
 ) -> Result<(), String> {
     write_snapshot_strict_with_removal(barrier, home, configs, None).await
+}
+
+/// Keep exclusion with the physical write if the async caller goes away.
+/// On success the caller receives it back for the live roster publication.
+pub(crate) async fn write_snapshot_strict_owned(
+    barrier: AgentRosterBarrier,
+    home: std::path::PathBuf,
+    configs: Vec<AgentConfig>,
+) -> Result<AgentRosterBarrier, String> {
+    run_roster_io_with_barrier(barrier, move |barrier| {
+        super::try_save_state_snapshot_for_home(&home, &configs)?;
+        Ok(barrier)
+    })
+    .await
 }
 
 /// The explicit removal ID is the sole saved quarantine record this owned

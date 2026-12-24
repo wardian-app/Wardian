@@ -225,12 +225,23 @@ test("Desktop Chat keeps the prompt in the composer while sending", async ({ pag
   await installWorkbenchIpcMock(page, { agents: [{ session_id: initial.session_id, session_name: "Sample report review",
     agent_class: "Coder", provider: "codex", folder: "/workspace/sample", is_off: false }], responses: {
       load_agent_chat_page: initial,
+      update_chat_draft_presence: null,
       list_provider_model_catalog: { provider: "codex", models: [], default_effort: null, refresh_error: null },
     },
     load_result: { source: "primary", document: workbench, notice: null, durable_revision: workbench.revision, durable_token: "synthetic-state" } });
   await page.goto("/", { waitUntil: "domcontentloaded" });
   const chat = page.getByTestId("agent-chat-view");
   const input = chat.getByLabel("Message agent");
+  await expect(chat).toBeVisible();
+  await page.evaluate((sessionId) => {
+    const runtime = (window as unknown as {
+      __WARDIAN_WORKBENCH_IPC_MOCK__: { emit: (name: string, payload: unknown) => void };
+    }).__WARDIAN_WORKBENCH_IPC_MOCK__;
+    runtime.emit("agent-metrics", [{
+      session_id: sessionId, runtime_generation: 7, current_status: "Idle", cpu_usage: 0,
+      memory_mb: 0, uptime_seconds: 0, query_count: 0, init_timestamp: null, log_path: null,
+    }]);
+  }, initial.session_id);
   await expect(input).toBeEditable();
   await page.evaluate(() => {
     const { __TAURI_INTERNALS__: ipc } = window as unknown as {

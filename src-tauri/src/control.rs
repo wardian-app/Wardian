@@ -36,8 +36,8 @@ pub(crate) use chat_prompt::{
     check_chat_attachment_target, deliver_prompt_to_agent_with_chat_receipt,
     deliver_remote_client_message,
 };
-pub(crate) use codex_background::stop_queued_codex_before_pause;
-use headless_delivery::deliver_headless_message;
+pub(crate) use codex_background::join_queued_codex_for_pause;
+use headless_delivery::{deliver_headless_message, record_headless_status_observation};
 use message_delivery::deliver_message_to_target_with_delivery_options;
 #[cfg(test)]
 use message_delivery::{
@@ -1725,51 +1725,6 @@ fn headless_message_failure_detail(
     }
 }
 
-/// Records the lease-derived status that the roster, telemetry, and CLI
-/// snapshots expose during a headless run. The underlying persisted status is
-/// left intact: a completed run returns an offline agent to `off` rather than
-/// inventing a live `idle` session.
-async fn record_headless_status_observation(
-    app: Option<&AppHandle>,
-    state: &AppState,
-    info: &DeliveryTargetInfo,
-) {
-    let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let agents = state.agents.lock().await;
-    let Some(agent) = agents.get(&info.uuid) else {
-        return;
-    };
-    if !delivery_target_matches_current_agent(agent, info) {
-        return;
-    };
-    let status = snapshot_agent(agent).status;
-    if let Ok(mut last_status_at) = agent.last_status_at.lock() {
-        *last_status_at = Some(observed_at.clone());
-    }
-    if let Ok(mut watch_state) = agent.watch_state.lock() {
-        watch_state.push_event(
-            "status",
-            serde_json::json!({
-                "status": status,
-                "observed_at": observed_at,
-                "source": "headless_process",
-            }),
-        );
-    };
-    drop(agents);
-
-    if let Some(app) = app {
-        let display_status = display_status_for_agent_event(&status);
-        let _ = app.emit(
-            "agent-status-updated",
-            serde_json::json!({
-                "session_id": info.uuid,
-                "current_status": display_status,
-            }),
-        );
-    }
-}
-
 async fn record_headless_message_response(
     state: &AppState,
     info: &DeliveryTargetInfo,
@@ -2073,6 +2028,9 @@ fn delivery_target_admission(
     input_blocked: bool,
 ) -> crate::delivery::admission::AgentAdmission {
     use crate::delivery::admission::AgentAdmission;
+    if info.lifecycle_revision.is_err() {
+        return AgentAdmission::NotReady;
+    }
     match checked_conversation_lease_for_delivery(info) {
         Ok(leased) => AgentAdmission::decide(&info.status, leased, input_blocked),
         Err(_) => AgentAdmission::LeaseUnavailable,
@@ -2888,7 +2846,19 @@ struct DeliveryTargetInfo {
     /// resolved against. Clear, resume, and re-create replace the Arc, so a
     /// late headless completion cannot write into the successor agent.
     config_identity: Arc<Mutex<wardian_core::models::AgentConfig>>,
+    lifecycle_revision: Result<Option<i64>, String>,
     status: String,
+}
+
+impl DeliveryTargetInfo {
+    fn registered_start_target(
+        &self,
+    ) -> crate::delivery::registered_process::RegisteredStartTarget {
+        crate::delivery::registered_process::RegisteredStartTarget {
+            config: self.config_identity.clone(),
+            revision: self.lifecycle_revision.clone(),
+        }
+    }
 }
 
 async fn delivery_target_infos(
@@ -2906,6 +2876,9 @@ async fn delivery_target_info(
     state: &AppState,
     session_id: &str,
 ) -> Result<DeliveryTargetInfo, ControlError> {
+    let lifecycle_revision =
+        wardian_core::agent_lifecycle_intent::registered_start_revision(session_id)
+            .map_err(|error| error.to_string());
     let agents = state.agents.lock().await;
     let agent = agents.get(session_id).ok_or_else(|| {
         ControlError::not_found(format!("agent not found after resolution: {session_id}"))
@@ -2926,6 +2899,7 @@ async fn delivery_target_info(
         cwd: crate::utils::fs::resolve_cwd(&config.folder, &config.session_id),
         config: config.clone(),
         config_identity: agent.config.clone(),
+        lifecycle_revision,
         // Provider log activity can outlive a leased background owner. Off is
         // authoritative for routing even when the observed status says Idle;
         // callers still enforce lease ownership before starting background work.
@@ -2938,7 +2912,9 @@ async fn delivery_target_info(
 }
 
 fn same_delivery_target_incarnation(left: &DeliveryTargetInfo, right: &DeliveryTargetInfo) -> bool {
-    left.uuid == right.uuid && Arc::ptr_eq(&left.config_identity, &right.config_identity)
+    left.uuid == right.uuid
+        && Arc::ptr_eq(&left.config_identity, &right.config_identity)
+        && left.lifecycle_revision == right.lifecycle_revision
 }
 
 /// Match the identity the background route used to acquire its persisted lease.
@@ -2957,16 +2933,6 @@ fn delivery_target_matches_current_agent(
     info: &DeliveryTargetInfo,
 ) -> bool {
     Arc::ptr_eq(&agent.config, &info.config_identity)
-}
-
-fn display_status_for_agent_event(status: &str) -> &'static str {
-    match status {
-        "headless" => "Headless",
-        "idle" => "Idle",
-        "processing" => "Processing...",
-        "action_required" => "Action Needed",
-        _ => "Off",
-    }
 }
 
 fn failed_delivery_detail(
@@ -4227,7 +4193,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn headless_status_observations_follow_the_lease_lifecycle() {
-        let _home = TestWardianHome::new_async().await;
+        let _home = TestWardianHome::in_memory_async().await;
         let state = AppState::new();
         insert_test_agent(&state, "agent-1", "CoderOne", "Coder").await;
         {
@@ -4258,6 +4224,17 @@ pub(crate) mod tests {
             &lease.owner_id,
         )
         .expect("release lease");
+        record_headless_status_observation(None, &state, &info).await;
+        let pause = wardian_core::agent_lifecycle_intent::record_agent_pause(
+            "agent-1",
+            None,
+            wardian_core::agent_lifecycle_intent::PauseTarget {
+                host_incarnation: crate::commands::agent::host_incarnation(),
+                runtime_generation: None,
+            },
+        )
+        .unwrap();
+        assert!(!pause.pause_stop_confirmed);
         record_headless_status_observation(None, &state, &info).await;
 
         let events = {

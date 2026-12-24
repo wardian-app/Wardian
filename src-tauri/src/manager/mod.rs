@@ -128,6 +128,27 @@ pub(crate) async fn terminate_rotated_agent_process(
     agent: &mut ActiveAgent,
     hold: Option<&wardian_core::conversation_lease::ConversationLeaseOwner>,
 ) -> Result<(), String> {
+    terminate_rotated_agent_process_with_evidence(agent, hold, || Ok(()))
+        .await
+        .map(|_| ())
+}
+
+/// Indicates whether closure of the captured runtime was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeStopEvidence {
+    Verified,
+    Unverified,
+}
+
+pub(crate) async fn terminate_rotated_agent_process_with_evidence(
+    agent: &mut ActiveAgent,
+    hold: Option<&wardian_core::conversation_lease::ConversationLeaseOwner>,
+    on_verified_tree_exit: impl FnOnce() -> Result<(), String> + Send,
+) -> Result<RuntimeStopEvidence, String> {
+    let has_runtime = agent.runtime_generation.is_some()
+        || agent.process_id.is_some()
+        || agent.child_process.is_some()
+        || !agent.background_processes.is_empty();
     #[cfg(windows)]
     if agent
         .job_object
@@ -176,10 +197,11 @@ pub(crate) async fn terminate_rotated_agent_process(
         };
         match stopped {
             Ok(()) => {
+                on_verified_tree_exit()?;
                 if let Some(hold) = hold {
                     wardian_core::conversation_lease::release_lease_owner_persisted(hold)?;
                 }
-                return Ok(());
+                return Ok(RuntimeStopEvidence::Verified);
             }
             Err(error) => {
                 log_debug(&format!(
@@ -187,13 +209,17 @@ pub(crate) async fn terminate_rotated_agent_process(
                 ));
                 // Dropping the job still requests tree termination, but failure
                 // or timeout is not an exit receipt and must retain the hold.
-                return Ok(());
+                return Ok(RuntimeStopEvidence::Unverified);
             }
         }
     }
-    let _ = hold;
+    let _ = (hold, on_verified_tree_exit);
     terminate_active_agent_process(agent);
-    Ok(())
+    Ok(if has_runtime {
+        RuntimeStopEvidence::Unverified
+    } else {
+        RuntimeStopEvidence::Verified
+    })
 }
 
 fn interrupted_status_arcs() -> &'static std::sync::Mutex<HashSet<usize>> {

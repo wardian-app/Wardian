@@ -128,6 +128,7 @@ export interface RemoteAgentSummary {
   session_name: string;
   agent_class: string;
   provider: string;
+  draft_presence?: boolean;
   workspace: string;
   status: string;
   latest_text: string | null;

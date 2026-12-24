@@ -3839,10 +3839,11 @@ async fn spawn_agent_inner(
                 Ok(()) => {
                     let _ = input.completion.send(Ok(()));
                 }
-                Err(NativeTerminalWriteError::AutomationTaskClosed) => {
-                    let _ = input
-                        .completion
-                        .send(Err(NativeTerminalWriteError::AutomationTaskClosed));
+                Err(
+                    error @ (NativeTerminalWriteError::AutomationTaskClosed
+                    | NativeTerminalWriteError::RuntimeInputSealed),
+                ) => {
+                    let _ = input.completion.send(Err(error));
                 }
                 Err(NativeTerminalWriteError::Io(error)) => {
                     let _ = input

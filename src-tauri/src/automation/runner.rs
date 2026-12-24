@@ -240,7 +240,12 @@ impl AgentRunner for TauriHeadlessAgentRunner {
                     (
                         Some(current_config),
                         emit_headless_status,
-                        Some(config_identity),
+                        Some(
+                            crate::delivery::registered_process::RegisteredStartTarget::capture(
+                                agent_session_id,
+                                config_identity,
+                            ),
+                        ),
                     )
                 } else {
                     (spec.config_override.clone(), false, None)

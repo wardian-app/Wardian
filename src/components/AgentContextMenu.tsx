@@ -1,8 +1,11 @@
 import React, { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
+import { useShallow } from "zustand/react/shallow";
+import { useAgentTelemetryStore } from "../features/agents/useAgentTelemetryStore";
 import type { AgentTeam, Watchlist } from "../layout/watchlist/types";
 import { getListsContainingAgent, getListsNotContainingAgent } from "../layout/watchlist/watchlistUtils";
 import type { CloneMode } from "../types";
+import { normalizeAgentStatus } from "../utils/statusUtils";
 import { useContextMenuSurface } from "./useContextMenuSurface";
 
 type MaybePromise = void | Promise<void>;
@@ -69,11 +72,21 @@ export const AgentContextMenu: React.FC<AgentContextMenuProps> = ({
   const [subMenuListId, setSubMenuListId] = useState<string | null>(null);
   const { menuRef: contextMenuRef, style } = useContextMenuSurface<HTMLDivElement>(x, y, onClose);
   const targetAgentIds = agentIds?.length ? agentIds : [agentId];
+  const targetStatuses = useAgentTelemetryStore(useShallow((state) =>
+    targetAgentIds.map((id) => normalizeAgentStatus(state.telemetry[id]?.current_status)),
+  ));
   const isTeam = menuKind === "team";
   const isBulk = targetAgentIds.length > 1;
   const allTargetsOff = targetAgentIds.every((id) => offAgentIds.has(id));
   const anyTargetOff = targetAgentIds.some((id) => offAgentIds.has(id));
   const anyTargetRunning = targetAgentIds.some((id) => !offAgentIds.has(id));
+  const pausableIds = targetAgentIds.filter((id, index) =>
+    targetStatuses[index] === "Stop unconfirmed" || (!offAgentIds.has(id) && targetStatuses[index] !== "Paused"),
+  );
+  const hasUnconfirmedStop = targetStatuses.includes("Stop unconfirmed");
+  const hasPausedTarget = targetStatuses.includes("Paused");
+  const hasSuspendedTarget = hasPausedTarget || targetStatuses.includes("Dormant");
+  const resumeSingle = !isTeam && !isBulk && (hasPausedTarget || targetStatuses[0] === "Dormant");
   const canClone = !isTeam && !isBulk && Boolean(onClone);
   const hasPrimaryAction = !isTeam && !isBulk && Boolean(onOpen || onOpenToSide);
 
@@ -221,23 +234,21 @@ export const AgentContextMenu: React.FC<AgentContextMenuProps> = ({
 
       <button
         data-testid="context-pause"
-        className={`context-menu-item ${!anyTargetRunning ? 'opacity-50 cursor-not-allowed' : ''}`}
-        disabled={!anyTargetRunning}
+        className={`context-menu-item ${pausableIds.length === 0 ? 'opacity-50 cursor-not-allowed' : ''}`}
+        disabled={pausableIds.length === 0}
         onClick={async () => {
-          if (!anyTargetRunning) return;
-          await forEachTarget((id) => {
-            if (!offAgentIds.has(id)) return onPause(id);
-          });
+          for (const id of pausableIds) await onPause(id);
           onClose();
         }}
       >
         <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-        {isTeam ? 'Pause Team' : isBulk ? 'Pause Selected' : 'Pause'}
+        {isTeam ? 'Pause Team' : isBulk ? 'Pause Selected' : hasUnconfirmedStop ? 'Retry Pause' : 'Pause'}
       </button>
       <button
         data-testid="context-start"
         className="context-menu-item"
-        title="Restart the provider and continue this agent session."
+        disabled={hasUnconfirmedStop}
+        title={resumeSingle ? "Resume this agent session." : "Restart the provider and continue this agent session."}
         onClick={async () => {
           await forEachTarget(onRestart);
           onClose();
@@ -256,12 +267,13 @@ export const AgentContextMenu: React.FC<AgentContextMenuProps> = ({
             : allTargetsOff
               ? 'Start Selected'
               : 'Restart Selected Sessions'
-          : offAgentIds.has(agentId) ? 'Start Session' : 'Restart Session'}
+          : resumeSingle ? 'Resume' : offAgentIds.has(agentId) ? 'Start Session' : 'Restart Session'}
       </button>
       <button
         data-testid="context-clear"
         className="context-menu-item"
-        title="Create a new provider session while keeping this Wardian agent, habitat, and saved history."
+        disabled={hasUnconfirmedStop || hasSuspendedTarget}
+        title={hasSuspendedTarget ? "Resume the agent before creating a new session." : "Create a new provider session while keeping this Wardian agent, habitat, and saved history."}
         onClick={async () => {
           await forEachTarget(onClear);
           onClose();

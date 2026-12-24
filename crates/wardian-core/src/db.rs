@@ -104,6 +104,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     // rather than turning a normal concurrent launch into SQLITE_BUSY.
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    crate::agent_lifecycle_intent::migrate(conn)?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS agents (
             session_id TEXT PRIMARY KEY,
@@ -361,7 +362,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn ensure_column(
+pub(crate) fn ensure_column(
     conn: &Connection,
     table: &str,
     column: &str,

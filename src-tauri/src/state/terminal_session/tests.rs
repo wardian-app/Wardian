@@ -2710,6 +2710,558 @@ async fn terminal_session_input_pause_rejects_composer_input_and_keeps_native_wr
 }
 
 #[tokio::test]
+async fn terminal_lifecycle_quiesce_drains_an_accepted_write_before_acknowledging() {
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(2);
+    let generation = broker
+        .start_or_replace_runtime(
+            "retiring",
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let sender = broker.clone();
+    let first = tokio::spawn(async move {
+        sender
+            .send_composer_input_fenced("retiring", generation, b"accepted".to_vec(), None)
+            .await
+    });
+    let pending_write = writes.recv().await.unwrap();
+    assert_eq!(pending_write.bytes.as_slice(), b"accepted");
+
+    let (committed, mut receipt) = oneshot::channel();
+    let quiesce = broker.quiesce_runtime_input("retiring", generation, Some(1), || {
+        committed.send(()).unwrap();
+        Ok(())
+    });
+    tokio::pin!(quiesce);
+    let pending = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(quiesce.as_mut().poll(context).is_pending())
+    })
+    .await;
+    assert!(pending);
+    assert_eq!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    pending_write.completion.send(Ok(())).unwrap();
+    first.await.unwrap().unwrap();
+    let acknowledgement = quiesce.await.unwrap();
+    assert_eq!(acknowledgement.runtime_generation, generation);
+    assert!(!acknowledgement.has_unverified_write);
+    assert_eq!(receipt.try_recv(), Ok(()));
+
+    assert_eq!(
+        broker
+            .send_legacy_input("retiring", b"later keystroke".to_vec())
+            .await
+            .unwrap()
+            .reason,
+        Some(TerminalLeaseRejectionReason::RuntimeUnavailable)
+    );
+    assert_eq!(
+        broker
+            .send_privileged_input("retiring", b"later handshake".to_vec())
+            .await,
+        Err(TerminalBrokerError::RuntimeUnavailable)
+    );
+    assert!(writes.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn terminal_quiesce_seals_after_the_caller_loses_its_receipt() {
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(2);
+    let generation = broker
+        .start_or_replace_runtime(
+            "retiring",
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let sender = broker.clone();
+    let first = tokio::spawn(async move {
+        sender
+            .send_composer_input_fenced("retiring", generation, b"accepted".to_vec(), None)
+            .await
+    });
+    let held = writes.recv().await.unwrap();
+    let (committed, receipt) = oneshot::channel();
+    let mut abandoned =
+        Box::pin(
+            broker.quiesce_runtime_input("retiring", generation, None, move || {
+                committed.send(()).unwrap();
+                Ok(())
+            }),
+        );
+    assert!(
+        std::future::poll_fn(|context| std::task::Poll::Ready(
+            abandoned.as_mut().poll(context).is_pending()
+        ))
+        .await
+    );
+    drop(abandoned);
+    held.completion.send(Ok(())).unwrap();
+    first.await.unwrap().unwrap();
+    receipt.await.unwrap();
+    assert_eq!(
+        broker
+            .send_composer_input_fenced("retiring", generation, b"after pause".to_vec(), None)
+            .await,
+        Err(TerminalBrokerError::RuntimeUnavailable),
+    );
+    assert!(writes.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_native_write_cannot_start_after_committed_pause() {
+    use crate::delivery::admission::AutomationTaskFence;
+    use wardian_core::agent_lifecycle_intent::{
+        load_agent_lifecycle_intent, record_agent_pause, AgentLifecycleIntent, PauseTarget,
+    };
+    const SESSION: &str = "queued-at-pause";
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(1);
+    let generation = broker
+        .start_or_replace_runtime(
+            SESSION,
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let task = AutomationTaskFence::new(
+        1,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        None,
+    );
+    let sender = broker.clone();
+    let task_for_send = task.clone();
+    let send = tokio::spawn(async move {
+        sender
+            .send_composer_input_fenced(
+                SESSION,
+                generation,
+                b"queued".to_vec(),
+                Some(task_for_send),
+            )
+            .await
+    });
+    let held = writes.recv().await.unwrap();
+    assert_eq!(
+        send.await.unwrap(),
+        Err(TerminalBrokerError::RuntimeIo("input_write_timeout".into()))
+    );
+    assert!(task.is_open(), "the generation seal must decide this write");
+
+    let stale = broker
+        .quiesce_runtime_input(SESSION, generation + 1, None, || {
+            panic!("wrong runtime generation reached the Pause commit")
+        })
+        .await;
+    assert!(matches!(
+        stale,
+        Err(TerminalBrokerError::StaleRuntimeGeneration { .. })
+    ));
+    let target = PauseTarget {
+        host_incarnation: [1; 16],
+        runtime_generation: Some(generation),
+    };
+    let quiescence = broker
+        .quiesce_runtime_input(SESSION, generation, None, move || {
+            record_agent_pause(SESSION, None, target)
+                .map(|_| ())
+                .map_err(|error| TerminalBrokerError::RuntimeIo(error.to_string()))
+        })
+        .await
+        .unwrap();
+    let saved = load_agent_lifecycle_intent(SESSION).unwrap().unwrap();
+    assert_eq!(saved.intent, AgentLifecycleIntent::Paused);
+    assert_eq!(saved.pause_target, Some(target));
+    assert!(!saved.pause_stop_confirmed);
+    assert!(quiescence.has_unverified_write);
+
+    let mut bytes = Vec::new();
+    let receipt = held.write_with(|input| {
+        bytes.extend_from_slice(input);
+        Ok(())
+    });
+    assert!(matches!(
+        receipt,
+        Err(NativeTerminalWriteError::RuntimeInputSealed)
+    ));
+    assert!(bytes.is_empty());
+    assert!(held.completion.send(receipt).is_err());
+    assert_eq!(
+        broker
+            .send_privileged_input(SESSION, b"after pause".to_vec())
+            .await,
+        Err(TerminalBrokerError::RuntimeUnavailable),
+    );
+    assert!(writes.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_native_write_crossed_before_pause_stays_unknown() {
+    const SESSION: &str = "io-at-pause";
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(1);
+    let generation = broker
+        .start_or_replace_runtime(
+            SESSION,
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let sender = broker.clone();
+    let send = tokio::spawn(async move {
+        sender
+            .send_composer_input_fenced(SESSION, generation, b"in flight".to_vec(), None)
+            .await
+    });
+    let held = writes.recv().await.unwrap();
+    let (entered, entry) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let (finished, finish) = oneshot::channel();
+    let physical_writer = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let receipt = held.write_with(|input| {
+            entered.send(()).unwrap();
+            released.blocking_recv().unwrap();
+            bytes.extend_from_slice(input);
+            Ok(())
+        });
+        assert!(receipt.is_ok());
+        assert!(held.completion.send(receipt).is_err());
+        finished.send(bytes).unwrap();
+    });
+    entry.await.unwrap();
+    assert_eq!(
+        send.await.unwrap(),
+        Err(TerminalBrokerError::RuntimeIo("input_write_timeout".into()))
+    );
+    let quiescence = broker
+        .quiesce_runtime_input(SESSION, generation, None, || Ok(()))
+        .await
+        .unwrap();
+    assert!(quiescence.has_unverified_write);
+    release.send(()).unwrap();
+    assert_eq!(finish.await.unwrap(), b"in flight");
+    physical_writer.join().unwrap();
+    assert!(
+        broker
+            .quiesce_runtime_input(SESSION, generation, None, || Ok(()))
+            .await
+            .unwrap()
+            .has_unverified_write
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_native_write_from_replaced_generation_cannot_reach_io() {
+    const SESSION: &str = "queued-before-replacement";
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(1);
+    let generation = broker
+        .start_or_replace_runtime(
+            SESSION,
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let sender = broker.clone();
+    let send = tokio::spawn(async move {
+        sender
+            .send_composer_input_fenced(SESSION, generation, b"stale".to_vec(), None)
+            .await
+    });
+    let held = writes.recv().await.unwrap();
+    assert_eq!(
+        send.await.unwrap(),
+        Err(TerminalBrokerError::RuntimeIo("input_write_timeout".into()))
+    );
+    let (writer, mut replacement_writes) = mpsc::channel(1);
+    let replacement = broker
+        .start_or_replace_runtime(
+            SESSION,
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    assert_ne!(replacement, generation);
+    let stale = held.write_with(|_| panic!("retired generation reached the PTY writer"));
+    assert!(matches!(
+        stale,
+        Err(NativeTerminalWriteError::RuntimeInputSealed)
+    ));
+    let (result, ()) = tokio::join!(
+        broker.send_composer_input_fenced(SESSION, replacement, b"current".to_vec(), None),
+        async {
+            let request = replacement_writes.recv().await.unwrap();
+            let receipt = request.write_with(|bytes| {
+                assert_eq!(bytes, b"current");
+                Ok(())
+            });
+            request.completion.send(receipt).unwrap();
+        }
+    );
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_lifecycle_quiesce_requires_receipts_for_automatic_retirement() {
+    let broker = TerminalSessionBroker::default();
+    let (runtime, mut bytes, _) = runtime();
+    let generation = broker
+        .start_or_replace_runtime("legacy-writer", runtime, geometry(80, 24))
+        .await
+        .unwrap();
+    broker
+        .send_legacy_input("legacy-writer", b"unconfirmed".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes.recv().await.as_deref(),
+        Some(b"unconfirmed".as_slice())
+    );
+    assert_eq!(
+        broker
+            .quiesce_runtime_input("legacy-writer", generation, Some(1), || Ok(()))
+            .await,
+        Err(TerminalBrokerError::InvalidRequest(
+            "terminal_input_not_quiescent"
+        ))
+    );
+    let acknowledgement = broker
+        .quiesce_runtime_input("legacy-writer", generation, None, || Ok(()))
+        .await
+        .unwrap();
+    assert!(acknowledgement.has_unverified_write);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dormancy_rechecks_terminal_activity_and_preserves_the_sealed_stream() {
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(2);
+    let generation = broker
+        .start_or_replace_runtime(
+            "session-1",
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let before_output = broker.dormancy_observation("session-1").await.unwrap();
+    process_output(broker.clone(), generation, b"retained history".to_vec()).unwrap();
+    assert_eq!(
+        broker
+            .quiesce_for_dormancy("session-1", before_output, || panic!(
+                "stale output committed"
+            ))
+            .await,
+        Err(TerminalBrokerError::InvalidRequest(
+            "terminal_activity_changed"
+        )),
+    );
+    let before_attach = broker.dormancy_observation("session-1").await.unwrap();
+    register_desktop(&broker, "viewer").await;
+    assert_eq!(
+        broker
+            .quiesce_for_dormancy("session-1", before_attach, || panic!(
+                "foreground attach lost"
+            ))
+            .await,
+        Err(TerminalBrokerError::InvalidRequest(
+            "terminal_not_verified_idle"
+        )),
+    );
+    broker
+        .unregister_presentation("session-1", "viewer", generation)
+        .await
+        .unwrap();
+    let before_editor = broker.dormancy_observation("session-1").await.unwrap();
+    let editor = DraftPresentation::Desktop(uuid::Uuid::new_v4());
+    broker
+        .update_draft_presence("session-1", generation, editor.clone(), true)
+        .await
+        .unwrap();
+    // An unrelated or stale detach cannot report this editor's draft as clear.
+    broker
+        .update_draft_presence(
+            "session-1",
+            generation,
+            DraftPresentation::Desktop(uuid::Uuid::new_v4()),
+            false,
+        )
+        .await
+        .unwrap();
+    broker
+        .update_draft_presence("session-1", generation + 1, editor.clone(), false)
+        .await
+        .unwrap();
+    assert!(broker.dormancy_observation("session-1").await.is_err());
+    broker
+        .update_draft_presence("session-1", generation, editor, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        broker
+            .quiesce_for_dormancy("session-1", before_editor, || panic!(
+                "stale editor observation committed"
+            ))
+            .await,
+        Err(TerminalBrokerError::InvalidRequest(
+            "terminal_activity_changed"
+        )),
+    );
+    let current = broker.dormancy_observation("session-1").await.unwrap();
+    let acknowledgement = broker
+        .quiesce_for_dormancy("session-1", current, || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(acknowledgement.runtime_generation, generation);
+    broker.pause_runtime("session-1", generation).await.unwrap();
+    assert!(broker
+        .snapshot("session-1")
+        .await
+        .unwrap()
+        .visible_grid
+        .contains("retained history"));
+    assert_eq!(
+        broker
+            .send_composer_input_fenced(
+                "session-1",
+                generation,
+                b"sealed generation".to_vec(),
+                None
+            )
+            .await,
+        Err(TerminalBrokerError::RuntimeUnavailable),
+    );
+    assert!(writes.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn dormancy_requires_exact_clean_detach_from_the_prior_runtime() {
+    use wardian_core::agent_lifecycle_intent::{
+        discard_remote_draft_presence, update_remote_draft_presence,
+    };
+
+    let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+    let broker = TerminalSessionBroker::default();
+    let (first, _first_input) = mpsc::channel(2);
+    let generation = broker
+        .start_or_replace_runtime(
+            "agent",
+            TerminalRuntimeHandles::new_with_write_ack(first, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4();
+    let original = DraftPresentation::Remote {
+        device_id: "device-a".into(),
+        id,
+    };
+    update_remote_draft_presence("agent", "device-a", &id.to_string(), generation, true).unwrap();
+    broker
+        .update_draft_presence("agent", generation, original.clone(), true)
+        .await
+        .unwrap();
+    let (next, _next_input) = mpsc::channel(2);
+    let current = broker
+        .start_or_replace_runtime(
+            "agent",
+            TerminalRuntimeHandles::new_with_write_ack(next, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    for other in [
+        DraftPresentation::Desktop(id),
+        DraftPresentation::Remote {
+            device_id: "device-b".into(),
+            id,
+        },
+    ] {
+        broker
+            .update_draft_presence("agent", generation, other, false)
+            .await
+            .unwrap();
+        assert!(broker.dormancy_observation("agent").await.is_err());
+    }
+    discard_remote_draft_presence("agent", "device-a", &id.to_string(), Some(generation)).unwrap();
+    broker
+        .update_draft_presence("agent", generation, original, false)
+        .await
+        .unwrap();
+
+    // A disconnect can drop the attach waiter after the actor has received
+    // its message. Discard must remain final even if the actor runs last.
+    let before = broker.dormancy_observation("agent").await.unwrap();
+    let id = uuid::Uuid::new_v4();
+    let editor = DraftPresentation::Remote {
+        device_id: "device-a".into(),
+        id,
+    };
+    update_remote_draft_presence("agent", "device-a", &id.to_string(), current, true).unwrap();
+    let release = broker.block_actor_for_test("agent").await.unwrap();
+    let mut attach = Box::pin(broker.update_draft_presence("agent", current, editor.clone(), true));
+    let queued =
+        std::future::poll_fn(|ctx| std::task::Poll::Ready(attach.as_mut().poll(ctx))).await;
+    assert!(queued.is_pending());
+    drop(attach);
+    let accepted_generation =
+        discard_remote_draft_presence("agent", "device-a", &id.to_string(), None).unwrap();
+    assert_eq!(accepted_generation, Some(current));
+    broker
+        .update_draft_presence("agent", current, editor, false)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(broker.dormancy_observation("agent").await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn dormancy_cannot_commit_after_a_write_queued_behind_its_observation() {
+    let broker = Arc::new(TerminalSessionBroker::default());
+    let (writer, mut writes) = mpsc::channel(2);
+    let generation = broker
+        .start_or_replace_runtime(
+            "draft",
+            TerminalRuntimeHandles::new_with_write_ack(writer, |_| Ok(())),
+            geometry(80, 24),
+        )
+        .await
+        .unwrap();
+    let observed = broker.dormancy_observation("draft").await.unwrap();
+    let input = broker.clone();
+    let send = tokio::spawn(async move {
+        input
+            .send_composer_input_fenced("draft", generation, b"unsubmitted draft".to_vec(), None)
+            .await
+    });
+    let held = writes.recv().await.unwrap();
+    let retire = broker.quiesce_for_dormancy("draft", observed, || panic!("draft was discarded"));
+    tokio::pin!(retire);
+    assert!(
+        std::future::poll_fn(|ctx| std::task::Poll::Ready(retire.as_mut().poll(ctx).is_pending()))
+            .await
+    );
+    held.completion.send(Ok(())).unwrap();
+    send.await.unwrap().unwrap();
+    assert_eq!(
+        retire.await,
+        Err(TerminalBrokerError::InvalidRequest(
+            "terminal_not_verified_idle"
+        ))
+    );
+}
+
+#[tokio::test]
 async fn terminal_session_recovery_input_waits_for_exact_attachment_readiness() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

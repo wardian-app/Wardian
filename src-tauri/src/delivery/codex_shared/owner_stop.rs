@@ -28,6 +28,7 @@ impl CodexThreadExit {
         &self,
         hold: &ConversationLease,
         generation: u64,
+        on_verified_exit: impl FnOnce(&ConversationLease) -> Result<(), String>,
     ) -> Result<(), String> {
         wardian_core::conversation_lease::release_previous_provider_hold_after_exit(
             hold,
@@ -39,7 +40,7 @@ impl CodexThreadExit {
                 {
                     return Err("Codex writer exit receipt does not match the held session".into());
                 }
-                Ok(())
+                on_verified_exit(current)
             },
         )
     }

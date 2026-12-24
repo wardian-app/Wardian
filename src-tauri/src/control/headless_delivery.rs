@@ -1,6 +1,70 @@
 //! Leased background message execution and native Codex dispatch.
 use super::*;
 
+/// Records the lease-derived status that the roster, telemetry, and CLI
+/// snapshots expose during a headless run. The underlying persisted status is
+/// left intact: a completed run returns an offline agent to `off` rather than
+/// inventing a live `idle` session.
+pub(super) async fn record_headless_status_observation(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    info: &DeliveryTargetInfo,
+) {
+    let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let agents = state.agents.lock().await;
+    let Some(agent) = agents.get(&info.uuid) else {
+        return;
+    };
+    if !delivery_target_matches_current_agent(agent, info)
+        || !matches!(
+            (
+                &info.lifecycle_revision,
+                wardian_core::agent_lifecycle_intent::registered_start_revision(&info.uuid)
+            ),
+            (Ok(captured), Ok(current)) if *captured == current
+        )
+    {
+        return;
+    };
+    let status = snapshot_agent(agent).status;
+    if let Ok(mut last_status_at) = agent.last_status_at.lock() {
+        *last_status_at = Some(observed_at.clone());
+    }
+    if let Ok(mut watch_state) = agent.watch_state.lock() {
+        watch_state.push_event(
+            "status",
+            serde_json::json!({
+                "status": status,
+                "observed_at": observed_at,
+                "source": "headless_process",
+            }),
+        );
+    };
+    // Publish while the roster read is still held so a Pause status cannot
+    // overtake this observation after the exact revision check.
+    if let Some(app) = app {
+        let display_status = display_status_for_agent_event(&status);
+        let _ = app.emit(
+            "agent-status-updated",
+            serde_json::json!({
+                "session_id": info.uuid,
+                "current_status": display_status,
+            }),
+        );
+    }
+    drop(agents);
+}
+
+fn display_status_for_agent_event(status: &str) -> &'static str {
+    match status {
+        "headless" => "Headless",
+        "idle" => "Idle",
+        "processing" => "Processing...",
+        "action_required" => "Action Needed",
+        _ => "Off",
+    }
+}
+
 /// Keep an Off agent's conversation across headless runs. Called while the
 /// run's lease is still held; a failed publication leaves the next run fresh.
 pub(super) async fn publish_headless_run_identity(
@@ -233,7 +297,7 @@ pub(super) async fn deliver_headless_message(
         },
         client_send_authority.clone(),
         None,
-        Some(current_info.config_identity.clone()),
+        Some(current_info.registered_start_target()),
     )
     .await;
 

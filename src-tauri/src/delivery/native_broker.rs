@@ -298,6 +298,8 @@ struct NativeSessionHandle {
     capabilities: NativeTransportCapabilities,
     tx: mpsc::Sender<SessionCommand>,
     shared_codex: Option<Arc<super::codex_shared::CodexSharedOwner>>,
+    /// Authorized through a durable standalone attempt, even while starting.
+    registered_dispatch: bool,
     /// Exact TUI incarnation attached to this provider-input generation.
     codex_tui_runtime_generation: Option<u64>,
     stopped: Option<tokio::sync::watch::Receiver<bool>>,
@@ -451,8 +453,14 @@ struct NativeRuntime {
     binding: NativeSessionBinding,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CodexCreationKind {
+    Attached,
+    RegisteredDispatch,
+}
+
 type CodexCreationRevisionMap =
-    HashMap<(String, u64), std::sync::Weak<tokio::sync::watch::Sender<u64>>>;
+    HashMap<(String, u64, CodexCreationKind), std::sync::Weak<tokio::sync::watch::Sender<u64>>>;
 
 /// Tracks only live creation requests, including workers not yet at the owner gate.
 /// Registration and disposal revisions are synchronous; neither holds this lock
@@ -545,6 +553,7 @@ impl CodexCreationRegistry {
         &self,
         agent_id: &str,
         generation: u64,
+        kind: CodexCreationKind,
     ) -> Result<CodexCreationRequest, CodexCreationRejection> {
         let stopping = self.stopping.lock().map_err(|_| {
             CodexCreationRejection::Unavailable("Codex stop admission lock poisoned")
@@ -557,7 +566,7 @@ impl CodexCreationRegistry {
         })?;
         revisions.retain(|_, revision| revision.strong_count() > 0);
         let revision = revisions
-            .entry((agent_id.to_owned(), generation))
+            .entry((agent_id.to_owned(), generation, kind))
             .or_default();
         let sender = match revision.upgrade() {
             Some(sender) => sender,
@@ -579,9 +588,16 @@ impl CodexCreationRegistry {
         let Ok(revisions) = self.revisions.lock() else {
             return false;
         };
-        revisions
-            .get(&(agent_id.to_owned(), generation))
-            .is_some_and(|revision| revision.strong_count() > 0)
+        [
+            CodexCreationKind::Attached,
+            CodexCreationKind::RegisteredDispatch,
+        ]
+        .iter()
+        .any(|kind| {
+            revisions
+                .get(&(agent_id.to_owned(), generation, *kind))
+                .is_some_and(|revision| revision.strong_count() > 0)
+        })
     }
 
     /// Cancel requests already registered at this boundary, before awaiting the
@@ -591,7 +607,7 @@ impl CodexCreationRegistry {
             .revisions
             .lock()
             .map_err(|_| "Codex creation registry lock poisoned")?;
-        revisions.retain(|(target, current_generation), revision| {
+        revisions.retain(|(target, current_generation, _), revision| {
             let Some(sender) = revision.upgrade() else {
                 return false;
             };
@@ -629,6 +645,7 @@ struct CodexCreationTestBarrier {
 #[derive(Debug, Default)]
 struct CodexCreationTestHooks {
     before_gate: std::sync::Mutex<HashMap<u64, Arc<CodexCreationTestBarrier>>>,
+    after_starting_slot: std::sync::Mutex<HashMap<u64, Arc<CodexCreationTestBarrier>>>,
     reject_start: std::sync::atomic::AtomicBool,
     start_attempts: std::sync::atomic::AtomicUsize,
 }
@@ -657,16 +674,35 @@ impl NativeDeliveryBroker {
     /// lease. Pending preparations count as owners; failed launch metadata does
     /// not. Check preparations before published slots so handoff is not missed.
     pub(crate) async fn has_agent_owner(&self, agent_id: &str) -> Result<bool, String> {
+        self.has_agent_owner_matching(agent_id, true).await
+    }
+
+    /// Registered Codex preparations cannot spawn after a Pause at the
+    /// lifecycle gate. Any earlier effect is covered by its durable dispatch
+    /// receipt. Attached preparations and ordinary owners need separate proof.
+    pub(crate) async fn has_owner_outside_registered_dispatch(
+        &self,
+        agent_id: &str,
+    ) -> Result<bool, String> {
+        self.has_agent_owner_matching(agent_id, false).await
+    }
+
+    async fn has_agent_owner_matching(
+        &self,
+        agent_id: &str,
+        include_registered: bool,
+    ) -> Result<bool, String> {
         {
             let revisions = self
                 .codex_creations
                 .revisions
                 .lock()
                 .map_err(|_| "Could not inspect pending Codex ownership")?;
-            if revisions
-                .iter()
-                .any(|((id, _), request)| id == agent_id && request.upgrade().is_some())
-            {
+            if revisions.iter().any(|((id, _, kind), request)| {
+                id == agent_id
+                    && (include_registered || *kind == CodexCreationKind::Attached)
+                    && request.strong_count() > 0
+            }) {
                 return Ok(true);
             }
         }
@@ -695,7 +731,12 @@ impl NativeDeliveryBroker {
         if self.opencode_http.lock().await.contains_key(agent_id) {
             return Ok(true);
         }
-        Ok(self.sessions.lock().await.contains_key(agent_id))
+        Ok(self
+            .sessions
+            .lock()
+            .await
+            .get(agent_id)
+            .is_some_and(|handle| include_registered || !handle.registered_dispatch))
     }
 
     pub async fn admit(
@@ -2268,6 +2309,7 @@ impl NativeDeliveryBroker {
             capabilities: capabilities.clone(),
             tx,
             shared_codex: None,
+            registered_dispatch: false,
             codex_tui_runtime_generation: None,
             stopped: Some(stopped_rx),
         };
@@ -2383,6 +2425,7 @@ impl Clone for NativeSessionHandle {
             capabilities: self.capabilities.clone(),
             tx: self.tx.clone(),
             shared_codex: self.shared_codex.clone(),
+            registered_dispatch: self.registered_dispatch,
             codex_tui_runtime_generation: self.codex_tui_runtime_generation,
             stopped: self.stopped.clone(),
         }
@@ -4090,17 +4133,40 @@ mod agent_owner_tests {
     #[tokio::test]
     async fn has_agent_owner_counts_pending_codex_until_creation_request_drops() {
         let broker = NativeDeliveryBroker::new();
-        let pending = broker.codex_creations.register("agent", 7).unwrap();
+        let registered = broker
+            .codex_creations
+            .register("agent", 7, CodexCreationKind::RegisteredDispatch)
+            .unwrap();
         assert!(broker.has_agent_owner("agent").await.unwrap());
+        assert!(!broker
+            .has_owner_outside_registered_dispatch("agent")
+            .await
+            .unwrap());
+        let pending = broker
+            .codex_creations
+            .register("agent", 7, CodexCreationKind::Attached)
+            .unwrap();
+        assert!(broker.has_agent_owner("agent").await.unwrap());
+        assert!(broker
+            .has_owner_outside_registered_dispatch("agent")
+            .await
+            .unwrap());
         assert!(!broker.has_agent_owner("other").await.unwrap());
 
         broker.codex_creations.cancel("agent", Some(7)).unwrap();
         assert!(pending.is_cancelled());
+        assert!(registered.is_cancelled());
         assert!(
             broker.has_agent_owner("agent").await.unwrap(),
             "cancellation does not release a retained creation request"
         );
         drop(pending);
+        assert!(!broker
+            .has_owner_outside_registered_dispatch("agent")
+            .await
+            .unwrap());
+        assert!(broker.has_agent_owner("agent").await.unwrap());
+        drop(registered);
         assert!(
             !broker.has_agent_owner("agent").await.unwrap(),
             "an expired weak creation entry does not retain ownership"
@@ -4171,6 +4237,7 @@ mod agent_owner_tests {
                 capabilities: NativeTransportCapabilities::degraded("pi", "pi_rpc"),
                 tx,
                 shared_codex: None,
+                registered_dispatch: false,
                 codex_tui_runtime_generation: None,
                 stopped: None,
             },
@@ -4188,6 +4255,12 @@ mod tests {
     use super::*;
 
     impl NativeDeliveryBroker {
+        pub(crate) fn refuse_codex_owner_start_for_test(&self) {
+            self.codex_creation_test
+                .reject_start
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
         pub async fn dispatch(
             self: &Arc<Self>,
             spec: NativeSessionSpec,
@@ -5096,6 +5169,7 @@ input.on('line', (line) => {
                 capabilities: NativeProviderProtocol::ClaudeStreamJson.capabilities("fixture"),
                 tx,
                 shared_codex: None,
+                registered_dispatch: false,
                 codex_tui_runtime_generation: None,
                 stopped: None,
             },
@@ -5342,16 +5416,24 @@ input.on('line', (line) => {
 
 #[cfg(test)]
 mod codex_creation_revision_tests {
-    use super::CodexCreationRegistry;
+    use super::{CodexCreationKind, CodexCreationRegistry};
     use std::time::Duration;
 
     #[tokio::test]
     async fn exact_generation_disposal_cancels_existing_requests_only() {
         let registry = CodexCreationRegistry::default();
-        let old = registry.register("agent", 7).unwrap();
-        let same_generation = registry.register("agent", 7).unwrap();
-        let newer = registry.register("agent", 8).unwrap();
-        let other_agent = registry.register("other", 7).unwrap();
+        let old = registry
+            .register("agent", 7, CodexCreationKind::Attached)
+            .unwrap();
+        let same_generation = registry
+            .register("agent", 7, CodexCreationKind::Attached)
+            .unwrap();
+        let newer = registry
+            .register("agent", 8, CodexCreationKind::Attached)
+            .unwrap();
+        let other_agent = registry
+            .register("other", 7, CodexCreationKind::Attached)
+            .unwrap();
         registry.cancel("agent", Some(7)).unwrap();
         assert!(old.is_cancelled());
         assert!(same_generation.is_cancelled());
@@ -5361,7 +5443,9 @@ mod codex_creation_revision_tests {
         tokio::time::timeout(Duration::from_secs(1), old.cancelled())
             .await
             .expect("completed disposal must cancel an unpolled request");
-        let later = registry.register("agent", 7).unwrap();
+        let later = registry
+            .register("agent", 7, CodexCreationKind::Attached)
+            .unwrap();
         assert!(!later.is_cancelled());
         registry.cancel("agent", Some(7)).unwrap();
         assert!(later.is_cancelled());
@@ -5371,27 +5455,41 @@ mod codex_creation_revision_tests {
     #[test]
     fn agent_disposal_cancels_all_existing_generations_without_affecting_other_agents() {
         let registry = CodexCreationRegistry::default();
-        let first = registry.register("agent", 7).unwrap();
-        let second = registry.register("agent", 8).unwrap();
-        let other = registry.register("other", 7).unwrap();
+        let first = registry
+            .register("agent", 7, CodexCreationKind::Attached)
+            .unwrap();
+        let second = registry
+            .register("agent", 8, CodexCreationKind::Attached)
+            .unwrap();
+        let other = registry
+            .register("other", 7, CodexCreationKind::Attached)
+            .unwrap();
         registry.cancel("agent", None).unwrap();
         assert!(first.is_cancelled());
         assert!(second.is_cancelled());
         assert!(!other.is_cancelled());
-        assert!(!registry.register("agent", 9).unwrap().is_cancelled());
+        assert!(!registry
+            .register("agent", 9, CodexCreationKind::Attached)
+            .unwrap()
+            .is_cancelled());
     }
 
     #[test]
     fn completed_creation_revisions_are_pruned_without_generation_tombstones() {
         let registry = CodexCreationRegistry::default();
         for generation in 0..100 {
-            let request = registry.register("agent", generation).unwrap();
+            let request = registry
+                .register("agent", generation, CodexCreationKind::Attached)
+                .unwrap();
             assert_eq!(registry.revisions.lock().unwrap().len(), 1);
             registry.cancel("agent", Some(generation)).unwrap();
             assert!(request.is_cancelled());
         }
         registry.cancel("agent", None).unwrap();
         assert!(registry.revisions.lock().unwrap().is_empty());
-        assert!(!registry.register("agent", 0).unwrap().is_cancelled());
+        assert!(!registry
+            .register("agent", 0, CodexCreationKind::Attached)
+            .unwrap()
+            .is_cancelled());
     }
 }
