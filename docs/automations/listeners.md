@@ -163,22 +163,26 @@ and cannot show it again; generate a new one to rotate.
 - **Token** — the sender presents the secret in `X-Wardian-Token` or as
   `Authorization: Bearer <secret>`.
 
-Wardian answers **`202 Accepted`** once the run is durably recorded, before it
-finishes. A retried delivery carrying the same delivery id resolves to the run
-that already exists rather than starting a second one, and also gets `202`.
+Wardian answers **`202 Accepted`** after it has recorded the run and handed
+it to the workflow driver. A retry with the same delivery ID returns the prior
+acceptance before rate and overlap checks, even if the rate ceiling later
+auto-disabled the listener. If setup failed before handoff, the
+same delivery can start a new attempt after the problem is fixed. Each failed
+attempt remains in run history.
 
 Other outcomes are reported honestly rather than all being called accepted:
 
 | Status | Meaning | Should the sender retry? |
 | --- | --- | --- |
-| `202` | a durable run exists for this delivery | no |
+| `202` | a run was recorded and handed to the driver for this delivery | no |
 | `200` | received, then dropped or superseded by the overlap policy | no |
 | `429` | the rate ceiling tripped and the listener auto-disabled | not until you re-enable it |
 | `401` / `413` | the credential did not verify, or the body was too large | not without fixing it |
-| `500` | Wardian could not turn the delivery into a run | yes |
+| `500` | setup failed before handoff | yes, with the same delivery ID |
+| `503` | another request is deciding this delivery | yes, with the same delivery ID |
+| `409` | a prior handoff may have occurred and its outcome is unknown | inspect the run before sending a new event |
 
-Every response carries a `durable` field saying whether a run outlives the
-request.
+The `durable` field on delivery outcomes indicates confirmed acceptance.
 
 To receive deliveries from outside this machine, expose the loopback port with a
 tunnel you control (`cloudflared`, `ngrok`, `tailscale funnel`). Point the

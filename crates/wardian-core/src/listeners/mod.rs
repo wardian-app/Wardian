@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 
+pub mod delivery;
 pub mod file;
 pub mod poll;
 pub mod secrets;
