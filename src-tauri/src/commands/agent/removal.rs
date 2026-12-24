@@ -175,6 +175,20 @@ async fn finish_agent_removal<R: tauri::Runtime>(
         .lifecycle_heartbeat
         .ensure_active("remove")?;
     let ticket = bound::admit(&ownership, &config, generation).await?;
+    if ticket.is_none() {
+        let owner = ownership.clone();
+        let id = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _admission = owner.admission;
+            wardian_core::agent_roster_proof::fence_registration_epoch(
+                &owner.home.join("state.db"),
+                &id,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    }
     if let Err(error) = write_owned_snapshot(
         &ownership,
         &app,

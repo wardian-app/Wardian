@@ -1255,3 +1255,36 @@ blueprints still return `ok: true` on stdout and exit 0.
 External assistants can use a distinct named controller identity with selected agent UUIDs and explicit scopes. Owner commands are `wardian controller create`, `list` and `revoke`; token verification is `controller verify --resource <https-resource>`. Controller stdio mode is `mcp serve --controller`, with environment-only credentials and resource binding. Grant management runs outside managed agent sessions.
 
 See the [optional controller bridge setup](https://github.com/wardian-app/Wardian/blob/main/extensions/selected-agent-bridge/CONTROLLERS.md) for exact capability names, credential handling and remote HTTP integration. A cloud client needs an approved HTTPS route; localhost and stdio alone provide no cloud connectivity.
+
+### Owner roster proof
+
+A local owner can issue a dedicated, expiring roster-proof credential from an
+owner terminal. Keep the returned credential in the consuming process's
+`WARDIAN_CONTROLLER_TOKEN` environment. The local OS account owns grant issuance
+and the desktop process owns the live observation.
+
+```sh
+wardian controller create-owner-roster-proof --name '<local-consumer-name>' --expires-at '<future-rfc3339>'
+wardian agent roster-proof --include '<agent-uuid>'
+```
+
+**PowerShell**
+
+```powershell
+wardian controller create-owner-roster-proof --name '<local-consumer-name>' --expires-at '<future-rfc3339>'
+wardian agent roster-proof --include '<agent-uuid>'
+```
+
+Repeat `--include` to receive explicit `unknown` entries for requested UUIDs
+that are absent. The batch reports a
+database authority ID, observation time, monotonic revision, and complete
+disposition union. A `current` entry includes a durable incarnation and an
+`off` flag. `off: false` describes registration state. Provider readiness is
+a separate operation. The other dispositions are `provisional`, `uncertain`,
+`retired`, `hold`, and `unknown`.
+
+The desktop returns an error if it cannot account for a source or the observed
+roster exceeds 4,096 UUIDs. At most 256 explicit UUIDs may be requested. Use the
+revision and incarnation as inputs to fresh owner-side activation reservation.
+The credential permits a batch read through local control only. Revoke it with
+`wardian controller revoke <controller-id>`.

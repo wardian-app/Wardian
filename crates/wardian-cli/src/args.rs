@@ -1445,6 +1445,12 @@ pub enum AgentCommand {
         #[arg(long)]
         workspace: Option<String>,
     },
+    /// Read a complete roster proof from the live local owner with a dedicated grant.
+    RosterProof {
+        /// Include an explicit unknown entry if this UUID is absent. Repeat as needed.
+        #[arg(long = "include", value_name = "AGENT_UUID")]
+        requested_agent_ids: Vec<String>,
+    },
     /// List models and compatible reasoning efforts for one installed provider.
     Models {
         #[arg(long)]
