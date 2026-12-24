@@ -71,8 +71,25 @@ pub(super) async fn remove_agent<R: tauri::Runtime>(
         validate_agent_removal(agent, expected_name, require_stopped)?;
     }
     stop_native_owner(&state, &session_id, true).await?;
-    let barrier = manager::roster_io::acquire_roster_barrier().await?;
     let home = crate::utils::fs::get_wardian_home().ok_or("Could not locate Wardian home")?;
+    let codex = target_config
+        .lock()
+        .map_err(|error| error.to_string())?
+        .provider
+        == "codex";
+    let preparation_turn = if codex {
+        let turn = crate::utils::codex_home::preparation_turn(&home, &session_id)?;
+        Some(
+            tokio::time::timeout(Duration::from_secs(5), turn.lock_owned())
+                .await
+                .map_err(|_| {
+                    "Codex home preparation is still running; agent removal was not committed"
+                })?,
+        )
+    } else {
+        None
+    };
+    let barrier = manager::roster_io::acquire_roster_barrier().await?;
     let expected_name = expected_name.map(str::to_string);
     #[cfg(test)]
     let probe = manager::ROSTER_IO_PROBE
@@ -98,8 +115,10 @@ pub(super) async fn remove_agent<R: tauri::Runtime>(
     };
     // Dropping the requesting command's JoinHandle cannot drop admission or
     // lifecycle authority during a physical write, DB deletion or publication.
-    let operation =
-        finish_agent_removal(session_id, expected_name, app, require_stopped, ownership);
+    let operation = async move {
+        let _preparation_turn = preparation_turn;
+        finish_agent_removal(session_id, expected_name, app, require_stopped, ownership).await
+    };
     #[cfg(test)]
     let operation = crate::state::interactions::DELETE_IO_PROBE
         .scope(std::cell::RefCell::new(delete_probe), operation);
@@ -663,12 +682,13 @@ fn cleanup_removed_agent_directory_with_profile(
 ) -> Result<(), String> {
     process_join?;
     let agent_dir = home.join("agents").join(agent_id);
+    // A cancelled owner can still hold this lock before creating its profile.
+    let _preparation = crate::utils::codex_home::acquire_preparation(home, agent_id)?;
     match std::fs::symlink_metadata(&agent_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.to_string()),
         Ok(_) => {}
     }
-    let _preparation = crate::utils::codex_home::acquire_preparation(home, agent_id)?;
     if let Some(expected) = expected_profile {
         if &bound::profile(home, agent_id)? != expected {
             return Err("Removed profile ownership changed before cleanup".into());
@@ -708,6 +728,21 @@ fn cleanup_removed_agent_directory_with_profile(
 }
 
 pub(super) fn cleanup_failed_clone_profile_dir(profile_dir: &Path) {
+    let Some((agents_dir, agent_id)) = profile_dir
+        .parent()
+        .zip(profile_dir.file_name().and_then(|name| name.to_str()))
+    else {
+        return;
+    };
+    let Some(home) = agents_dir
+        .parent()
+        .filter(|_| agents_dir.ends_with("agents"))
+    else {
+        return;
+    };
+    let Ok(_preparation) = crate::utils::codex_home::acquire_preparation(home, agent_id) else {
+        return;
+    };
     // Registration can start a compact owner before returning an error.
     // Its asynchronous failed-spawn cleanup has no joined-TUI receipt here.
     // Retain the ownership mapping and backup rather than orphan the slot.

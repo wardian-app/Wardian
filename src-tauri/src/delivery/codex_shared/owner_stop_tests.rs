@@ -106,9 +106,11 @@ pub(crate) async fn stop_fixture(
         .unwrap();
     let client = CodexSharedClient::from_connected(agent_id.to_owned(), generation, socket, None);
     client.bind(&json!({"thread":{"id":thread_id,"canAcceptDirectInput":true,"status":{"type":"idle"},"turns":[]}})).unwrap();
-    let (child, real_job) =
-        crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(&mut child_command())
-            .unwrap();
+    let (child, real_job) = crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
+        &mut child_command(),
+        || Ok(()),
+    )
+    .unwrap();
     let (job, backup_job) = if case == WriterCase::UnverifiedExit {
         (
             crate::utils::process::RuntimeProcessJob::fallback(

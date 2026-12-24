@@ -60,6 +60,7 @@ async fn assignment_precedes_first_instruction_and_shutdown_joins_descendants() 
     let directory = tempfile::tempdir().unwrap();
     let (child, job) = OwnedBootstrapChild::spawn_with_setup(
         &mut command(directory.path()),
+        || Ok(()),
         || {},
         |job, pid| {
             // Deliberately widen the old spawn/assignment race.
@@ -106,6 +107,7 @@ async fn assignment_and_resume_failures_reap_without_executing() {
         let captured = std::sync::Mutex::new(None);
         let result = OwnedBootstrapChild::spawn_with_setup(
             &mut command(directory.path()),
+            || Ok(()),
             || {},
             |job, pid| {
                 *captured.lock().unwrap() = Some(process_handle(pid));
@@ -132,12 +134,26 @@ async fn assignment_and_resume_failures_reap_without_executing() {
 }
 
 #[tokio::test]
+async fn cancellation_is_checked_before_contained_process_creation() {
+    let directory = tempfile::tempdir().unwrap();
+    let result = OwnedBootstrapChild::spawn_with_setup(
+        &mut command(directory.path()),
+        || Err("startup cancelled".into()),
+        || panic!("a rejected start must have no child"),
+        |_, _| panic!("a rejected start must have no child to assign"),
+        |_| panic!("a rejected start must have no child to resume"),
+    );
+    assert_eq!(result.err().as_deref(), Some("startup cancelled"));
+    assert!(!directory.path().join("started").exists());
+}
+
+#[tokio::test]
 async fn cancellation_closes_job_and_leaves_no_live_descendant() {
     let directory = tempfile::tempdir().unwrap();
     let mut launch = command(directory.path());
     let (ready, received) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let (child, job) = OwnedBootstrapChild::spawn_contained(&mut launch).unwrap();
+        let (child, job) = OwnedBootstrapChild::spawn_contained(&mut launch, || Ok(())).unwrap();
         ready.send(process_handle(child.id().unwrap())).unwrap();
         let _child = child;
         let _job = job;
@@ -155,7 +171,8 @@ async fn cancellation_closes_job_and_leaves_no_live_descendant() {
 async fn tokio_runtime_stop_joins_owner_and_immediate_descendant() {
     let directory = tempfile::tempdir().unwrap();
     let (mut child, job) =
-        OwnedBootstrapChild::spawn_contained_runtime(&mut command(directory.path())).unwrap();
+        OwnedBootstrapChild::spawn_contained_runtime(&mut command(directory.path()), || Ok(()))
+            .unwrap();
     assert!(job.contained_from_launch());
     let owner = process_handle(child.id().unwrap());
     let descendant = descendant(directory.path()).await;
@@ -178,7 +195,7 @@ async fn tokio_runtime_stop_joins_owner_and_immediate_descendant() {
 async fn tokio_runtime_rejects_uncontained_boundary_before_stopping_child() {
     let directory = tempfile::tempdir().unwrap();
     let (mut child, raw_job) =
-        OwnedBootstrapChild::spawn_contained(&mut command(directory.path())).unwrap();
+        OwnedBootstrapChild::spawn_contained(&mut command(directory.path()), || Ok(())).unwrap();
     // Even an actually contained child cannot upgrade fallback evidence.
     let job = RuntimeProcessJob::fallback(raw_job);
     let descendant = descendant(directory.path()).await;
@@ -200,7 +217,8 @@ async fn tokio_runtime_rejects_uncontained_boundary_before_stopping_child() {
 async fn runtime_join_does_not_succeed_when_child_exit_verification_fails() {
     let directory = tempfile::tempdir().unwrap();
     let (mut child, job) =
-        OwnedBootstrapChild::spawn_contained_runtime(&mut command(directory.path())).unwrap();
+        OwnedBootstrapChild::spawn_contained_runtime(&mut command(directory.path()), || Ok(()))
+            .unwrap();
     let descendant = descendant(directory.path()).await;
     // Exercise the shared verifier with a failed child wait after a real tree
     // has been sealed and terminated. Termination alone must not return success.

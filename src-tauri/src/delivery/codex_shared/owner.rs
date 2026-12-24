@@ -7,6 +7,7 @@ use futures_util::FutureExt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::{Child, Command};
 
 #[path = "attachment.rs"]
@@ -28,6 +29,9 @@ pub(super) mod stop;
 pub use stop::CodexThreadExit;
 
 const MAX_BACKFILL_EXTENSION: Duration = Duration::from_secs(60);
+// Cancellation can return while a filesystem call is still running. Keep
+// those jobs charged until their preparation turn has actually been released.
+static OWNER_PREPARATION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Phase durations for one owner startup.
 ///
@@ -38,6 +42,7 @@ const MAX_BACKFILL_EXTENSION: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(super) struct OwnerStartTimings {
     quiescent: std::time::Duration,
+    home_preparation: std::time::Duration,
     habitat_workspace: std::time::Duration,
     codex_home: std::time::Duration,
     compact_home: std::time::Duration,
@@ -231,13 +236,14 @@ impl OwnerStartTimings {
     fn log(&self, agent_id: &str) {
         let socket_wait_diagnostic = self.socket_wait_diagnostic_value();
         crate::utils::logging::log_debug(&format!(
-            "[Wardian] Codex owner start agent={agent_id} total_ms={} quiescent_ms={} \
+            "[Wardian] Codex owner start agent={agent_id} total_ms={} quiescent_ms={} home_preparation_ms={} \
 habitat_ms={} codex_home_ms={} compact_home_ms={} codex_projection_ms={} messaging_ms={} \
             socket_recovery_ms={} launch_config_ms={} child_spawn_ms={} \
             stderr_diagnostic={} socket_wait_ms={} \
             socket_wait_diagnostic={} socket_wait_resources={} proxy_connect_ms={} initialize_ms={} launch_model_ms={} reviewer_checkpoint_ms={} socket_wait_job={} socket_wait_backfill_advances={}",
             self.total.as_millis(),
             self.quiescent.as_millis(),
+            self.home_preparation.as_millis(),
             self.habitat_workspace.as_millis(),
             self.codex_home.as_millis(),
             self.compact_home.as_millis(),
@@ -268,22 +274,30 @@ fn prepare_owner_habitat(
     agent_id: &str,
     timings: &mut OwnerStartTimings,
     codex_launch_context: Option<&crate::utils::codex_home::CodexLaunchContext>,
+    cancelled: &AtomicBool,
 ) -> Result<(PathBuf, PathBuf), CodexSharedError> {
-    let habitat = phase(&mut timings.habitat_workspace, || {
-        crate::utils::fs::prepare_habitat_workspace(workspace, class_name, agent_id)
-    })
-    .map_err(CodexSharedError::unsupported)?;
     let wardian_home = crate::utils::get_wardian_home()
         .ok_or_else(|| CodexSharedError::unsupported("Wardian home unavailable"))?;
     let started = std::time::Instant::now();
     let _preparation = crate::utils::codex_home::acquire_preparation(&wardian_home, agent_id)
         .map_err(CodexSharedError::unsupported)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CodexSharedError::unsupported(
+            "Codex owner startup cancelled before writing its habitat",
+        ));
+    }
+    timings.codex_home = started.elapsed();
+    let habitat = phase(&mut timings.habitat_workspace, || {
+        crate::utils::fs::prepare_habitat_workspace(workspace, class_name, agent_id)
+    })
+    .map_err(CodexSharedError::unsupported)?;
+    let started = std::time::Instant::now();
     let home = crate::utils::codex_home::owner_preparation_home(&wardian_home, agent_id)
         .map_err(CodexSharedError::unsupported)?;
     // Recover against the authoritative physical path before relocating it or
     // projecting config. Generic refresh cannot enter this migration boundary.
     super::launch_config::recover_launch_config(&home)?;
-    timings.codex_home = started.elapsed();
+    timings.codex_home += started.elapsed();
     let compact_home = phase(&mut timings.compact_home, || {
         crate::utils::codex_home::prepare_compact_home(&wardian_home, agent_id)
     })
@@ -312,35 +326,136 @@ fn prepare_owner_habitat(
     Ok((habitat, codex_home))
 }
 
+struct OwnerHabitat<'a> {
+    workspace: &'a std::path::Path,
+    class_name: &'a str,
+    agent_id: &'a str,
+}
+
+#[cfg_attr(test, derive(Debug))]
+struct PreparedOwnerHabitat {
+    habitat: PathBuf,
+    codex_home: PathBuf,
+    #[cfg(windows)]
+    backfill_home: Option<startup_backfill::BackfillHome>,
+}
+
 /// Wait only for this process's observer, within the original startup budget.
 /// A foreign preparation owner still fails at the unchanged nonblocking OS gate.
 async fn prepare_owner_habitat_after_observation(
-    workspace: &std::path::Path,
-    class_name: &str,
-    agent_id: &str,
+    habitat: OwnerHabitat<'_>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     timings: &mut OwnerStartTimings,
     deadline: tokio::time::Instant,
     cancelled: impl Future<Output = ()>,
-    codex_launch_context: Option<&crate::utils::codex_home::CodexLaunchContext>,
-) -> Result<(PathBuf, PathBuf), CodexSharedError> {
-    let home = crate::utils::get_wardian_home()
-        .ok_or_else(|| CodexSharedError::unsupported("Wardian home unavailable"))?;
-    let turn = crate::utils::codex_home::preparation_turn(&home, agent_id)
-        .map_err(CodexSharedError::unsupported)?;
+    codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
+) -> Result<PreparedOwnerHabitat, CodexSharedError> {
+    let workspace = habitat.workspace.to_owned();
+    let class_name = habitat.class_name.to_owned();
+    let agent_id = habitat.agent_id.to_owned();
+    #[cfg(test)]
+    let test_inputs = preparation_tests::WorkerFixtureInputs::capture();
+    #[cfg(windows)]
+    let backfill_turn = turn.clone();
+    let (result, prepared) = run_owner_preparation(
+        &OWNER_PREPARATION_SLOTS,
+        Some(turn),
+        deadline,
+        cancelled,
+        move |cancelled| {
+            #[cfg(test)]
+            let _fixture = test_inputs.install();
+            let mut timings = OwnerStartTimings::default();
+            let result = prepare_owner_habitat(
+                &workspace,
+                &class_name,
+                &agent_id,
+                &mut timings,
+                codex_launch_context.as_deref(),
+                cancelled,
+            )
+            .map(|(habitat, codex_home)| PreparedOwnerHabitat {
+                habitat,
+                #[cfg(windows)]
+                backfill_home: crate::utils::get_wardian_home().and_then(|home| {
+                    startup_backfill::cold_home_with_turn(
+                        &home,
+                        &agent_id,
+                        &codex_home,
+                        backfill_turn,
+                    )
+                }),
+                codex_home,
+            });
+            (result, timings)
+        },
+    )
+    .await?;
+    timings.habitat_workspace = prepared.habitat_workspace;
+    timings.codex_home = prepared.codex_home;
+    timings.compact_home = prepared.compact_home;
+    timings.codex_projection = prepared.codex_projection;
+    timings.managed_messaging = prepared.managed_messaging;
+    result
+}
+
+async fn run_owner_preparation<T: Send + 'static>(
+    slots: &'static tokio::sync::Semaphore,
+    turn: Option<Arc<tokio::sync::Mutex<()>>>,
+    deadline: tokio::time::Instant,
+    cancelled: impl Future<Output = ()>,
+    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, CodexSharedError> {
     tokio::pin!(cancelled);
-    let _turn = tokio::select! {
+    let admission = async {
+        let turn = match turn {
+            Some(turn) => Some(turn.lock_owned().await),
+            None => None,
+        };
+        let slot = slots.acquire().await.map_err(|_| {
+            CodexSharedError::unsupported("Codex owner home preparation is unavailable")
+        })?;
+        Ok::<_, CodexSharedError>((turn, slot))
+    };
+    let (turn, slot) = tokio::select! {
         biased;
         _ = &mut cancelled => return Err(CodexSharedError::unsupported("Codex owner startup cancelled before home preparation")),
         _ = tokio::time::sleep_until(deadline) => return Err(CodexSharedError::unsupported("Codex owner startup timed out before home preparation")),
-        turn = turn.lock_owned() => turn,
+        admitted = admission => admitted?,
     };
-    prepare_owner_habitat(
-        workspace,
-        class_name,
-        agent_id,
-        timings,
-        codex_launch_context,
-    )
+    let stop = Arc::new(AtomicBool::new(false));
+    let job_stop = stop.clone();
+    let mut job = tokio::task::spawn_blocking(move || {
+        let (_turn, _slot) = (turn, slot);
+        work(&job_stop)
+    });
+    let _cancel_job = CancelPreparationJob {
+        stop,
+        abort: job.abort_handle(),
+    };
+    let failure = tokio::select! {
+        biased;
+        _ = &mut cancelled => "Codex owner startup cancelled during home preparation",
+        _ = tokio::time::sleep_until(deadline) => "Codex owner startup timed out during home preparation",
+        result = &mut job => return result.map_err(|_| {
+            CodexSharedError::unsupported("Codex owner home preparation did not complete")
+        }),
+    };
+    Err(CodexSharedError::unsupported(failure))
+}
+
+struct CancelPreparationJob {
+    stop: Arc<AtomicBool>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl Drop for CancelPreparationJob {
+    fn drop(&mut self) {
+        // A queued job can be aborted. A running worker must check this flag
+        // after taking the OS lock, before its first profile write.
+        self.stop.store(true, Ordering::Release);
+        self.abort.abort();
+    }
 }
 
 /// Launch identity only. After any private saved-reviewer checkpoint is evicted,
@@ -447,32 +562,60 @@ impl CodexSharedOwner {
         }
         let mut policy = policy::ExpectedPolicy::from_server_args(&args)?;
         let permission_args = policy.tui_permission_args()?;
-        let wardian_home = crate::utils::get_wardian_home()
-            .ok_or_else(|| CodexSharedError::unsupported("Wardian home unavailable"))?;
         // Reports on drop, so every exit from this function is measured.
         let mut timings = OwnerStartReport::new(&spec.target_agent_id);
         tokio::pin!(cancelled);
-        let quiescent_at = std::time::Instant::now();
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => return Err(CodexSharedError::unsupported("Codex owner startup cancelled before home preparation")),
-            result = crate::manager::codex_stop::await_quiescent(&wardian_home, &spec.target_agent_id) => {
-                result.map_err(CodexSharedError::unsupported)?;
-            }
-        }
-        timings.quiescent = quiescent_at.elapsed();
         let preparation_deadline =
             tokio::time::Instant::from_std(timings.started_at) + STARTUP_TIMEOUT;
-        let (habitat, codex_home) = prepare_owner_habitat_after_observation(
-            &spec.workspace,
-            &spec.config.agent_class,
-            &spec.target_agent_id,
+        let agent_id = spec.target_agent_id.clone();
+        let (wardian_home, turn, check) = run_owner_preparation(
+            &OWNER_PREPARATION_SLOTS,
+            None,
+            preparation_deadline,
+            &mut cancelled,
+            move |_| {
+                let home = crate::utils::get_wardian_home()
+                    .ok_or_else(|| CodexSharedError::unsupported("Wardian home unavailable"))?;
+                let turn = crate::utils::codex_home::preparation_turn(&home, &agent_id)
+                    .map_err(CodexSharedError::unsupported)?;
+                let check = crate::manager::codex_stop::quiescence_check(&home, &agent_id)
+                    .map_err(CodexSharedError::unsupported)?;
+                Ok::<_, CodexSharedError>((home, turn, check))
+            },
+        )
+        .await??;
+        let quiescent_at = std::time::Instant::now();
+        let quiescent = tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(CodexSharedError::unsupported("Codex owner startup cancelled before home preparation")),
+            _ = tokio::time::sleep_until(preparation_deadline) => Err(CodexSharedError::unsupported("Codex owner startup timed out waiting for the previous runtime")),
+            result = check.wait() => {
+                result.map_err(CodexSharedError::unsupported)
+            }
+        };
+        timings.quiescent = quiescent_at.elapsed();
+        quiescent?;
+        let home_preparation_at = std::time::Instant::now();
+        let prepared = prepare_owner_habitat_after_observation(
+            OwnerHabitat {
+                workspace: &spec.workspace,
+                class_name: &spec.config.agent_class,
+                agent_id: &spec.target_agent_id,
+            },
+            turn,
             &mut timings,
             preparation_deadline,
             &mut cancelled,
-            codex_launch_context.as_deref(),
+            codex_launch_context.clone(),
         )
-        .await?;
+        .await;
+        timings.home_preparation = home_preparation_at.elapsed();
+        let PreparedOwnerHabitat {
+            habitat,
+            codex_home,
+            #[cfg(windows)]
+            backfill_home,
+        } = prepared?;
         let socket = attachment::default_socket(&codex_home)?;
         phase(&mut timings.socket_recovery, || {
             attachment::recover_stale_socket(&socket)
@@ -542,17 +685,28 @@ impl CodexSharedOwner {
                 .revalidate()
                 .map_err(CodexSharedError::unsupported)?;
         }
-        #[cfg(windows)]
-        let backfill_home =
-            startup_backfill::cold_home(&wardian_home, &spec.target_agent_id, &codex_home);
         let child_spawn_at = std::time::Instant::now();
         let spawned = spawn_codex_owner_at_lease_boundary(spec, recovery_heartbeat, || {
+            let check = || -> Result<(), String> {
+                if cancelled.as_mut().now_or_never().is_some() {
+                    return Err("startup cancelled before provider execution".into());
+                }
+                if tokio::time::Instant::now() >= preparation_deadline {
+                    return Err("startup timed out before provider execution".into());
+                }
+                Ok(())
+            };
             #[cfg(windows)]
             {
-                crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(&mut command)
+                crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
+                    &mut command,
+                    check,
+                )
             }
             #[cfg(not(windows))]
             {
+                let mut check = check;
+                check()?;
                 command.spawn().map_err(|error| error.to_string())
             }
         });
@@ -561,7 +715,7 @@ impl CodexSharedOwner {
             Err(error) => {
                 restore_launch_overlay(&mut launch_config)?;
                 return Err(CodexSharedError::unsupported(format!(
-                    "Codex owner spawn failed: {error}"
+                    "Codex owner did not start: {error}"
                 )));
             }
         };

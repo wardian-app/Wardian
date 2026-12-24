@@ -520,6 +520,7 @@ impl OwnedBootstrapChild {
         {
             Self::spawn_with_setup(
                 command,
+                || Ok(()),
                 on_started,
                 |job, pid| assign_pid_to_job(job, pid, "contained child"),
                 resume_suspended_process,
@@ -541,6 +542,7 @@ impl OwnedBootstrapChild {
     #[cfg(windows)]
     fn spawn_with_setup(
         command: &mut tokio::process::Command,
+        before_spawn: impl FnOnce() -> Result<(), String>,
         on_started: impl FnOnce(),
         assign: impl FnOnce(&win32job::Job, u32) -> Result<(), String>,
         resume: impl FnOnce(u32) -> Result<(), String>,
@@ -548,6 +550,7 @@ impl OwnedBootstrapChild {
         let job = create_kill_on_close_job("contained child")?;
         command.kill_on_drop(true);
         command.creation_flags(windows_silent_process_creation_flags() | 0x0000_0004);
+        before_spawn()?;
         let mut child = command.spawn().map_err(|error| error.to_string())?;
         on_started();
         let setup = child
@@ -581,9 +584,11 @@ impl OwnedBootstrapChild {
     #[cfg(windows)]
     pub(crate) fn spawn_contained(
         command: &mut tokio::process::Command,
+        before_spawn: impl FnOnce() -> Result<(), String>,
     ) -> Result<(tokio::process::Child, win32job::Job), String> {
         Self::spawn_with_setup(
             command,
+            before_spawn,
             || {},
             |job, pid| assign_pid_to_job(job, pid, "contained child"),
             resume_suspended_process,
@@ -596,8 +601,9 @@ impl OwnedBootstrapChild {
     #[cfg(windows)]
     pub(crate) fn spawn_contained_runtime(
         command: &mut tokio::process::Command,
+        before_spawn: impl FnOnce() -> Result<(), String>,
     ) -> Result<(tokio::process::Child, RuntimeProcessJob), String> {
-        Self::spawn_contained(command).map(|(child, job)| {
+        Self::spawn_contained(command, before_spawn).map(|(child, job)| {
             (
                 child,
                 RuntimeProcessJob {
