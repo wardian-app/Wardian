@@ -871,6 +871,34 @@ state that becomes ambiguous after bytes may have crossed is marked uncertain
 and is never replayed through another route. Admission, provider acceptance,
 turn start, and completion remain separate outcomes.
 
+
+### Resume a verified local Codex bootstrap
+
+Use the original operation, attempt, and explicit model to accept one new
+attempt for the same Codex thread.
+
+```bash
+wardian agent spawn-recover <operation-id> --expected-attempt <attempt-id> --expected-model <model> --action resume-bootstrap
+```
+
+The command returns the new attempt ID. Follow the operation with
+`wardian agent spawn-wait <operation-id>`.
+
+The application checks the original name claim, exact local rollout and file
+identity, and the recorded exit of the original contained owner before its
+first proxy attempt. It confirms that the original launch configuration still
+matches the current sources and that no other registration, owner, or
+persistent lease claims the same Wardian or native identity. Acceptance
+consumes the original recovery witness and records a receipt. Repeating the
+same request returns that receipt. A provider input turn is never submitted by
+the recovery operation.
+
+When the evidence is missing, changed, or ambiguous, the original
+`outcome_unknown` remains. A saved roster entry, short rollout, absent socket
+or exited PID cannot authorize recovery by itself. This action requires
+whole-owner exit evidence. Attempts recorded before the witness was introduced
+and runtimes without that evidence remain ineligible.
+
 ## Common Automations
 
 Inspect your neighbors (default):

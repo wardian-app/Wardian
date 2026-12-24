@@ -1426,6 +1426,7 @@ pub struct ArchiveVacancyArgs {
 pub enum SpawnRecoveryAction {
     FinalizeRegistered,
     LaunchIfAbsent,
+    ResumeBootstrap,
 }
 
 #[derive(Debug, Subcommand)]

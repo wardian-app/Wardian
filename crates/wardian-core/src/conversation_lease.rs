@@ -246,14 +246,17 @@ fn lease_conflicts(
     resume_session: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
+    let same_native = !resume_session.trim().is_empty()
+        && (lease.resume_session == resume_session
+            || (lease.provider == "codex"
+                && lease.resume_session.eq_ignore_ascii_case(resume_session)));
     // An uncertain previous provider may outlive Wardian or a lease TTL. Its
     // old conversation stays excluded until an operator verifies exit.
     if lease.mode == "uncertain_previous_provider" {
-        return !resume_session.trim().is_empty() && lease.resume_session == resume_session;
+        return same_native;
     }
     parse_rfc3339_utc(&lease.expires_at).is_some_and(|expires_at| expires_at > now)
-        && (lease.agent_id == agent_id
-            || (!resume_session.trim().is_empty() && lease.resume_session == resume_session))
+        && (lease.agent_id == agent_id || same_native)
 }
 
 /// Fence a previous provider identity before attempting to stop its runtime.

@@ -1319,6 +1319,7 @@ fn is_wardian_provider_session_process_candidate_args(
     is_wardian_session_process_candidate(process_name, command_line, session_id)
 }
 
+#[derive(Debug)]
 pub(crate) enum CodexProcessEvidence {
     Present,
     Unavailable,
@@ -1331,6 +1332,18 @@ pub(crate) fn check_codex_process_absence(
     native_id: Option<&str>,
     recorded_pid: Option<u32>,
 ) -> Result<(), CodexProcessEvidence> {
+    check_codex_process_absence_in_homes(agent_id, native_id, recorded_pid, &[], false)
+}
+
+/// A guarded same-thread resume also needs the managed and linked provider
+/// homes to be quiescent. Unreadable or ambiguous provider ownership blocks it.
+pub(crate) fn check_codex_process_absence_in_homes(
+    agent_id: &str,
+    native_id: Option<&str>,
+    recorded_pid: Option<u32>,
+    homes: &[&std::path::Path],
+    checks_default_home: bool,
+) -> Result<(), CodexProcessEvidence> {
     if recorded_pid.is_some_and(|pid| !process_is_definitely_gone(pid)) {
         return Err(CodexProcessEvidence::Unavailable);
     }
@@ -1340,6 +1353,13 @@ pub(crate) fn check_codex_process_absence(
         true,
         sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
     );
+    let expected_storage =
+        homes
+            .iter()
+            .try_fold(std::collections::BTreeSet::new(), |mut identities, home| {
+                identities.extend(codex_storage_identities(home)?);
+                Ok::<_, CodexProcessEvidence>(identities)
+            })?;
     let candidates: Vec<_> = system
         .processes()
         .iter()
@@ -1375,8 +1395,65 @@ pub(crate) fn check_codex_process_absence(
             .map(|value| value.to_string_lossy().into_owned())
             .collect();
         check_codex_candidate(agent_id, native_id, &args, &environ)?;
+        if !expected_storage.is_empty() {
+            if process
+                .environ()
+                .iter()
+                .any(|entry| entry.to_str().is_none())
+            {
+                return Err(CodexProcessEvidence::Unavailable);
+            }
+            let selected = environ.iter().find_map(|entry| {
+                let (key, value) = entry.split_once('=')?;
+                key.eq_ignore_ascii_case("CODEX_HOME").then_some(value)
+            });
+            let implicit = if selected.is_none() {
+                dirs::home_dir().map(|home| home.join(".codex"))
+            } else {
+                None
+            };
+            let candidate = selected
+                .map(std::path::Path::new)
+                .or(implicit.as_deref())
+                .ok_or(CodexProcessEvidence::Unavailable)?;
+            if selected.is_none() && !checks_default_home && !candidate.exists() {
+                continue;
+            }
+            if !expected_storage.is_disjoint(&codex_storage_identities(candidate)?) {
+                return Err(CodexProcessEvidence::Present);
+            }
+        }
     }
     Ok(())
+}
+
+fn codex_storage_identities(
+    home: &std::path::Path,
+) -> Result<std::collections::BTreeSet<(u64, u64)>, CodexProcessEvidence> {
+    // A relative process home is interpreted in that process's context.
+    // Wardian's current directory cannot establish which storage it uses.
+    if !home.is_absolute() {
+        return Err(CodexProcessEvidence::Unavailable);
+    }
+    let home = std::fs::canonicalize(home).map_err(|_| CodexProcessEvidence::Unavailable)?;
+    let directory_identity = |path: &std::path::Path| {
+        crate::utils::codex_home::directory_identity(path)
+            .map_err(|_| CodexProcessEvidence::Unavailable)
+    };
+    let mut identities = std::collections::BTreeSet::from([directory_identity(&home)?]);
+    for name in ["sessions", "archived_sessions"] {
+        let projected = home.join(name);
+        match std::fs::symlink_metadata(&projected) {
+            Ok(_) => {
+                let root = std::fs::canonicalize(projected)
+                    .map_err(|_| CodexProcessEvidence::Unavailable)?;
+                identities.insert(directory_identity(&root)?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CodexProcessEvidence::Unavailable),
+        }
+    }
+    Ok(identities)
 }
 
 fn check_codex_candidate(
@@ -1535,6 +1612,39 @@ mod tests {
     use super::{
         headless_command_spec, new_headless_std_command, new_silent_command, new_silent_std_command,
     };
+
+    #[test]
+    fn bootstrap_quiescence_rejects_homes_relative_to_the_process() {
+        // The directory exists in Wardian's process and could refer to
+        // entirely different storage in the candidate's process.
+        assert!(matches!(
+            super::codex_storage_identities(std::path::Path::new(".")),
+            Err(super::CodexProcessEvidence::Unavailable)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bootstrap_quiescence_matches_verbatim_homes_and_shared_session_roots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let original = fixture.path().join("original");
+        let alternate = fixture.path().join("alternate");
+        let unrelated = fixture.path().join("unrelated");
+        std::fs::create_dir_all(original.join("sessions")).unwrap();
+        std::fs::create_dir_all(&alternate).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        crate::utils::fs::create_directory_link(
+            &original.join("sessions"),
+            &alternate.join("sessions"),
+        )
+        .unwrap();
+
+        let owned = super::codex_storage_identities(&original).unwrap();
+        let verbatim = std::fs::canonicalize(&original).unwrap();
+        assert_eq!(owned, super::codex_storage_identities(&verbatim).unwrap());
+        assert!(!owned.is_disjoint(&super::codex_storage_identities(&alternate).unwrap()));
+        assert!(owned.is_disjoint(&super::codex_storage_identities(&unrelated).unwrap()));
+    }
 
     #[test]
     fn process_is_definitely_gone_distinguishes_live_and_exited_processes() {

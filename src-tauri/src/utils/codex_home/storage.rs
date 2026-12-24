@@ -98,6 +98,41 @@ fn regular(file: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// Open the captured bootstrap artifact without following alternate file identities.
+pub(crate) fn open_exact_bootstrap_rollout(path: &Path) -> Result<File, String> {
+    let file = options().open(path).map_err(error)?;
+    regular(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn bootstrap_file_identity(file: &File) -> Result<String, String> {
+    regular(file)?;
+    let ((volume, item), _) = identity(file)?;
+    let modified = file
+        .metadata()
+        .map_err(error)?
+        .modified()
+        .map_err(error)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "Codex bootstrap precedes the supported timestamp range")?;
+    Ok(format!(
+        "{volume:016x}{item:016x}{:032x}",
+        modified.as_nanos()
+    ))
+}
+
+/// Close the created file before capturing its final write revision.
+pub(crate) fn finish_bootstrap_rollout(file: File, path: &Path) -> Result<String, String> {
+    regular(&file)?;
+    let (written, _) = identity(&file)?;
+    drop(file);
+    let file = open_exact_bootstrap_rollout(path)?;
+    if identity(&file)?.0 != written {
+        return Err("Codex bootstrap file changed after writing".into());
+    }
+    bootstrap_file_identity(&file)
+}
+
 pub(crate) fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
     plain_directory(path)?;
     let file = options().open(path).map_err(error)?;

@@ -20,6 +20,7 @@ pub(crate) struct LifecycleLeaseHeartbeat {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
     renew: LifecycleLeaseRenewal,
+    original_bootstrap: Option<(String, Option<wardian_core::models::AgentConfig>)>,
 }
 
 impl LifecycleLeaseHeartbeat {
@@ -46,6 +47,42 @@ impl LifecycleLeaseHeartbeat {
                 CodexRecoveryLeaseScope::Current,
             )
         })
+    }
+
+    pub(crate) fn start_codex_bootstrap_recovery(
+        owner: wardian_core::conversation_lease::ConversationLeaseOwner,
+        native_id: String,
+        original_placeholder: Option<wardian_core::models::AgentConfig>,
+    ) -> Self {
+        let mut heartbeat = Self::start_codex_recovery(owner);
+        heartbeat.original_bootstrap = Some((native_id, original_placeholder));
+        heartbeat
+    }
+
+    pub(crate) fn original_placeholder(&self) -> Option<&wardian_core::models::AgentConfig> {
+        self.original_bootstrap
+            .as_ref()
+            .and_then(|(_, saved)| saved.as_ref())
+    }
+
+    pub(crate) fn ensure_codex_recovery_registration(
+        &self,
+        agent_id: &str,
+        native_id: &str,
+    ) -> Result<(), String> {
+        use wardian_core::conversation_lease::CodexRecoveryLeaseScope;
+        let scope = match &self.original_bootstrap {
+            Some((original, _)) if original == native_id => CodexRecoveryLeaseScope::Exact {
+                agent_id,
+                native_id,
+            },
+            Some(_) => return Err("Codex bootstrap recovery selected a different thread".into()),
+            None => CodexRecoveryLeaseScope::Attach {
+                agent_id,
+                native_id,
+            },
+        };
+        self.ensure_codex_recovery_scope("reserve Codex recovery registration", scope)
     }
 
     fn start_with(
@@ -95,6 +132,7 @@ impl LifecycleLeaseHeartbeat {
             shutdown: Some(shutdown),
             task,
             renew,
+            original_bootstrap: None,
         }
     }
 

@@ -16,6 +16,7 @@ pub(super) struct RecoveryPublication {
     owner: ConversationLeaseOwner,
     agent_id: String,
     native_id: String,
+    original_placeholder: Option<wardian_core::models::AgentConfig>,
     // Serialize watcher loss, cancellation, durable success and activation.
     // The lock covers synchronous effects while the exact lease is pinned.
     transition: Mutex<()>,
@@ -46,12 +47,29 @@ impl RegistrationPublicationState {
                 owner,
                 agent_id,
                 native_id,
+                original_placeholder: None,
                 transition: Mutex::new(()),
                 lost: watch::channel(false).0,
                 runtime_outcome: AtomicU8::default(),
             }),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn preserving_original_placeholder(
+        mut self,
+        original: Option<wardian_core::models::AgentConfig>,
+    ) -> Self {
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.original_placeholder = original;
+        }
+        self
+    }
+
+    pub(crate) fn original_placeholder(&self) -> Option<&wardian_core::models::AgentConfig> {
+        self.recovery
+            .as_ref()
+            .and_then(|recovery| recovery.original_placeholder.as_ref())
     }
 
     pub(crate) fn is_recovery(&self) -> bool {

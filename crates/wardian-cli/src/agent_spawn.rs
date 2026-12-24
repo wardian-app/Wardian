@@ -191,6 +191,7 @@ fn handle_agent_spawn_recover(
         action: match action {
             SpawnRecoveryAction::FinalizeRegistered => Action::FinalizeRegistered,
             SpawnRecoveryAction::LaunchIfAbsent => Action::LaunchIfAbsent,
+            SpawnRecoveryAction::ResumeBootstrap => Action::ResumeBootstrap,
         },
     };
     recovery::validate_request(&request)

@@ -10,6 +10,7 @@ use wardian_core::agent_spawn::recovery::{
 use wardian_core::models::{AgentConfig, TerminalRuntimeState};
 
 pub(crate) mod abandon;
+pub(crate) mod bootstrap;
 pub(crate) mod saved;
 
 #[cfg(test)]
@@ -153,12 +154,43 @@ pub(super) async fn admit_launch(
     state: &AppState,
     request: Request,
 ) -> Result<(LaunchAccepted, PreparedAgentSpawn, RecoveryBootstrap), Blocker> {
+    admit_launch_with(state, request, |agent_id, native_id, pid, authorities| {
+        use crate::utils::process::{check_codex_process_absence_in_homes, CodexProcessEvidence};
+        check_codex_process_absence_in_homes(
+            agent_id,
+            Some(native_id),
+            pid,
+            &[
+                authorities.profile.as_path(),
+                authorities.upstream.path.as_path(),
+            ],
+            !authorities.upstream.explicit,
+        )
+        .map_err(|error| match error {
+            CodexProcessEvidence::Present => agent_occupied(),
+            CodexProcessEvidence::Unavailable => evidence_unavailable(),
+        })
+    })
+    .await
+}
+
+async fn admit_launch_with(
+    state: &AppState,
+    request: Request,
+    verify_absence: impl FnOnce(&str, &str, Option<u32>, &bootstrap::Authorities) -> Result<(), Blocker>
+        + Send
+        + 'static,
+) -> Result<(LaunchAccepted, PreparedAgentSpawn, RecoveryBootstrap), Blocker> {
     let expected = request.clone();
     let plan = tokio::task::spawn_blocking(move || recovery::plan_launch(&expected))
         .await
         .map_err(|_| evidence_unavailable())??;
     let agent_id = &plan.plan.operation.agent_id;
     let name = &plan.plan.operation.agent_name;
+    let bootstrap_native = plan
+        .bootstrap
+        .as_ref()
+        .map(|proof| proof.artifact.native_id.as_str());
     if !state.agent_roster_restored.load(Ordering::Acquire) {
         return Err(Blocker::new(
             "spawn_recovery_roster_unavailable",
@@ -176,7 +208,10 @@ pub(super) async fn admit_launch(
         }
         for other in agents.values() {
             let config = other.config.lock().map_err(|_| evidence_unavailable())?;
-            if config.session_id == *agent_id || config.session_name.eq_ignore_ascii_case(name) {
+            if config.session_id == *agent_id
+                || config.session_name.eq_ignore_ascii_case(name)
+                || bootstrap_native.is_some_and(|native| owns_native(&config, native))
+            {
                 return Err(agent_occupied());
             }
         }
@@ -194,70 +229,152 @@ pub(super) async fn admit_launch(
         Ok(_) => return Err(agent_occupied()),
         Err(_) => return Err(evidence_unavailable()),
     }
-    let (reply, prepared, lease, roster, lifecycle) = tokio::task::spawn_blocking(move || {
-        let operation = &plan.plan.operation;
-        let agent_id = &operation.agent_id;
-        if roster
-            .has_pending_replacement_for(agent_id)
-            .map_err(|_| evidence_unavailable())?
-        {
-            return Err(Blocker::new(
-                "spawn_recovery_replacement_pending",
-                "A replacement journal still owns this agent.",
-            ));
-        }
-        let saved = persisted_roster().map_err(|_| saved_unverified())?;
-        if saved.iter().any(|config| {
-            config.session_id == *agent_id
-                || config
-                    .session_name
-                    .eq_ignore_ascii_case(&operation.agent_name)
-        }) {
-            return Err(agent_occupied());
-        }
-        let home = crate::utils::fs::get_wardian_home().ok_or_else(evidence_unavailable)?;
-        match std::fs::symlink_metadata(home.join("agents").join(agent_id)) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => return Err(agent_occupied()),
-            Err(_) => return Err(evidence_unavailable()),
-        }
-        let lease = agent::acquire_agent_lifecycle_transition_lease_for_identity(
-            agent_id,
-            &operation.agent_name,
-            "codex",
-            "",
-            "spawn-recovery",
-        )
-        .map_err(|_| {
-            Blocker::new(
-                "spawn_recovery_lease_conflict",
-                "The vacant-agent conversation lease could not be acquired.",
+    let (reply, prepared, lease, roster, lifecycle, original_placeholder) =
+        tokio::task::spawn_blocking(move || {
+            let operation = &plan.plan.operation;
+            let agent_id = &operation.agent_id;
+            if roster
+                .has_pending_replacement_for(agent_id)
+                .map_err(|_| evidence_unavailable())?
+            {
+                return Err(Blocker::new(
+                    "spawn_recovery_replacement_pending",
+                    "A replacement journal still owns this agent.",
+                ));
+            }
+            let saved = persisted_roster().map_err(|_| saved_unverified())?;
+            let home = crate::utils::fs::get_wardian_home().ok_or_else(evidence_unavailable)?;
+            let native = plan
+                .bootstrap
+                .as_ref()
+                .map(|proof| proof.artifact.native_id.as_str());
+            if let Some(native) = native {
+                if crate::manager::codex_stop::has_retained_stop(&home, agent_id)
+                    .map_err(|_| evidence_unavailable())?
+                    || saved.iter().any(|config| {
+                        config.session_id != *agent_id
+                            && (config
+                                .session_name
+                                .eq_ignore_ascii_case(&operation.agent_name)
+                                || owns_native(config, native))
+                    })
+                {
+                    return Err(agent_occupied());
+                }
+            } else {
+                if saved.iter().any(|config| {
+                    config.session_id == *agent_id
+                        || config
+                            .session_name
+                            .eq_ignore_ascii_case(&operation.agent_name)
+                }) {
+                    return Err(agent_occupied());
+                }
+                match std::fs::symlink_metadata(home.join("agents").join(agent_id)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err(agent_occupied()),
+                    Err(_) => return Err(evidence_unavailable()),
+                }
+            }
+            let lease = agent::acquire_agent_lifecycle_transition_lease_for_identity(
+                agent_id,
+                &operation.agent_name,
+                "codex",
+                native.unwrap_or(""),
+                "spawn-recovery",
             )
-        })?;
-        if !crate::utils::process::find_wardian_provider_process_candidates(
-            agent_id,
-            "codex",
-            Some(std::process::id()),
-        )
-        .is_empty()
-        {
-            return Err(agent_occupied());
-        }
-        let prepared =
-            agent::prepare_recovery_launch(&plan, &request.expected_model).map_err(|_| {
+            .map_err(|_| {
                 Blocker::new(
-                    "spawn_recovery_preparation_changed",
-                    "The captured Codex launch inputs could not be verified.",
+                    "spawn_recovery_lease_conflict",
+                    "The exact conversation lease could not be acquired.",
                 )
             })?;
-        let reply = recovery::claim_recovery_launch(&request, &plan, &lease)?;
-        Ok((reply, prepared, lease, roster, lifecycle))
-    })
-    .await
-    .map_err(|_| evidence_unavailable())??;
-    let heartbeat = std::sync::Arc::new(agent::LifecycleLeaseHeartbeat::start_codex_recovery(
-        lease.owner().clone(),
-    ));
+            if native.is_none()
+                && !crate::utils::process::find_wardian_provider_process_candidates(
+                    agent_id,
+                    "codex",
+                    Some(std::process::id()),
+                )
+                .is_empty()
+            {
+                return Err(agent_occupied());
+            }
+            let prepared =
+                agent::prepare_recovery_launch(&plan, &request.expected_model).map_err(|_| {
+                    Blocker::new(
+                        "spawn_recovery_preparation_changed",
+                        "The captured Codex launch inputs could not be verified.",
+                    )
+                })?;
+            if let Some(proof) = &plan.bootstrap {
+                let mut placeholders = saved.iter().filter(|config| config.session_id == *agent_id);
+                let placeholder = placeholders.next();
+                if placeholder.is_some() && proof.saved_summary.is_none() {
+                    return Err(saved_unverified());
+                }
+                if let Some(config) = placeholder {
+                    let mut expected = prepared.config.clone();
+                    expected.system_include_directories =
+                        Some(crate::utils::fs::resolve_system_include_directories(
+                            &expected.agent_class,
+                            agent_id,
+                        ));
+                    if placeholders.next().is_some()
+                        || serialized_config(config)? != serialized_config(&expected)?
+                    {
+                        return Err(saved_unverified());
+                    }
+                }
+                let _preparation = crate::utils::codex_home::acquire_preparation(&home, agent_id)
+                    .map_err(|_| evidence_unavailable())?;
+                let authorities =
+                    bootstrap::Authorities::resolve(&home, agent_id, &plan.launch_context_json)?;
+                verify_absence(
+                    agent_id,
+                    &proof.artifact.native_id,
+                    proof.saved_summary.as_ref().and_then(|row| row.last_pid),
+                    &authorities,
+                )?;
+                let artifact = bootstrap::artifact(
+                    &authorities,
+                    std::path::Path::new(&prepared.config.folder),
+                    &proof.artifact.native_id,
+                )?;
+                if artifact != proof.artifact {
+                    return Err(Blocker::new(
+                        "spawn_recovery_bootstrap_changed",
+                        "The local bootstrap changed after the original attempt.",
+                    ));
+                }
+                let reply = recovery::claim_recovery_launch(&request, &plan, &lease)?;
+                return Ok((
+                    reply,
+                    prepared,
+                    lease,
+                    roster,
+                    lifecycle,
+                    placeholder.cloned(),
+                ));
+            }
+            let reply = recovery::claim_recovery_launch(&request, &plan, &lease)?;
+            Ok((reply, prepared, lease, roster, lifecycle, None))
+        })
+        .await
+        .map_err(|_| evidence_unavailable())??;
+    let heartbeat = std::sync::Arc::new(if reply.action == recovery::Action::ResumeBootstrap {
+        let native = prepared
+            .config
+            .resume_session
+            .clone()
+            .ok_or_else(native_unverified)?;
+        agent::LifecycleLeaseHeartbeat::start_codex_bootstrap_recovery(
+            lease.owner().clone(),
+            native,
+            original_placeholder,
+        )
+    } else {
+        agent::LifecycleLeaseHeartbeat::start_codex_recovery(lease.owner().clone())
+    });
     Ok((
         reply,
         prepared,
@@ -357,8 +474,13 @@ fn verify_saved_registration(
 
 fn owns_native(config: &AgentConfig, session: &str) -> bool {
     config.provider == "codex"
-        && (config.resume_session.as_deref() == Some(session)
-            || config.fresh_provider_session_id.as_deref() == Some(session))
+        && [
+            config.resume_session.as_deref(),
+            config.fresh_provider_session_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|native| native.eq_ignore_ascii_case(session))
 }
 
 fn serialized_config(config: &AgentConfig) -> Result<serde_json::Value, Blocker> {
