@@ -1,4 +1,5 @@
-import { remoteModelLabel } from "./remoteWatchlistAdapter";
+import { ModelReadout } from "../../components/ModelReadout";
+import { observedModelDetails } from "../../utils/observedModel";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
@@ -506,7 +507,13 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
               <span aria-hidden="true">/</span>
               <span className="truncate">{formatProviderName(agent.provider)}</span>
             </div>
-            {agent.observed_model && <p className="mt-1 text-xs text-muted-neutral [overflow-wrap:anywhere]">{remoteModelLabel(agent)}</p>}
+            {agent.observed_model && (
+              <ModelReadout
+                className="mt-1 text-xs text-muted-neutral [overflow-wrap:anywhere]"
+                name={agent.observed_model.model}
+                detail={observedModelDetails(agent.observed_model)}
+              />
+            )}
           </div>
           <button
             type="button"

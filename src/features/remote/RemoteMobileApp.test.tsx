@@ -392,7 +392,11 @@ describe("RemoteMobileApp", () => {
     render(<RemoteWatchlistView />);
 
     expect(screen.getByText("Alpha")).toBeVisible();
-    expect(screen.getByText("Last turn · model-b")).toBeVisible();
+    expect(screen.getByText("model-b", { exact: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Alpha details" })).toHaveAccessibleDescription(
+      "model-b. Reported on the last turn.",
+    );
+    expect(screen.getByRole("button", { name: "Open Beta details" })).not.toHaveAccessibleDescription();
     await userEvent.click(screen.getByRole("button", { name: "Collapse Core Team" }));
     expect(screen.queryByText("Alpha")).not.toBeInTheDocument();
     expect(screen.queryByText("Beta")).not.toBeInTheDocument();

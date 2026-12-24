@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { AgentConfig, AgentClassDefinition, AgentModelSelectionUpdateResult, AgentTelemetry, ProviderReadiness, UserFacingProviderName } from "../../types";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { defaultProviderConfig, normalizeAgentConfig, reasoningEffortForConfig, requiresRestart, toPersistedAgentConfig, withReasoningEffort } from "./configUtils";
-import { observedModelFor, observedModelText } from "../../utils/observedModel";
+import { ModelReadout } from "../../components/ModelReadout";
+import { observedModelDetails, observedModelFor, observedModelName } from "../../utils/observedModel";
 import { ProviderModelSelector } from "./ProviderModelSelector";
 import { AdvancedSettings } from '../../components/AdvancedSettings';
 import { useLibraryStore } from "../../store/useLibraryStore";
@@ -197,8 +198,11 @@ function ConfigureAgentForm({ agent, agentClasses, telemetry, onSaved }: Omit<Pr
           </div>
           <div className="text-xs text-muted-neutral [overflow-wrap:anywhere]">
             <p className="font-bold">Model · {saved.provider}</p>
-            <p className="text-primary">{observedModelText(observed)}</p>
-            <p>Saved · {saved.model || "Provider default"}</p>
+            <ModelReadout
+              summaryClassName="text-primary"
+              name={observedModelName(observed)}
+              detail={observedModelDetails(observed, saved.model || "Provider default")}
+            />
           </div>
           <ProviderModelSelector
             deferDiscovery={config.is_off}

@@ -189,10 +189,15 @@ recent observed primary turn. It may still show the preceding model until
 the next turn. Changing the model in the terminal leaves the saved preference
 and any unsaved edits alone.
 
-The Watchlist, Garden identity and record, and desktop Chat also show the
-observation. Remote shows it in the Watchlist and agent detail. Updates arrive
-on the regular telemetry cycle, normally within five seconds of a supported
-record appearing. Large bursts can take additional cycles.
+The Desktop and Remote Watchlists show the model name. Hover over it for its
+source, or focus the agent row to hear the source with a screen reader. In
+Remote, open the agent and tap the model name for the source. Desktop Chat
+and **Configure** let you expand the model name for the source and saved
+preference. Garden shows the name on the identity card and lists its source and
+saved preference in the identity record.
+
+Updates arrive on the regular telemetry cycle, normally within five seconds of
+a supported record appearing. Large bursts can take additional cycles.
 
 | Provider | Earliest supported evidence |
 | --- | --- |

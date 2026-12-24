@@ -2,10 +2,11 @@ import React from "react";
 import { ChevronDown, ChevronRight, RefreshCw, Settings as SettingsIcon } from "lucide-react";
 import { getDisplayItemsForList } from "../../layout/watchlist/watchlistUtils";
 import type { RemoteAgentSummary } from "../../types";
+import { observedModelDetails } from "../../utils/observedModel";
 import { formatAgentStatusLabel } from "../../utils/statusUtils";
 import { isUserFacingProviderName, providerDisplayName } from "../agents/providerOptions";
 import { remoteStatusClassFor } from "./remoteAgentStatus";
-import { remoteAgentToWatchlistAgent, remoteModelLabel } from "./remoteWatchlistAdapter";
+import { remoteAgentToWatchlistAgent } from "./remoteWatchlistAdapter";
 import { useRemoteStore } from "./useRemoteStore";
 
 const formatProviderName = (provider: string | null | undefined) => {
@@ -158,11 +159,14 @@ function RemoteWatchlistRow({
   nested?: boolean;
   onOpen: () => void;
 }) {
+  const model = agent.observed_model;
+  const detail = model ? model.model + ". " + observedModelDetails(model) : undefined;
   return (
     <button
       type="button"
       data-testid="remote-watchlist-agent-row"
       aria-label={`Open ${agent.session_name} details`}
+      aria-description={detail}
       onClick={onOpen}
       className={`flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--color-wardian-card-bg-muted)] ${
         nested ? "pl-10" : ""
@@ -175,8 +179,8 @@ function RemoteWatchlistRow({
           <span className="block truncate text-[11px] text-muted-neutral">
             {formatProviderName(agent.provider)} / {agent.agent_class}
           </span>
-          {agent.observed_model && (
-            <span className="block truncate text-[11px] text-muted-neutral">{remoteModelLabel(agent)}</span>
+          {model && (
+            <span className="block truncate text-[11px] text-muted-neutral" title={detail}>{model.model}</span>
           )}
           {agent.latest_text && (
             <span className="mt-0.5 block truncate text-[11px] text-muted-neutral">{agent.latest_text}</span>

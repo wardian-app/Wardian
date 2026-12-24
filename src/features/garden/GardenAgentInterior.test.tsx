@@ -97,7 +97,7 @@ describe("GardenAgentInterior", () => {
     const { rerender } = render(display(current));
     const identity = within(screen.getByRole("region", { name: "Identity" }));
     const record = within(screen.getByRole("article", { name: "identity record" }));
-    expect(identity.getByText("Saved · saved")).toBeVisible();
+    expect(identity.getByText("saved", { exact: true })).toBeVisible();
     expect(record.getByText("Model not reported")).toBeVisible();
     const metrics: AgentTelemetry = {
       session_id: "a", current_status: "Idle", cpu_usage: 0, memory_mb: 0, uptime_seconds: 0,
@@ -106,8 +106,11 @@ describe("GardenAgentInterior", () => {
     };
     const publish = (data: AgentTelemetry) => act(() => useAgentTelemetryStore.setState({ telemetry: { a: data } }));
     publish(metrics);
-    expect(identity.getByText("Selected · actual")).toBeVisible();
-    expect(record.getByText("Selected · actual")).toBeVisible();
+    expect(identity.getByText("actual", { exact: true })).toHaveAttribute(
+      "title", "actual · Selected in the provider. Saved model: saved.",
+    );
+    expect(identity.getByRole("button", { name: /actual.*Selected in the provider/ })).toBeVisible();
+    expect(record.getByText("Selected model").nextElementSibling).toHaveTextContent(/^actual$/);
     expect(record.getByText("saved")).toBeVisible();
 
     for (const change of [{ provider: "pi" }, { resume_session: "different" }, { is_off: true }]) {
