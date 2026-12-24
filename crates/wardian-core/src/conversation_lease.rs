@@ -1054,28 +1054,50 @@ mod tests {
 
     #[test]
     fn registered_dispatch_recovery_releases_only_a_fenced_or_closed_attempt() {
+        use crate::agent_lifecycle_intent::{
+            advance_agent_lifecycle_intent, load_agent_lifecycle_intent,
+            record_agent_pause_with_vacant_roster, AgentLifecycleIntent, PauseTarget,
+        };
         use crate::db::registered_dispatch::{
-            recover_standalone_dispatches, DispatchClosure, StandaloneDispatch,
+            recover_standalone_dispatches, DispatchClosure, DispatchStopState, StandaloneDispatch,
         };
 
         let _guard = crate::tests::env_lock();
         let dir = tempfile::tempdir().unwrap();
         let _home = WardianHomeEnv::set(dir.path());
-        crate::db::init_db_at_path(&dir.path().join("state.db")).unwrap();
+        let db_path = dir.path().join("state.db");
+        let schema = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&schema).unwrap();
+        schema
+            .execute("VACUUM INTO ?1", [db_path.to_str().unwrap()])
+            .unwrap();
+        crate::db::init_db_at_path(&db_path).unwrap();
         let now = "2026-06-01T00:05:00Z";
         let later = "2026-06-01T00:11:00Z";
         let first = lease("target", "saved-conversation");
         acquire_lease(first.clone(), now).unwrap();
-        let prepared =
-            StandaloneDispatch::prepare("pre-spawn".into(), "request", first.clone()).unwrap();
+        let prepared = StandaloneDispatch::prepare(
+            "pre-spawn".into(),
+            "request",
+            first.clone(),
+            [1; 16],
+            None,
+        )
+        .unwrap();
         recover_standalone_dispatches().unwrap();
         assert!(prepared.begin_effect(now).is_err());
 
         let mut second = first.clone();
         second.acquisition_id = "second-acquisition".into();
         acquire_lease(second.clone(), now).unwrap();
-        let admitted =
-            StandaloneDispatch::prepare("at-spawn".into(), "request", second.clone()).unwrap();
+        let admitted = StandaloneDispatch::prepare(
+            "at-spawn".into(),
+            "request",
+            second.clone(),
+            [1; 16],
+            None,
+        )
+        .unwrap();
         assert!(admitted.begin_effect(now).unwrap());
         assert!(
             admitted.begin_effect(now).is_err(),
@@ -1100,6 +1122,64 @@ mod tests {
         // Model interruption before releasing the acquisition.
         recover_standalone_dispatches().unwrap();
         assert!(load_leases_checked().unwrap().is_empty());
+
+        let mut stale = first.clone();
+        stale.owner_id = "stale-revision-owner".into();
+        stale.acquisition_id = "stale-revision-acquisition".into();
+        acquire_lease(stale.clone(), now).unwrap();
+        let stale = StandaloneDispatch::prepare(
+            "stale-revision".into(),
+            "stale-request",
+            stale,
+            [1; 16],
+            None,
+        )
+        .unwrap();
+        let target = PauseTarget {
+            host_incarnation: [1; 16],
+            runtime_generation: None,
+        };
+        let pause = record_agent_pause_with_vacant_roster("target", None, target).unwrap();
+        let active = advance_agent_lifecycle_intent(
+            "target",
+            Some(pause.revision),
+            AgentLifecycleIntent::Active,
+        )
+        .unwrap();
+        assert!(!stale.begin_effect(now).unwrap());
+        assert_eq!(stale.pause_stop_state().unwrap(), DispatchStopState::Closed);
+        recover_standalone_dispatches().unwrap();
+        assert!(load_leases_checked().unwrap().is_empty());
+
+        let mut pending = first;
+        pending.owner_id = "pending-pause-owner".into();
+        pending.acquisition_id = "pending-pause-acquisition".into();
+        acquire_lease(pending.clone(), now).unwrap();
+        let pending = StandaloneDispatch::prepare(
+            "pending-pause".into(),
+            "pending-request",
+            pending,
+            [1; 16],
+            Some(active.revision),
+        )
+        .unwrap();
+        let pause =
+            record_agent_pause_with_vacant_roster("target", Some(active.revision), target).unwrap();
+        crate::db::init_db_at_path(&db_path).unwrap();
+        recover_standalone_dispatches().unwrap();
+        assert_eq!(
+            pending.pause_stop_state().unwrap(),
+            DispatchStopState::Closed
+        );
+        assert!(load_leases_checked().unwrap().is_empty());
+        assert_eq!(load_agent_lifecycle_intent("target").unwrap(), Some(pause));
+        assert!(pause.pause_stop_confirmed);
+        advance_agent_lifecycle_intent(
+            "target",
+            Some(pause.revision),
+            AgentLifecycleIntent::Active,
+        )
+        .unwrap();
     }
 
     #[test]

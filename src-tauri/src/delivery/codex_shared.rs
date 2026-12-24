@@ -219,6 +219,7 @@ pub(crate) struct Observation {
     thread_id: Option<String>,
     recovery_input_pending: bool,
     thread_runtime_status: Option<ThreadRuntimeStatus>,
+    activity_revision: u64,
     active_turn: Option<String>,
     idle_reconciled_turn: Option<String>,
     completed_turn: Option<(String, String)>,
@@ -292,6 +293,9 @@ impl Observation {
     }
 
     fn set_thread_runtime_status(&mut self, status: ThreadRuntimeStatus) {
+        if self.thread_runtime_status != Some(status) {
+            self.activity_revision = self.activity_revision.saturating_add(1);
+        }
         match status {
             ThreadRuntimeStatus::Idle => {
                 if let Some(turn_id) = self.active_turn.take() {
@@ -325,6 +329,10 @@ impl Observation {
             // An empty idle server is not proof that its TUI is ready for input.
             CodexTurnActivity::Pending
         }
+    }
+
+    pub(crate) fn activity_revision(&self) -> u64 {
+        self.activity_revision
     }
 
     /// Only the bound native thread can change interrupt or completion evidence.
@@ -361,6 +369,7 @@ impl Observation {
                     return;
                 }
                 self.completions.start(turn_id);
+                self.activity_revision = self.activity_revision.saturating_add(1);
                 self.completed_turn = None;
                 self.set_thread_runtime_status(ThreadRuntimeStatus::Active);
                 self.active_turn = Some(turn_id.to_owned());
@@ -410,6 +419,8 @@ pub struct CodexSharedClient {
     generation: u64,
     writer: Mutex<Option<SocketWriter>>,
     background_input: std::sync::OnceLock<BackgroundWriteFence>,
+    registered_writer:
+        std::sync::OnceLock<std::sync::Weak<super::registered_process::RegisteredProcessOwnership>>,
     recovery_reads: Arc<RecoveryReadGate>,
     pending: Arc<StdMutex<HashMap<String, PendingReply>>>,
     observation: watch::Sender<Observation>,
@@ -483,6 +494,20 @@ impl CodexSharedClient {
 
     pub(crate) fn observations(&self) -> watch::Receiver<Observation> {
         self.observation.subscribe()
+    }
+
+    /// Hold one activity revision over a synchronous retirement commit.
+    pub(crate) fn with_activity_revision<T>(
+        &self,
+        expected: &CodexTurnActivity,
+        revision: u64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let observed = self.observation.borrow();
+        let result = (observed.activity() == *expected && observed.activity_revision() == revision)
+            .then(commit);
+        drop(observed);
+        result
     }
 
     /// Connect only to the caller's already-created IPv4 loopback endpoint.
@@ -630,6 +655,7 @@ impl CodexSharedClient {
             generation,
             writer: Mutex::new(Some(Box::new(writer))),
             background_input: std::sync::OnceLock::new(),
+            registered_writer: std::sync::OnceLock::new(),
             recovery_reads,
             pending,
             observation,
@@ -640,6 +666,26 @@ impl CodexSharedClient {
             reader: Mutex::new(Some(task)),
             proxy,
         })
+    }
+
+    fn bind_registered_writer(
+        &self,
+        ownership: &Arc<super::registered_process::RegisteredProcessOwnership>,
+    ) -> Result<(), CodexSharedError> {
+        self.registered_writer
+            .set(Arc::downgrade(ownership))
+            .map_err(|_| CodexSharedError::unsupported("registered writer already bound"))
+    }
+
+    fn validate_registered_write(&self) -> Result<(), CodexSharedError> {
+        if let Some(ownership) = self.registered_writer.get() {
+            ownership
+                .upgrade()
+                .ok_or_else(|| CodexSharedError::unsupported("registered writer was retired"))?
+                .validate_write()
+                .map_err(CodexSharedError::unsupported)?;
+        }
+        Ok(())
     }
 
     /// Attach using identity, policy and live state without transferring archived
@@ -694,16 +740,20 @@ impl CodexSharedClient {
                 "app-server home does not match owner habitat",
             ));
         }
-        self.writer
-            .lock()
-            .await
-            .as_mut()
-            .ok_or_else(|| CodexSharedError::unsupported("provider writer unavailable"))?
-            .send(Message::Text(
-                json!({"method":"initialized"}).to_string().into(),
-            ))
-            .await
-            .map_err(|_| CodexSharedError::uncertain("initialization notification write failed"))?;
+        {
+            let mut writer = self.writer.lock().await;
+            self.validate_registered_write()?;
+            writer
+                .as_mut()
+                .ok_or_else(|| CodexSharedError::unsupported("provider writer unavailable"))?
+                .send(Message::Text(
+                    json!({"method":"initialized"}).to_string().into(),
+                ))
+                .await
+                .map_err(|_| {
+                    CodexSharedError::uncertain("initialization notification write failed")
+                })?;
+        }
         self.observation
             .send_modify(|state| state.provider_version = Some(version.clone()));
         Ok(version)
@@ -1050,6 +1100,7 @@ impl CodexSharedClient {
                     });
                 }
             }
+            self.validate_registered_write()?;
             self.observation.send_modify(|state| {
                 state.task_receipts.issue(&id, method, &payload["params"]);
             });
@@ -2069,6 +2120,52 @@ mod tests {
             ]
         );
         assert!(state.finished_turns_after(finished[1].sequence).is_empty());
+    }
+
+    #[test]
+    fn idle_activity_revision_records_an_intervening_approval() {
+        let mut state = Observation {
+            thread_id: Some("owned".into()),
+            ..Default::default()
+        };
+        let idle = json!({"method":"thread/status/changed","params":{"threadId":"owned","status":{"type":"idle"}}});
+        state.observe(&idle);
+        let original = state.activity_revision();
+        assert_eq!(state.activity(), CodexTurnActivity::IdleWithoutTurn);
+        state.observe(&idle);
+        assert_eq!(state.activity_revision(), original);
+        state.observe(&json!({"method":"thread/status/changed","params":{"threadId":"owned","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}));
+        assert_eq!(
+            state.activity(),
+            CodexTurnActivity::ActionRequiredWithoutTurn
+        );
+        state.observe(&idle);
+        assert_eq!(state.activity(), CodexTurnActivity::IdleWithoutTurn);
+        assert!(state.activity_revision() > original);
+    }
+
+    #[tokio::test]
+    async fn dormancy_commit_rejects_approval_during_provisional_hold() {
+        let (client, _peer) = CodexSharedClient::unbound_input_test_client("agent", 7).await;
+        client.observation.send_modify(|observed| {
+            observed.thread_id = Some("owned".into());
+            observed.set_thread_runtime_status(ThreadRuntimeStatus::Idle);
+        });
+        let revision = client.observation.borrow().activity_revision();
+        let (hold_ready, before_commit) = oneshot::channel();
+        let worker = client.clone();
+        let attempt = tokio::spawn(async move {
+            before_commit.await.unwrap();
+            worker.with_activity_revision(&CodexTurnActivity::IdleWithoutTurn, revision, || {
+                panic!("an unresolved native approval cannot commit dormancy")
+            })
+        });
+        client.observation.send_modify(|observed| observed.observe(&json!({
+            "method":"thread/status/changed",
+            "params":{"threadId":"owned","status":{"type":"active","activeFlags":["waitingOnApproval"]}}
+        })));
+        hold_ready.send(()).unwrap();
+        assert!(attempt.await.unwrap().is_none());
     }
 
     #[test]

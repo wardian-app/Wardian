@@ -31,7 +31,68 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         WHERE effect != 'fenced';
         CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_dispatch_interaction
         ON registered_dispatch_attempts (interaction_id, agent_id)
-        WHERE effect != 'fenced';",
+        WHERE effect != 'fenced';
+        CREATE TABLE IF NOT EXISTS registered_dispatch_pause_stops (
+            agent_id TEXT NOT NULL,
+            pause_revision INTEGER NOT NULL,
+            attempt_id TEXT NOT NULL,
+            lease_acquisition TEXT NOT NULL,
+            owner_incarnation BLOB,
+            PRIMARY KEY (agent_id, pause_revision, attempt_id)
+        );",
+    )?;
+    super::ensure_column(
+        conn,
+        "registered_dispatch_attempts",
+        "owner_incarnation",
+        "BLOB",
+    )?;
+    super::ensure_column(
+        conn,
+        "registered_dispatch_attempts",
+        "lifecycle_revision",
+        "INTEGER",
+    )
+}
+
+/// Called inside the intent transaction. Previously admitted owners with
+/// no recorded incarnation still require closure, even after a host restart.
+pub(crate) fn request_pause_stops(
+    conn: &Connection,
+    agent_id: &str,
+    pause_revision: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO registered_dispatch_pause_stops (
+            agent_id, pause_revision, attempt_id, lease_acquisition, owner_incarnation
+         )
+         SELECT agent_id, ?2, id, lease_acquisition, owner_incarnation
+         FROM registered_dispatch_attempts
+         WHERE agent_id = ?1 AND effect = 'possible' AND closure IS NULL",
+        params![agent_id, pause_revision],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn has_unclosed_pause_stops(
+    conn: &Connection,
+    agent_id: &str,
+    pause_revision: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM registered_dispatch_pause_stops s
+            WHERE s.agent_id = ?1 AND s.pause_revision = ?2
+              AND NOT EXISTS (
+                  SELECT 1 FROM registered_dispatch_attempts a
+                  WHERE a.agent_id = s.agent_id AND a.id = s.attempt_id
+                    AND a.lease_acquisition = s.lease_acquisition
+                    AND a.owner_incarnation IS s.owner_incarnation
+                    AND a.effect = 'possible' AND a.closure IS NOT NULL
+              )
+         )",
+        params![agent_id, pause_revision],
+        |row| row.get(0),
     )
 }
 
@@ -41,6 +102,15 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 pub struct StandaloneDispatch {
     id: String,
     lease: ConversationLease,
+    owner_incarnation: [u8; 16],
+}
+
+/// Stop evidence is scoped to one admitted attempt and its exact acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchStopState {
+    Open,
+    Requested,
+    Closed,
 }
 
 /// The process supervisor has positively observed this closure.
@@ -55,6 +125,8 @@ impl StandaloneDispatch {
         id: String,
         interaction_id: &str,
         lease: ConversationLease,
+        owner_incarnation: [u8; 16],
+        lifecycle_revision: Option<i64>,
     ) -> Result<Self, String> {
         if lease.acquisition_id.is_empty() {
             return Err("registered dispatch requires an exact lease acquisition".into());
@@ -63,8 +135,9 @@ impl StandaloneDispatch {
             conn.execute(
                 "INSERT INTO registered_dispatch_attempts (
                     id, interaction_id, agent_id, provider, resume_session, node_id,
-                    lease_kind, lease_owner, lease_acquisition, mode, effect
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'standalone', 'prepared')",
+                    lease_kind, lease_owner, lease_acquisition, mode, effect,
+                    owner_incarnation, lifecycle_revision
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'standalone', 'prepared', ?10, ?11)",
                 params![
                     id,
                     interaction_id,
@@ -74,39 +147,111 @@ impl StandaloneDispatch {
                     lease.owner_node_id,
                     lease.owner_kind,
                     lease.owner_id,
-                    lease.acquisition_id
+                    lease.acquisition_id,
+                    owner_incarnation.as_slice(),
+                    lifecycle_revision
                 ],
             )?;
             Ok(())
         })
         .map_err(|error| error.to_string())?;
-        Ok(Self { id, lease })
+        Ok(Self {
+            id,
+            lease,
+            owner_incarnation,
+        })
     }
 
     /// Call under lifecycle exclusion immediately before the provider effect.
     /// The hold is durable before the one-winner transition allows a spawn.
+    /// Compare the persisted revision in the same write as effect admission.
+    /// A false result proves this attempt is fenced before effect.
     pub fn begin_effect(&self, now: &str) -> Result<bool, String> {
         pin_registered_dispatch_lease(&self.lease, now)?;
-        self.fence_effect("possible")
+        get_db_conn(|conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let identity = params![
+                self.id,
+                self.lease.acquisition_id,
+                self.owner_incarnation.as_slice()
+            ];
+            let admitted = transaction.execute(
+                "UPDATE registered_dispatch_attempts AS a SET effect = 'possible'
+                 WHERE a.id = ?1 AND a.effect = 'prepared'
+                   AND a.lease_acquisition = ?2 AND a.owner_incarnation = ?3
+                   AND a.lifecycle_revision IS (
+                       SELECT revision FROM agent_lifecycle_intents WHERE agent_id = a.agent_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_lifecycle_intents i WHERE i.agent_id = a.agent_id
+                         AND (i.intent NOT IN ('active', 'off') OR i.dormancy_binding IS NOT NULL)
+                   )",
+                identity,
+            )? == 1;
+            if !admitted {
+                let fenced = transaction.execute(
+                    "UPDATE registered_dispatch_attempts SET effect = 'fenced'
+                     WHERE id = ?1 AND lease_acquisition = ?2 AND owner_incarnation = ?3
+                       AND effect IN ('prepared', 'fenced')",
+                    identity,
+                )? == 1;
+                if !fenced {
+                    return Err(
+                        "registered dispatch may already have crossed provider effect".into(),
+                    );
+                }
+            }
+            transaction.commit()?;
+            Ok(admitted)
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// Supervisors read the durable request, including if the caller vanished
+    /// before it could notify them. Missing authority is an error.
+    pub fn pause_stop_state(&self) -> Result<DispatchStopState, String> {
+        get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT a.effect = 'fenced' OR a.closure IS NOT NULL, EXISTS(
+                    SELECT 1 FROM registered_dispatch_pause_stops s
+                    WHERE s.agent_id = a.agent_id AND s.attempt_id = a.id
+                      AND s.lease_acquisition = a.lease_acquisition
+                      AND s.owner_incarnation = a.owner_incarnation
+                 ) FROM registered_dispatch_attempts a
+                 WHERE a.id = ?1 AND a.lease_acquisition = ?2 AND a.owner_incarnation = ?3",
+                params![
+                    self.id,
+                    self.lease.acquisition_id,
+                    self.owner_incarnation.as_slice()
+                ],
+                |row| match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
+                    (true, _) => Ok(DispatchStopState::Closed),
+                    (false, true) => Ok(DispatchStopState::Requested),
+                    _ => Ok(DispatchStopState::Open),
+                },
+            )?)
+        })
+        .map_err(|error| error.to_string())
     }
 
     /// Irrevocably withdraw the exact prepared attempt. Only a committed
     /// transition proves no effect and authorizes lease release.
     pub fn cancel_prepared(&self) -> Result<(), String> {
-        self.fence_effect("fenced")?;
-        self.release_closed()
-    }
-
-    fn fence_effect(&self, effect: &str) -> Result<bool, String> {
         get_db_conn(|conn| {
-            Ok(conn.execute(
-                "UPDATE registered_dispatch_attempts SET effect = ?2
-                 WHERE id = ?1 AND mode = 'standalone' AND effect = 'prepared'
-                   AND lease_acquisition = ?3",
-                params![self.id, effect, self.lease.acquisition_id],
-            )? == 1)
+            conn.execute(
+                "UPDATE registered_dispatch_attempts SET effect = 'fenced'
+                 WHERE id = ?1 AND effect = 'prepared'
+                   AND lease_acquisition = ?2 AND owner_incarnation = ?3",
+                params![
+                    self.id,
+                    self.lease.acquisition_id,
+                    self.owner_incarnation.as_slice()
+                ],
+            )?;
+            Ok(())
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        self.release_closed()
     }
 
     /// Persist closure before releasing ownership. No completion status,
@@ -120,8 +265,14 @@ impl StandaloneDispatch {
             Ok(conn.execute(
                 "UPDATE registered_dispatch_attempts SET closure = ?2
                  WHERE id = ?1 AND mode = 'standalone' AND effect = 'possible'
-                   AND lease_acquisition = ?3 AND (closure IS NULL OR closure = ?2)",
-                params![self.id, closure, self.lease.acquisition_id],
+                   AND lease_acquisition = ?3 AND owner_incarnation = ?4
+                   AND (closure IS NULL OR closure = ?2)",
+                params![
+                    self.id,
+                    closure,
+                    self.lease.acquisition_id,
+                    self.owner_incarnation.as_slice()
+                ],
             )? == 1)
         })
         .map_err(|error| error.to_string())?;
@@ -138,9 +289,13 @@ impl StandaloneDispatch {
             Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM registered_dispatch_attempts
                  WHERE id = ?1 AND mode = 'standalone' AND lease_acquisition = ?2
-                   AND released = 0
+                   AND owner_incarnation = ?3 AND released = 0
                    AND (effect = 'fenced' OR closure IS NOT NULL))",
-                params![self.id, self.lease.acquisition_id],
+                params![
+                    self.id,
+                    self.lease.acquisition_id,
+                    self.owner_incarnation.as_slice()
+                ],
                 |row| row.get::<_, bool>(0),
             )?)
         })

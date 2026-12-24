@@ -820,7 +820,7 @@ pub(super) async fn dispatch_background(
     let owner = lease.owner().clone();
     let registered = crate::delivery::registered_process::RegisteredProcessStart::prepare(
         state,
-        info.config_identity.clone(),
+        info.registered_start_target(),
         &info.config,
         &owner,
         uuid::Uuid::new_v4().to_string(),

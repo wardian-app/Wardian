@@ -208,11 +208,26 @@ async fn real_tree_release(
 ) {
     use crate::delivery::codex_shared::test_support::{stop_fixture, WriterCase};
     use std::os::windows::io::AsRawHandle;
+    use wardian_core::agent_lifecycle_intent::{
+        bind_agent_pause_hold, load_agent_lifecycle_intent, record_agent_pause,
+    };
     use wardian_core::conversation_lease::{load_leases_checked, save_leases};
     let _lock = crate::utils::wardian_test_env_lock_async().await;
     let home = tempfile::tempdir().unwrap();
     let _env = LeaseHome::set(home.path());
     let hold = prior_hold();
+    let pause = if fail_release {
+        wardian_core::db::init_db_at_path(&home.path().join("state.db")).unwrap();
+        let target = PauseTarget {
+            host_incarnation: [1; 16],
+            runtime_generation: Some(7),
+        };
+        let pause = record_agent_pause(&hold.agent_id, None, target).unwrap();
+        bind_agent_pause_hold(&hold.agent_id, pause.revision, &hold.acquisition_id).unwrap();
+        Some((pause.revision, target))
+    } else {
+        None
+    };
     let mut later = hold.clone();
     later.acquisition_id = "later-acquisition".into();
     save_leases(&[hold.clone(), later.clone()]).unwrap();
@@ -256,13 +271,14 @@ async fn real_tree_release(
         .with_codex_owner(owner)
         .unwrap()
         .with_prior_hold(Some(hold.owner()))
+        .with_pause_confirmation(pause)
         .capture(runtime);
-    if fail_release {
-        std::fs::write(
-            wardian_core::conversation_lease::lease_path().unwrap(),
-            "invalid-json",
-        )
-        .unwrap();
+    let write_target = wardian_core::conversation_lease::lease_path()
+        .unwrap()
+        .with_extension("json.tmp");
+    if pause.is_some() {
+        // Leave the exact old hold readable and fail only its replacement write.
+        std::fs::create_dir(&write_target).unwrap();
     }
     // Model cancellation during the broker await: Drop must finish the exact
     // retained stop and hold release without an observing request surviving.
@@ -276,13 +292,84 @@ async fn real_tree_release(
             },
             winapi::um::winbase::WAIT_OBJECT_0
         );
-        if fail_release {
-            save_leases(&[hold.clone(), later.clone()]).unwrap();
-        }
         fixture.restore_containment().await;
-        recover_prior_hold(home.path(), &hold.agent_id)
+        if let Some((revision, target)) = pause {
+            let confirmed = load_agent_lifecycle_intent(&hold.agent_id)
+                .unwrap()
+                .unwrap();
+            assert!(confirmed.pause_stop_confirmed);
+            assert_eq!(confirmed.pause_target, Some(target));
+            assert_eq!(
+                load_leases_checked().unwrap(),
+                vec![hold.clone(), later.clone()]
+            );
+
+            let state = crate::state::AppState::new();
+            let mut stopped = agent(&hold.agent_id, &signals);
+            stopped.child_process.take();
+            stopped.runtime_generation = None;
+            stopped.process_id = None;
+            *stopped.config.lock().unwrap() = config_before.clone();
+            *stopped.current_status.lock().unwrap() = "Stop unconfirmed".into();
+            state
+                .agents
+                .lock()
+                .await
+                .insert(hold.agent_id.clone(), stopped);
+            let _gate = state.lock_agent_lifecycle(&hold.agent_id).await;
+
+            assert!(crate::commands::agent::reconcile_confirmed_pause(
+                &state,
+                &hold.agent_id,
+                revision
+            )
             .await
-            .unwrap();
+            .is_err());
+            assert_eq!(
+                *state.agents.lock().await[&hold.agent_id]
+                    .current_status
+                    .lock()
+                    .unwrap(),
+                "Stop unconfirmed"
+            );
+            std::fs::remove_dir(write_target).unwrap();
+            let blocked_roster = home.path().join("settings/state.json");
+            std::fs::create_dir_all(&blocked_roster).unwrap();
+            assert!(crate::commands::agent::reconcile_confirmed_pause(
+                &state,
+                &hold.agent_id,
+                revision
+            )
+            .await
+            .is_err());
+            {
+                let agents = state.agents.lock().await;
+                let agent = &agents[&hold.agent_id];
+                assert!(!agent.config.lock().unwrap().is_off);
+                assert_eq!(*agent.current_status.lock().unwrap(), "Stop unconfirmed");
+            }
+            std::fs::remove_dir(blocked_roster).unwrap();
+            let status =
+                crate::commands::agent::reconcile_confirmed_pause(&state, &hold.agent_id, revision)
+                    .await
+                    .unwrap();
+            assert_eq!(*status.lock().unwrap(), "Paused");
+            assert!(
+                state.agents.lock().await[&hold.agent_id]
+                    .config
+                    .lock()
+                    .unwrap()
+                    .is_off
+            );
+            let saved = crate::spawn_operations::persisted_roster().unwrap();
+            assert!(saved
+                .iter()
+                .any(|agent| agent.session_id == hold.agent_id && agent.is_off));
+        } else {
+            recover_prior_hold(home.path(), &hold.agent_id)
+                .await
+                .unwrap();
+        }
     }
     await_quiescent(home.path(), &hold.agent_id).await.unwrap();
     recover_prior_hold(home.path(), &hold.agent_id)

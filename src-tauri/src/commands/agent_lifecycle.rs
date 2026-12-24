@@ -339,7 +339,9 @@ pub(super) async fn stop_native_owner(
     session_id: &str,
     remove_terminal: bool,
 ) -> Result<(), String> {
-    stop_native_owner_with_before_capture(state, session_id, remove_terminal, |_| Ok(None)).await
+    stop_native_owner_with_before_capture(state, session_id, remove_terminal, |_| Ok(None))
+        .await
+        .map(|_| ())
 }
 
 /// Run an exact-owner action under the roster lock just before Codex runtime
@@ -350,7 +352,31 @@ pub(super) async fn stop_native_owner_with_before_capture<F>(
     session_id: &str,
     remove_terminal: bool,
     before_capture: F,
-) -> Result<(), String>
+) -> Result<crate::manager::RuntimeStopEvidence, String>
+where
+    F: FnOnce(
+        &crate::state::ActiveAgent,
+    )
+        -> Result<Option<wardian_core::conversation_lease::ConversationLeaseOwner>, String>,
+{
+    stop_native_owner_with_pause_confirmation(
+        state,
+        session_id,
+        remove_terminal,
+        None,
+        before_capture,
+    )
+    .await
+}
+
+/// Persist closure for the same Pause revision before the last exact hold is released.
+pub(super) async fn stop_native_owner_with_pause_confirmation<F>(
+    state: &AppState,
+    session_id: &str,
+    remove_terminal: bool,
+    pause: Option<(i64, wardian_core::agent_lifecycle_intent::PauseTarget)>,
+    before_capture: F,
+) -> Result<crate::manager::RuntimeStopEvidence, String>
 where
     F: FnOnce(
         &crate::state::ActiveAgent,
@@ -359,12 +385,14 @@ where
 {
     // Codex capture now retains its native owner until the TUI tree is joined.
     // Cancellation after capture is handled by the retained stop worker.
-    stop_codex_runtime(state, session_id, remove_terminal, before_capture).await?;
+    let evidence =
+        stop_codex_runtime(state, session_id, remove_terminal, pause, before_capture).await?;
     state
         .native_delivery
         .dispose_agent(session_id)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(evidence)
 }
 
 /// Explicit lifecycle operations may retry the same retained children. Native
@@ -374,20 +402,26 @@ async fn stop_codex_runtime<F>(
     state: &AppState,
     session_id: &str,
     remove_terminal: bool,
+    pause: Option<(i64, wardian_core::agent_lifecycle_intent::PauseTarget)>,
     before_capture: F,
-) -> Result<(), String>
+) -> Result<crate::manager::RuntimeStopEvidence, String>
 where
     F: FnOnce(
         &crate::state::ActiveAgent,
     )
         -> Result<Option<wardian_core::conversation_lease::ConversationLeaseOwner>, String>,
 {
-    let (config, captured_generation) = {
+    use crate::manager::RuntimeStopEvidence;
+    let (config, captured_generation, had_runtime) = {
         let agents = state.agents.lock().await;
         let agent = agents
             .get(session_id)
             .ok_or_else(|| format!("Agent {session_id} not found"))?;
-        (agent.config.clone(), agent.runtime_generation)
+        (
+            agent.config.clone(),
+            agent.runtime_generation,
+            super::agent_has_running_process(agent),
+        )
     };
     let is_codex = config
         .lock()
@@ -395,7 +429,7 @@ where
         .provider
         == "codex";
     if !is_codex {
-        return Ok(());
+        return Ok(RuntimeStopEvidence::Verified);
     }
     let home = crate::utils::fs::get_wardian_home().ok_or("Could not locate Wardian home")?;
     crate::manager::codex_stop::retry_stop(&home, session_id)?;
@@ -407,8 +441,9 @@ where
         .capture_codex_stop(session_id, captured_generation)
         .await
         .map_err(|error| error.to_string())?;
-    let registration =
-        crate::manager::codex_stop::prepare_stop(&home, session_id)?.with_codex_owner(owner)?;
+    let registration = crate::manager::codex_stop::prepare_stop(&home, session_id)?
+        .with_codex_owner(owner)?
+        .with_pause_confirmation(pause);
     let (guard, generation) = {
         let mut agents = state.agents.lock().await;
         let agent = agents
@@ -450,7 +485,12 @@ where
     }
     // No roster/config/order/preparation lock is held by this waiter. The guard
     // also starts the retained worker if the broker await above is cancelled.
-    guard.begin_stop().wait().await
+    let writer_exited = guard.begin_stop().wait_for_writer_exit().await?;
+    Ok(if had_runtime && !writer_exited {
+        RuntimeStopEvidence::Unverified
+    } else {
+        RuntimeStopEvidence::Verified
+    })
 }
 
 /// Finite launch/registration guard: uncommitted Codex and Pi runtimes transfer their

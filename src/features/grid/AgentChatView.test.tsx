@@ -393,6 +393,25 @@ describe("AgentChatView", () => {
     expect(invokeMock.mock.calls.every(([command]) => command === "load_agent_chat_page")).toBe(true);
   });
 
+  it("preserves a draft through pause and explicit resume", async () => {
+    invokeMock.mockResolvedValue([]);
+    const view = render(<AgentChatView sessionId="agent-1" status="Idle" />);
+    const message = screen.getByRole("textbox", { name: "Message agent" });
+    fireEvent.change(message, { target: { value: "Unsubmitted draft" } });
+
+    for (const status of ["Stop unconfirmed", "Paused"]) {
+      view.rerender(<AgentChatView sessionId="agent-1" status={status} />);
+      expect(message).toBeDisabled();
+      expect(message).toHaveValue("Unsubmitted draft");
+      fireEvent.submit(message.closest("form")!);
+    }
+
+    view.rerender(<AgentChatView sessionId="agent-1" status="Idle" />);
+    expect(message).toBeEnabled();
+    expect(message).toHaveValue("Unsubmitted draft");
+    expect(invokeMock.mock.calls.every(([command]) => command === "load_agent_chat_page")).toBe(true);
+  });
+
   it("defers history model discovery until keyboard activation and keeps normal model saves", async () => {
     const savedConfig: AgentConfig = {
       session_id: "agent-1", session_name: "Alpha", agent_class: "Coder",

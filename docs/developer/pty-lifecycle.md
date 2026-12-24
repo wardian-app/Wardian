@@ -204,6 +204,9 @@ provider conversation and its archive; it does not finish a pending close.
    lease removal. An authorization record alone does not assert completed
    release: it can remain if the lease write fails. An audit-write failure
    retains the hold. Other acquisitions, history, and worktrees are preserved.
+   If the receipt includes `pause_projection_pending`, the exact hold was
+   released. Use **Retry Pause** after resolving the roster write failure to
+   finish updating the agent's saved status.
 5. Use `wardian agent resume <agent>` to retain the configured provider session,
    or `wardian agent new-session <agent>` to retry archive and fresh-session
    completion. Verify that the operation succeeds and saved history remains

@@ -152,6 +152,10 @@ fn remote_router(app: AppHandle, config: RemoteGatewayConfig) -> Router {
             get(load_remote_agent_chat),
         )
         .route(
+            "/remote/api/agents/{session_id}/draft-presence",
+            post(update_remote_draft_presence),
+        )
+        .route(
             "/remote/api/agents/{session_id}/terminal",
             get(load_remote_agent_terminal),
         )
@@ -2356,6 +2360,123 @@ async fn load_remote_agent_terminal(
             .target("agent", &session_id),
     );
     Ok(Json(serde_json::json!({ "snapshot": snapshot })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteDraftPresenceUpdate {
+    presentation_id: String,
+    #[serde(default)]
+    lookup: bool,
+    #[serde(default)]
+    discard_attempt: bool,
+    /// Present only for an exact, verified clean detach.
+    release_generation: Option<u64>,
+}
+
+async fn update_remote_draft_presence(
+    State(ctx): State<RemoteGatewayContext>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+    Json(update): Json<RemoteDraftPresenceUpdate>,
+) -> Result<Response, RemoteGatewayError> {
+    use crate::state::terminal_session::DraftPresentation;
+
+    let origin = require_audited_request_boundary(&ctx.config, &headers, true, "draft_presence")?;
+    let session =
+        require_audited_remote_session(&ctx, &headers, &origin, "agent_action", "draft_presence")
+            .await?;
+    require_csrf_header(&session, &headers)?;
+    require_mutation_rate_limit(&ctx, &session, &origin, "agent_action", "draft_presence").await?;
+    let id = uuid::Uuid::parse_str(&update.presentation_id)
+        .map_err(|_| RemoteGatewayError::bad_request("invalid_draft_presentation"))?;
+    let presentation = id.to_string();
+    let lookup = || {
+        wardian_core::agent_lifecycle_intent::remote_draft_generation(
+            &agent_id,
+            &session.device_id,
+            &presentation,
+        )
+        .map_err(|_| RemoteGatewayError::conflict("draft_presence_unavailable"))
+    };
+    if update.lookup {
+        if update.release_generation.is_some() || update.discard_attempt {
+            return Err(RemoteGatewayError::bad_request(
+                "invalid_draft_presentation",
+            ));
+        }
+        return Ok(attachments::no_store(
+            serde_json::json!({ "runtime_generation": lookup()? }),
+        ));
+    }
+    let state = ctx.app.state::<crate::state::AppState>();
+    let broker = &state.terminal_sessions;
+    let scope = DraftPresentation::Remote {
+        device_id: session.device_id.clone(),
+        id,
+    };
+    if update.discard_attempt || update.release_generation.is_some() {
+        let closed = wardian_core::agent_lifecycle_intent::discard_remote_draft_presence(
+            &agent_id,
+            &session.device_id,
+            &presentation,
+            update.release_generation,
+        )
+        .map_err(|_| RemoteGatewayError::conflict("draft_presence_unavailable"))?;
+        if let Some(generation) = closed {
+            broker
+                .update_draft_presence(&agent_id, generation, scope, false)
+                .await
+                .map_err(|_| RemoteGatewayError::conflict("draft_presence_unavailable"))?;
+        }
+        return Ok(attachments::no_store(
+            serde_json::json!({ "runtime_generation": closed }),
+        ));
+    }
+    let generation = broker
+        .broker_state(&agent_id)
+        .await
+        .map_err(|_| RemoteGatewayError::conflict("draft_presence_unavailable"))?
+        .runtime_generation;
+    let durable = |attached| {
+        wardian_core::agent_lifecycle_intent::update_remote_draft_presence(
+            &agent_id,
+            &session.device_id,
+            &presentation,
+            generation,
+            attached,
+        )
+        .map_err(|_| RemoteGatewayError::conflict("draft_presence_unavailable"))
+    };
+    let inserted = durable(true)?;
+    let result = broker
+        .update_draft_presence(&agent_id, generation, scope.clone(), true)
+        .await;
+    if result.is_err() {
+        if inserted
+            && matches!(
+                result,
+                Err(
+                    crate::state::terminal_session::TerminalBrokerError::StaleRuntimeGeneration { .. }
+                        | crate::state::terminal_session::TerminalBrokerError::RuntimeUnavailable
+                        | crate::state::terminal_session::TerminalBrokerError::SessionNotFound
+                )
+            )
+        {
+            durable(false)?;
+        }
+        return Err(RemoteGatewayError::conflict("draft_presence_unavailable"));
+    }
+    if lookup()? != Some(generation) {
+        broker
+            .update_draft_presence(&agent_id, generation, scope, false)
+            .await
+            .map_err(|_| RemoteGatewayError::conflict("draft_presence_unavailable"))?;
+        return Err(RemoteGatewayError::conflict("draft_presence_unavailable"));
+    }
+    Ok(attachments::no_store(
+        serde_json::json!({ "runtime_generation": generation }),
+    ))
 }
 
 async fn run_agent_action(

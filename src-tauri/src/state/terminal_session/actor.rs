@@ -1,10 +1,10 @@
 use super::replay::{ReplayRing, MAX_BATCH_BYTES};
 use super::snapshot::build_snapshot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, Notify, RwLock};
@@ -19,6 +19,7 @@ const EVENT_WAKE_COALESCE: Duration = Duration::from_millis(16);
 const ACTOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const RUNTIME_INPUT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const RUNTIME_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DRAFT_PRESENTATIONS: usize = 128;
 
 type ResizeHandler = dyn Fn(TerminalGeometry) -> Result<(), String> + Send + Sync + 'static;
 type BrokerReply<T> = oneshot::Sender<Result<T, TerminalBrokerError>>;
@@ -61,6 +62,38 @@ pub(crate) struct TerminalReadinessObservation {
     pub input_sequence: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalInputQuiescence {
+    pub runtime_generation: u64,
+    pub has_unverified_write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalDormancyObservation {
+    runtime_generation: u64,
+    stream_sequence: u64,
+    interaction_sequence: u64,
+    lease_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DraftPresentation {
+    Desktop(uuid::Uuid),
+    Remote { device_id: String, id: uuid::Uuid },
+}
+
+#[derive(Default)]
+struct TerminalDraftPresence {
+    generation: AtomicU64,
+    claims: Mutex<HashSet<(u64, DraftPresentation)>>,
+}
+
+#[derive(Default)]
+struct TerminalGenerationState {
+    last_allocated: u64,
+    drafts: Arc<TerminalDraftPresence>,
+}
+
 impl fmt::Display for TerminalBrokerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{self:?}")
@@ -80,17 +113,51 @@ fn automated_input_rejected_before_write(error: &TerminalBrokerError) -> bool {
     )
 }
 
+/// Shared with the synchronous writer for one runtime generation. Temporary
+/// quiescence and permanent retirement can overlap when replacement wins.
+#[derive(Default)]
+struct NativeInputSeal(AtomicU8);
+
+impl NativeInputSeal {
+    const QUIESCED: u8 = 1;
+    const RETIRED: u8 = 2;
+
+    fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    fn retire(&self) {
+        self.0.fetch_or(Self::RETIRED, Ordering::AcqRel);
+    }
+
+    fn quiesce(
+        &self,
+        commit: impl FnOnce() -> Result<(), TerminalBrokerError>,
+    ) -> Result<(), TerminalBrokerError> {
+        // Close admission before persistence. A writer that already crossed
+        // its check can still be in I/O, whose outcome remains unknown.
+        let previous = self.0.fetch_or(Self::QUIESCED, Ordering::AcqRel);
+        let result = commit();
+        if result.is_err() && previous & Self::QUIESCED == 0 {
+            self.0.fetch_and(!Self::QUIESCED, Ordering::AcqRel);
+        }
+        result
+    }
+}
+
 /// A single terminal-input write and its completion receipt from the native
 /// PTY writer. A successful enqueue is not treated as a successful PTY write.
 pub struct NativeTerminalWriteRequest {
     pub bytes: Vec<u8>,
     pub completion: oneshot::Sender<Result<(), NativeTerminalWriteError>>,
+    input_seal: Arc<NativeInputSeal>,
     automation_fence: Option<crate::delivery::admission::AutomationTaskFence>,
 }
 
 #[derive(Debug)]
 pub enum NativeTerminalWriteError {
     AutomationTaskClosed,
+    RuntimeInputSealed,
     Io(String),
 }
 
@@ -105,6 +172,11 @@ impl NativeTerminalWriteRequest {
             .is_some_and(|fence| !fence.is_open())
         {
             return Err(NativeTerminalWriteError::AutomationTaskClosed);
+        }
+        // This is the last admission point. No lock is kept during the write
+        // or flush. A cancellation or seal after this point cannot undo I/O.
+        if self.input_seal.is_closed() {
+            return Err(NativeTerminalWriteError::RuntimeInputSealed);
         }
         write(&self.bytes).map_err(|error| NativeTerminalWriteError::Io(error.to_string()))
     }
@@ -805,6 +877,7 @@ pub struct TerminalSessionHandle {
     lease_epoch: Arc<AtomicU64>,
     latest_sequence: Arc<AtomicU64>,
     terminated: Arc<AtomicBool>,
+    native_input_seal: Arc<NativeInputSeal>,
     abort_handle: tokio::task::AbortHandle,
 }
 
@@ -815,7 +888,7 @@ pub struct TerminalSessionBroker {
     /// Entries intentionally outlive runtime removal. Native reader tasks can deliver
     /// output after a PTY has been killed, and reusing generation 1 would make that
     /// delayed output indistinguishable from output produced by a recreated runtime.
-    runtime_generation_tombstones: RwLock<HashMap<String, u64>>,
+    runtime_generation_tombstones: RwLock<HashMap<String, TerminalGenerationState>>,
     deferred_geometries: AsyncMutex<DeferredGeometryState>,
     wake_tx: broadcast::Sender<TerminalEventsReady>,
     lifecycle_tx: broadcast::Sender<TerminalSessionLifecycleNotification>,
@@ -838,6 +911,7 @@ struct TerminalSessionSeed<'a> {
     runtime: Option<TerminalRuntimeHandles>,
     geometry: TerminalGeometry,
     initial_output: &'a [u8],
+    draft_presence: Arc<TerminalDraftPresence>,
 }
 
 impl Default for TerminalSessionBroker {
@@ -892,9 +966,9 @@ impl TerminalSessionBroker {
     ) -> Result<u64, TerminalBrokerError> {
         validate_id(session_id, "session_id")?;
         let mut generations = self.runtime_generation_tombstones.write().await;
-        let last_generation = generations.entry(session_id.to_string()).or_default();
-        *last_generation = (*last_generation).max(existing_generation);
-        last_generation.checked_add(1).ok_or_else(|| {
+        let state = generations.entry(session_id.to_string()).or_default();
+        state.last_allocated = state.last_allocated.max(existing_generation);
+        state.last_allocated.checked_add(1).ok_or_else(|| {
             TerminalBrokerError::RuntimeIo("terminal runtime generation exhausted".to_string())
         })
     }
@@ -952,20 +1026,27 @@ impl TerminalSessionBroker {
             let mut sessions = self.sessions.write().await;
             let previous = sessions.get(session_id).cloned();
             let mut generations = self.runtime_generation_tombstones.write().await;
-            let runtime_generation = generations
-                .get(session_id)
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| {
-                    TerminalBrokerError::RuntimeIo(
-                        "terminal runtime generation exhausted".to_string(),
-                    )
-                })?;
-            generations.insert(session_id.to_string(), runtime_generation);
+            let generation_state = generations.entry(session_id.to_string()).or_default();
+            let runtime_generation =
+                generation_state
+                    .last_allocated
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        TerminalBrokerError::RuntimeIo(
+                            "terminal runtime generation exhausted".to_string(),
+                        )
+                    })?;
+            generation_state.last_allocated = runtime_generation;
+            generation_state
+                .drafts
+                .generation
+                .store(runtime_generation, Ordering::Release);
             let initial_lease_epoch = previous.as_ref().map_or(0, |handle| {
                 handle.lease_epoch.load(Ordering::SeqCst).saturating_add(1)
             });
+            if let Some(previous) = &previous {
+                previous.native_input_seal.retire();
+            }
             capture(runtime_generation);
             let handle = self.spawn_actor(
                 session_id.to_string(),
@@ -975,6 +1056,7 @@ impl TerminalSessionBroker {
                     runtime,
                     geometry,
                     initial_output,
+                    draft_presence: generation_state.drafts.clone(),
                 },
             );
             (
@@ -1535,6 +1617,67 @@ impl TerminalSessionBroker {
             .await
     }
 
+    /// Evidence for an unattended terminal with no possibly unsubmitted input.
+    pub(crate) async fn dormancy_observation(
+        &self,
+        session_id: &str,
+    ) -> Result<TerminalDormancyObservation, TerminalBrokerError> {
+        self.request(session_id, TerminalSessionMessage::DormancyObservation)
+            .await
+    }
+
+    /// An editor registers before allowing an interactive draft. A lost
+    /// connection retains the claim until the same editor confirms clean detach.
+    pub(crate) async fn update_draft_presence(
+        &self,
+        session_id: &str,
+        runtime_generation: u64,
+        presentation: DraftPresentation,
+        attached: bool,
+    ) -> Result<(), TerminalBrokerError> {
+        if !attached {
+            let drafts = self
+                .runtime_generation_tombstones
+                .read()
+                .await
+                .get(session_id)
+                .map(|state| state.drafts.clone());
+            if let Some(drafts) = drafts {
+                drafts
+                    .claims
+                    .lock()
+                    .map_err(|_| TerminalBrokerError::InvalidRequest("draft_presence_unavailable"))?
+                    .remove(&(runtime_generation, presentation));
+            }
+            return Ok(());
+        }
+        self.request(session_id, move |reply| {
+            TerminalSessionMessage::DraftPresence {
+                runtime_generation,
+                presentation,
+                reply,
+            }
+        })
+        .await
+    }
+
+    /// Revalidate the observation behind the same actor boundary as PTY writes.
+    pub(crate) async fn quiesce_for_dormancy(
+        &self,
+        session_id: &str,
+        expected: TerminalDormancyObservation,
+        commit: impl FnOnce() -> Result<(), TerminalBrokerError> + Send + 'static,
+    ) -> Result<TerminalInputQuiescence, TerminalBrokerError> {
+        self.request(session_id, move |reply| {
+            TerminalSessionMessage::QuiesceDormancy {
+                expected,
+                commit: Box::new(commit),
+                reply,
+            }
+        })
+        .await
+    }
+
     /// Runs a synchronous readiness commit only while the actor still owns the
     /// exact canonical screen and input revision validated by the caller. The
     /// actor cannot process output or a terminal input between comparison and
@@ -1572,6 +1715,27 @@ impl TerminalSessionBroker {
                 expected,
                 bytes,
                 owner_is_current,
+                reply,
+            }
+        })
+        .await
+    }
+
+    /// Commit the lifecycle veto and seal input at the same serialized writer
+    /// boundary. Earlier writes settle before `commit`; later writes see the seal.
+    /// An observed sequence additionally requires affirmative write receipts.
+    pub(crate) async fn quiesce_runtime_input(
+        &self,
+        session_id: &str,
+        runtime_generation: u64,
+        observed_input_sequence: Option<u64>,
+        commit: impl FnOnce() -> Result<(), TerminalBrokerError> + Send + 'static,
+    ) -> Result<TerminalInputQuiescence, TerminalBrokerError> {
+        self.request(session_id, move |reply| {
+            TerminalSessionMessage::QuiesceInput {
+                runtime_generation,
+                observed_input_sequence,
+                commit: Box::new(commit),
                 reply,
             }
         })
@@ -1667,6 +1831,7 @@ impl TerminalSessionBroker {
                 .cloned()
                 .ok_or(TerminalBrokerError::SessionNotFound)?;
             ensure_generation(&handle, runtime_generation)?;
+            handle.native_input_seal.retire();
             sessions.remove(session_id);
             handle
         };
@@ -1807,6 +1972,7 @@ impl TerminalSessionBroker {
             terminated.clone(),
             seed.runtime,
             seed.geometry,
+            seed.draft_presence,
             control.clone(),
             self.wake_tx.clone(),
             self.lifecycle_tx.clone(),
@@ -1815,6 +1981,7 @@ impl TerminalSessionBroker {
         // Seed before publishing the handle or lifecycle notification so even
         // the first presentation snapshot contains the failure explanation.
         actor.parser.process(seed.initial_output);
+        let native_input_seal = actor.native_input_seal.clone();
         let task = tokio::spawn(actor.run(rx));
         let abort_handle = task.abort_handle();
         drop(task);
@@ -1825,6 +1992,7 @@ impl TerminalSessionBroker {
             lease_epoch,
             latest_sequence,
             terminated,
+            native_input_seal,
             abort_handle,
         }
     }
@@ -1838,6 +2006,7 @@ impl TerminalSessionBroker {
         if handle.terminated.load(Ordering::SeqCst) {
             return;
         }
+        handle.native_input_seal.retire();
         let timeout = self.timer.sleep(ACTOR_SHUTDOWN_TIMEOUT);
         let shutdown_tx = handle.tx.clone();
         let shutdown = async move {
@@ -2040,6 +2209,17 @@ enum TerminalSessionMessage {
     NativeWriteReceiptsEnabled(BrokerReply<bool>),
     Snapshot(BrokerReply<TerminalSnapshot>),
     ReadinessObservation(BrokerReply<TerminalReadinessObservation>),
+    DormancyObservation(BrokerReply<TerminalDormancyObservation>),
+    DraftPresence {
+        runtime_generation: u64,
+        presentation: DraftPresentation,
+        reply: BrokerReply<()>,
+    },
+    QuiesceDormancy {
+        expected: TerminalDormancyObservation,
+        commit: Box<dyn FnOnce() -> Result<(), TerminalBrokerError> + Send>,
+        reply: BrokerReply<TerminalInputQuiescence>,
+    },
     CommitIfReadinessObservationCurrent {
         expected: TerminalReadinessObservation,
         commit: Box<dyn FnOnce() -> bool + Send>,
@@ -2050,6 +2230,12 @@ enum TerminalSessionMessage {
         bytes: Vec<u8>,
         owner_is_current: Box<dyn FnOnce() -> bool + Send>,
         reply: BrokerReply<TerminalReadinessObservation>,
+    },
+    QuiesceInput {
+        runtime_generation: u64,
+        observed_input_sequence: Option<u64>,
+        commit: Box<dyn FnOnce() -> Result<(), TerminalBrokerError> + Send>,
+        reply: BrokerReply<TerminalInputQuiescence>,
     },
     Pause {
         session_id: String,
@@ -2119,10 +2305,14 @@ struct TerminalSessionActor {
     runtime: Option<TerminalRuntimeHandles>,
     runtime_state: TerminalRuntimeState,
     input_sender_paused: bool,
+    input_quiesced: bool,
+    native_input_seal: Arc<NativeInputSeal>,
+    has_unverified_write: bool,
     parser: vt100::Parser,
     output_filter: TerminalOutputFilter,
     replay: ReplayRing,
     presentations: HashMap<String, PresentationRecord>,
+    draft_presence: Arc<TerminalDraftPresence>,
     consumers: HashMap<String, ConsumerRecord>,
     owner_presentation_id: Option<String>,
     pending_activation: Option<PendingActivation>,
@@ -2148,6 +2338,12 @@ struct TerminalSessionActor {
     timer: Arc<dyn TerminalTimer>,
 }
 
+impl Drop for TerminalSessionActor {
+    fn drop(&mut self) {
+        self.native_input_seal.retire();
+    }
+}
+
 impl TerminalSessionActor {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2158,6 +2354,7 @@ impl TerminalSessionActor {
         terminated: Arc<AtomicBool>,
         runtime: Option<TerminalRuntimeHandles>,
         geometry: TerminalGeometry,
+        draft_presence: Arc<TerminalDraftPresence>,
         control: Arc<TerminalControlPlane>,
         wake_tx: broadcast::Sender<TerminalEventsReady>,
         lifecycle_tx: broadcast::Sender<TerminalSessionLifecycleNotification>,
@@ -2186,10 +2383,14 @@ impl TerminalSessionActor {
             runtime,
             runtime_state,
             input_sender_paused: false,
+            input_quiesced: false,
+            native_input_seal: Arc::new(NativeInputSeal::default()),
+            has_unverified_write: false,
             parser: vt100::Parser::new(geometry.rows, geometry.cols, 1_000),
             output_filter,
             replay: ReplayRing::new(),
             presentations: HashMap::new(),
+            draft_presence,
             consumers: HashMap::new(),
             owner_presentation_id: None,
             pending_activation: None,
@@ -2442,6 +2643,34 @@ impl TerminalSessionActor {
                 let observation = self.readiness_observation();
                 let _ = reply.send(Ok(observation));
             }
+            TerminalSessionMessage::DormancyObservation(reply) => {
+                let _ = reply.send(self.dormancy_observation());
+            }
+            TerminalSessionMessage::DraftPresence {
+                runtime_generation,
+                presentation,
+                reply,
+            } => {
+                let result = self.register_draft_presence(runtime_generation, presentation);
+                let _ = reply.send(result);
+            }
+            TerminalSessionMessage::QuiesceDormancy {
+                expected,
+                commit,
+                reply,
+            } => {
+                let result = self
+                    .ensure_generation(expected.runtime_generation)
+                    .and_then(|()| {
+                        if self.dormancy_observation()? != expected {
+                            return Err(TerminalBrokerError::InvalidRequest(
+                                "terminal_activity_changed",
+                            ));
+                        }
+                        self.quiesce_input(expected.runtime_generation, Some(0), commit)
+                    });
+                let _ = reply.send(result);
+            }
             TerminalSessionMessage::CommitIfReadinessObservationCurrent {
                 expected,
                 commit,
@@ -2493,6 +2722,18 @@ impl TerminalSessionActor {
                         .map(|()| self.readiness_observation())
                 };
                 let _ = reply.send(result);
+            }
+            TerminalSessionMessage::QuiesceInput {
+                runtime_generation,
+                observed_input_sequence,
+                commit,
+                reply,
+            } => {
+                let _ = reply.send(self.quiesce_input(
+                    runtime_generation,
+                    observed_input_sequence,
+                    commit,
+                ));
             }
             TerminalSessionMessage::Pause {
                 session_id,
@@ -3058,7 +3299,7 @@ impl TerminalSessionActor {
         if let Some(reason) = self.validate_active_lease(&request.lease) {
             return Ok(self.rejected_decision(reason));
         }
-        if self.input_sender_paused || self.external_input_blocked() {
+        if self.input_sender_paused || self.input_quiesced || self.external_input_blocked() {
             return Ok(self.rejected_decision(TerminalLeaseRejectionReason::RuntimeUnavailable));
         }
         if !request.bytes.is_empty() {
@@ -3133,7 +3374,7 @@ impl TerminalSessionActor {
         if let Some(reason) = self.compatibility_rejection() {
             return Ok(self.rejected_decision(reason));
         }
-        if self.external_input_blocked() {
+        if self.input_quiesced || self.external_input_blocked() {
             return Ok(self.rejected_decision(TerminalLeaseRejectionReason::RuntimeUnavailable));
         }
         if !bytes.is_empty() {
@@ -3224,7 +3465,11 @@ impl TerminalSessionActor {
         lease: Option<&mut wardian_core::conversation_lease::PersistedConversationLeaseGuard>,
         automation_fence: Option<crate::delivery::admission::AutomationTaskFence>,
     ) -> Result<(), TerminalBrokerError> {
-        if !bytes.is_empty() {
+        if self.input_quiesced {
+            return Err(TerminalBrokerError::RuntimeUnavailable);
+        }
+        let has_input = !bytes.is_empty();
+        if has_input {
             self.input_sequence = self.input_sequence.saturating_add(1);
         }
         let input_tx = self
@@ -3246,6 +3491,9 @@ impl TerminalSessionActor {
                     .map_err(|_| {
                         TerminalBrokerError::RuntimeIo("input_channel_closed".to_string())
                     })?;
+                // Queue admission alone gives no evidence that the PTY writer
+                // finished its write.
+                self.has_unverified_write |= has_input;
                 if let Some(lease) = lease {
                     // Once the native input queue accepts bytes, cancellation
                     // can no longer prove that the provider saw no input.
@@ -3260,6 +3508,7 @@ impl TerminalSessionActor {
                     input_tx.send(NativeTerminalWriteRequest {
                         bytes,
                         completion: completion_tx,
+                        input_seal: self.native_input_seal.clone(),
                         automation_fence,
                     }),
                 )
@@ -3271,18 +3520,25 @@ impl TerminalSessionActor {
                     // the writer receipt; the eventual write may be partial.
                     lease.retain_on_drop();
                 }
-                tokio::time::timeout(RUNTIME_INPUT_WRITE_TIMEOUT, completion_rx)
+                let result = match tokio::time::timeout(RUNTIME_INPUT_WRITE_TIMEOUT, completion_rx)
                     .await
-                    .map_err(|_| TerminalBrokerError::RuntimeIo("input_write_timeout".to_string()))?
-                    .map_err(|_| TerminalBrokerError::RuntimeIo("input_writer_closed".to_string()))?
-                    .map_err(|error| match error {
-                        NativeTerminalWriteError::AutomationTaskClosed => {
-                            TerminalBrokerError::InvalidRequest("automation_task_closed")
-                        }
-                        NativeTerminalWriteError::Io(message) => {
-                            TerminalBrokerError::RuntimeIo(message)
-                        }
-                    })
+                {
+                    Ok(Ok(receipt)) => receipt,
+                    Ok(Err(_)) => Err(NativeTerminalWriteError::Io("input_writer_closed".into())),
+                    Err(_) => Err(NativeTerminalWriteError::Io("input_write_timeout".into())),
+                };
+                result.map_err(|error| match error {
+                    NativeTerminalWriteError::AutomationTaskClosed => {
+                        TerminalBrokerError::InvalidRequest("automation_task_closed")
+                    }
+                    NativeTerminalWriteError::RuntimeInputSealed => {
+                        TerminalBrokerError::InvalidRequest("runtime_input_sealed")
+                    }
+                    NativeTerminalWriteError::Io(message) => {
+                        self.has_unverified_write = true;
+                        TerminalBrokerError::RuntimeIo(message)
+                    }
+                })
             }
         }
     }
@@ -3462,6 +3718,122 @@ impl TerminalSessionActor {
         Ok(())
     }
 
+    fn quiesce_input(
+        &mut self,
+        runtime_generation: u64,
+        observed_input_sequence: Option<u64>,
+        commit: impl FnOnce() -> Result<(), TerminalBrokerError>,
+    ) -> Result<TerminalInputQuiescence, TerminalBrokerError> {
+        self.ensure_generation(runtime_generation)?;
+        if self.runtime_state == TerminalRuntimeState::Terminated {
+            return Err(TerminalBrokerError::RuntimeTerminated);
+        }
+        if observed_input_sequence.is_some_and(|sequence| {
+            sequence != self.input_sequence
+                || self.has_unverified_write
+                || self.runtime_state != TerminalRuntimeState::Live
+        }) {
+            return Err(TerminalBrokerError::InvalidRequest(
+                "terminal_input_not_quiescent",
+            ));
+        }
+        self.native_input_seal.quiesce(commit)?;
+        self.input_quiesced = true;
+        Ok(TerminalInputQuiescence {
+            runtime_generation,
+            has_unverified_write: self.has_unverified_write,
+        })
+    }
+
+    fn dormancy_observation(&self) -> Result<TerminalDormancyObservation, TerminalBrokerError> {
+        if self.runtime_state != TerminalRuntimeState::Live
+            || !self
+                .runtime
+                .as_ref()
+                .is_some_and(TerminalRuntimeHandles::acknowledges_native_writes)
+            || self.input_quiesced
+            || self.input_sender_paused
+            || self.external_input_blocked()
+            || self.has_unverified_write
+            || self.input_sequence != 0
+            || !self.presentations.is_empty()
+            || self.draft_presence.generation.load(Ordering::Acquire) != self.runtime_generation
+            || !self
+                .draft_presence
+                .claims
+                .lock()
+                .is_ok_and(|claims| claims.is_empty())
+            || self.owner_presentation_id.is_some()
+            || self.pending_activation.is_some()
+            || self.pending_owner_resync.is_some()
+        {
+            return Err(TerminalBrokerError::InvalidRequest(
+                "terminal_not_verified_idle",
+            ));
+        }
+        Ok(TerminalDormancyObservation {
+            runtime_generation: self.runtime_generation,
+            stream_sequence: self.stream_sequence,
+            interaction_sequence: self.interaction_sequence,
+            lease_epoch: self.lease_epoch,
+        })
+    }
+
+    fn register_draft_presence(
+        &mut self,
+        runtime_generation: u64,
+        presentation: DraftPresentation,
+    ) -> Result<(), TerminalBrokerError> {
+        self.ensure_generation(runtime_generation)?;
+        if self.runtime_state != TerminalRuntimeState::Live || self.input_quiesced {
+            return Err(TerminalBrokerError::RuntimeUnavailable);
+        }
+        let inserted = match &presentation {
+            DraftPresentation::Desktop(_) => {
+                self.insert_draft_claim(runtime_generation, presentation)?
+            }
+            DraftPresentation::Remote { device_id, id } => {
+                const UNAVAILABLE: TerminalBrokerError =
+                    TerminalBrokerError::InvalidRequest("draft_presence_unavailable");
+                wardian_core::agent_lifecycle_intent::with_registered_remote_draft(
+                    &self.session_id,
+                    device_id,
+                    &id.to_string(),
+                    runtime_generation,
+                    || self.insert_draft_claim(runtime_generation, presentation.clone()),
+                )
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAVAILABLE)??
+            }
+        };
+        if inserted {
+            self.interaction_sequence = self.interaction_sequence.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn insert_draft_claim(
+        &self,
+        runtime_generation: u64,
+        presentation: DraftPresentation,
+    ) -> Result<bool, TerminalBrokerError> {
+        let mut claims = self
+            .draft_presence
+            .claims
+            .lock()
+            .map_err(|_| TerminalBrokerError::InvalidRequest("draft_presence_unavailable"))?;
+        if self.draft_presence.generation.load(Ordering::Acquire) != self.runtime_generation {
+            return Err(TerminalBrokerError::RuntimeUnavailable);
+        }
+        let key = (runtime_generation, presentation);
+        if claims.len() >= MAX_DRAFT_PRESENTATIONS && !claims.contains(&key) {
+            return Err(TerminalBrokerError::InvalidRequest(
+                "draft_presentation_limit",
+            ));
+        }
+        Ok(claims.insert(key))
+    }
+
     fn pause(
         &mut self,
         session_id: &str,
@@ -3470,6 +3842,7 @@ impl TerminalSessionActor {
         self.ensure_session(session_id)?;
         self.ensure_generation(runtime_generation)?;
         if self.runtime_state == TerminalRuntimeState::Live {
+            self.native_input_seal.retire();
             self.runtime_state = TerminalRuntimeState::Paused;
             self.runtime.take();
             self.pending_owner_resync = None;

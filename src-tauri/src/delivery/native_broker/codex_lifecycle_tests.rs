@@ -19,7 +19,11 @@ fn queued_publication_reuses_the_revision_while_stop_waits() {
         .unwrap();
     let request = broker
         .codex_creations
-        .register(&spec.target_agent_id, spec.generation)
+        .register(
+            &spec.target_agent_id,
+            spec.generation,
+            CodexCreationKind::RegisteredDispatch,
+        )
         .unwrap();
     assert!(Arc::ptr_eq(&start.request.revision, &request.revision));
     let queued = QueuedCodexStart {
@@ -95,6 +99,7 @@ async fn queued_publication_refusal_survives_a_retryable_job_join_failure() {
 #[tokio::test]
 async fn queued_start_reports_cancellation_when_pause_holds_admission_before_signal() {
     let fixture = LeaseFixture::new().await;
+    wardian_core::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
     let state = crate::state::AppState::new();
     let broker = state.native_delivery.clone();
     let mut spec = spec(7);
@@ -102,7 +107,10 @@ async fn queued_start_reports_cancellation_when_pause_holds_admission_before_sig
     let acquisition = fixture.acquire();
     let registered = RegisteredProcessStart::prepare(
         &state,
-        Arc::new(StdMutex::new(spec.config.clone())),
+        crate::delivery::registered_process::RegisteredStartTarget::capture(
+            &spec.target_agent_id,
+            Arc::new(StdMutex::new(spec.config.clone())),
+        ),
         &spec.config,
         &acquisition,
         "paused-standalone".into(),
@@ -176,6 +184,7 @@ impl NativeDeliveryBroker {
                 provider: "codex".into(),
                 capabilities: NativeTransportCapabilities::degraded("codex", "codex_app_server_ws"),
                 tx,
+                registered_dispatch: owner.is_registered_dispatch(),
                 shared_codex: Some(owner),
                 codex_tui_runtime_generation: None,
                 stopped: None,
@@ -209,19 +218,30 @@ async fn captured_stop_rejects_new_preparations_until_its_owner_gate_is_released
     let broker = Arc::new(NativeDeliveryBroker::new());
     let captured = broker.capture_codex_stop("agent", Some(7)).await.unwrap();
     assert!(matches!(
-        broker.codex_creations.register("agent", 8),
+        broker
+            .codex_creations
+            .register("agent", 8, CodexCreationKind::Attached),
         Err(CodexCreationRejection::Stopping)
     ));
-    assert!(broker.codex_creations.register("other", 8).is_ok());
+    assert!(broker
+        .codex_creations
+        .register("other", 8, CodexCreationKind::Attached)
+        .is_ok());
     drop(captured);
-    assert!(broker.codex_creations.register("agent", 8).is_ok());
+    assert!(broker
+        .codex_creations
+        .register("agent", 8, CodexCreationKind::Attached)
+        .is_ok());
 }
 
 #[tokio::test]
 async fn cancelling_capture_while_waiting_for_gate_releases_stop_admission() {
     let broker = Arc::new(NativeDeliveryBroker::new());
     let gate = broker.owner_gate("agent").await.lock_owned().await;
-    let old_request = broker.codex_creations.register("agent", 7).unwrap();
+    let old_request = broker
+        .codex_creations
+        .register("agent", 7, CodexCreationKind::Attached)
+        .unwrap();
     let capture = {
         let broker = broker.clone();
         tokio::spawn(async move { broker.capture_codex_stop("agent", Some(7)).await })
@@ -240,10 +260,16 @@ async fn cancelling_capture_while_waiting_for_gate_releases_stop_admission() {
     .await
     .unwrap();
     assert!(old_request.is_cancelled());
-    assert!(broker.codex_creations.register("agent", 8).is_err());
+    assert!(broker
+        .codex_creations
+        .register("agent", 8, CodexCreationKind::Attached)
+        .is_err());
     capture.abort();
     assert!(matches!(capture.await, Err(error) if error.is_cancelled()));
-    assert!(broker.codex_creations.register("agent", 8).is_ok());
+    assert!(broker
+        .codex_creations
+        .register("agent", 8, CodexCreationKind::Attached)
+        .is_ok());
     drop(gate);
 }
 
@@ -422,6 +448,107 @@ impl Drop for LeaseFixture {
 }
 
 #[tokio::test]
+async fn pause_records_vacancy_with_a_registered_codex_starting_slot() {
+    use crate::delivery::registered_process::{RegisteredProcessStart, RegisteredStartTarget};
+    use wardian_core::agent_lifecycle_intent::{
+        record_agent_pause_with_vacant_roster, PauseTarget,
+    };
+
+    let home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+    let state = crate::state::AppState::new();
+    let broker = state.native_delivery.clone();
+    let mut spec = spec(7);
+    spec.workspace = home.path().to_owned();
+    spec.config.folder = home.path().to_string_lossy().into_owned();
+    let now = chrono::Utc::now();
+    let lease = ConversationLease {
+        agent_id: "agent".into(),
+        provider: "codex".into(),
+        resume_session: String::new(),
+        owner_kind: "message_delivery".into(),
+        owner_id: "fixture-owner".into(),
+        acquisition_id: "fixture-acquisition".into(),
+        owner_node_id: None,
+        mode: "background_fresh".into(),
+        started_at: now.to_rfc3339(),
+        heartbeat_at: now.to_rfc3339(),
+        expires_at: (now + chrono::Duration::minutes(1)).to_rfc3339(),
+    };
+    acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
+    let identity = Arc::new(std::sync::Mutex::new(spec.config.clone()));
+    let start = RegisteredProcessStart::prepare(
+        &state,
+        RegisteredStartTarget::capture("agent", identity),
+        &spec.config,
+        &lease.owner(),
+        "prepared-codex-fixture".into(),
+        &lease.owner_id,
+    )
+    .await
+    .unwrap();
+    let local = broker
+        .register_queued_codex_delivery(&spec.target_agent_id, spec.generation, &lease.owner())
+        .unwrap();
+    let queued = QueuedCodexStart {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        delivery_id: None,
+        local,
+    };
+    let parked = Arc::new(CodexCreationTestBarrier::default());
+    broker
+        .codex_creation_test
+        .after_starting_slot
+        .lock()
+        .unwrap()
+        .insert(7, parked.clone());
+    broker
+        .codex_creation_test
+        .reject_start
+        .store(true, Ordering::Release);
+    let creation = {
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            broker
+                .create_shared_codex_with_context(
+                    spec,
+                    None,
+                    None,
+                    ColdOwnerAdmission::Registered {
+                        queued,
+                        registered: Box::new(start),
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(4), parked.reached.notified())
+        .await
+        .unwrap();
+    let guard = state.lock_agent_lifecycle("agent").await;
+    assert!(broker.has_agent_owner("agent").await.unwrap());
+    assert!(broker.sessions.lock().await["agent"].shared_codex.is_none());
+    assert!(!broker
+        .has_owner_outside_registered_dispatch("agent")
+        .await
+        .unwrap());
+    let pause = record_agent_pause_with_vacant_roster(
+        "agent",
+        None,
+        PauseTarget {
+            host_incarnation: crate::commands::agent::host_incarnation(),
+            runtime_generation: None,
+        },
+    )
+    .unwrap();
+    assert!(pause.pause_stop_confirmed);
+    drop(guard);
+    parked.release.notify_one();
+    let error = creation.await.unwrap().unwrap_err();
+    assert!(!error.provider_boundary_crossed);
+    assert!(!broker.has_agent_owner("agent").await.unwrap());
+}
+
+#[tokio::test]
 async fn background_run_requires_existing_exact_owner_and_still_cleans_up() {
     let fixture = LeaseFixture::new().await;
     let lease = fixture.acquire();
@@ -430,7 +557,10 @@ async fn background_run_requires_existing_exact_owner_and_still_cleans_up() {
         .codex_creation_test
         .reject_start
         .store(true, Ordering::Release);
-    let pending = broker.codex_creations.register("agent", 7).unwrap();
+    let pending = broker
+        .codex_creations
+        .register("agent", 7, CodexCreationKind::Attached)
+        .unwrap();
     let error = broker
         .run_codex_background(
             spec(7),
@@ -460,6 +590,7 @@ async fn background_run_requires_existing_exact_owner_and_still_cleans_up() {
             capabilities: NativeTransportCapabilities::degraded("codex", "codex_app_server_ws"),
             tx,
             shared_codex: None,
+            registered_dispatch: false,
             codex_tui_runtime_generation: None,
             stopped: None,
         },

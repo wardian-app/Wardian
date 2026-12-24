@@ -155,6 +155,7 @@ pub async fn remote_agent_roster(state: &AppState) -> Vec<RemoteAgentSummary> {
 fn remote_agent_summary(config: AgentConfig, status: String) -> RemoteAgentSummary {
     RemoteAgentSummary {
         observed_model: None,
+        draft_presence: config.provider == "codex",
         session_id: config.session_id,
         session_name: config.session_name,
         agent_class: config.agent_class,

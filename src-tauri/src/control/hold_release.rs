@@ -4,7 +4,9 @@ use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use tauri::{AppHandle, Manager};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager};
+use wardian_core::agent_lifecycle_intent::{load_agent_lifecycle_intent, load_verified_pause_hold};
 use wardian_core::control::{
     AgentReleaseHoldResponse, ControlRequest, MessageOrigin, CONTROL_SCHEMA,
 };
@@ -45,7 +47,7 @@ pub(super) async fn dispatch(
     let agent_id = resolve_target_uuid(app, &target)
         .await
         .ok_or_else(|| ControlError::not_found(format!("agent not found: {target}")))?;
-    let result = release_for_state(
+    let mut result = release_for_state(
         &app.state::<AppState>(),
         &agent_id,
         acquisition_id,
@@ -55,7 +57,49 @@ pub(super) async fn dispatch(
         operator_os_identity,
     )
     .await?;
+    let state = app.state::<AppState>();
+    let _lifecycle = state.lock_agent_lifecycle(&agent_id).await;
+    if let Some(status) = reconcile_release_projection(&state, &mut result).await {
+        crate::manager::publish_agent_status(app, &agent_id, &status);
+        let _ = app.emit("agents-updated", ());
+    }
     ok_json(&result)
+}
+
+/// The release is already committed. Keep its receipt even if projection fails,
+/// and reconcile only when this acquisition still owns the current revision.
+async fn reconcile_release_projection(
+    state: &AppState,
+    released: &mut AgentReleaseHoldResponse,
+) -> Option<Arc<Mutex<String>>> {
+    let agent_id = &released.agent_id;
+    let projection = async {
+        let pause = load_agent_lifecycle_intent(agent_id).map_err(|error| error.to_string())?;
+        let Some(record) = pause.filter(|record| record.pause_stop_confirmed) else {
+            return Ok(None);
+        };
+        let bound = load_verified_pause_hold(agent_id, record.revision)
+            .map_err(|error| error.to_string())?;
+        if bound.as_deref() != Some(released.acquisition_id.as_str()) {
+            return Ok(None);
+        }
+        crate::commands::agent::project_confirmed_pause(state, agent_id, record)
+            .await
+            .map(Some)
+    };
+    match projection.await {
+        Ok(status) => {
+            released.pause_projection_pending = false;
+            status
+        }
+        Err(error) => {
+            released.pause_projection_pending = true;
+            crate::manager::log_debug(&format!(
+                "[WARDIAN] Released hold projection deferred: {error}"
+            ));
+            None
+        }
+    }
 }
 
 /// Keep lifecycle exclusion inside the blocking owner: cancelling an IPC waiter
@@ -164,7 +208,12 @@ fn release_for_config(
                 release_outcome: "authorization_only".into(),
                 hold: exact.clone(),
             },
+        )?;
+        wardian_core::agent_lifecycle_intent::confirm_agent_pause_from_verified_hold(
+            &exact.agent_id,
+            &exact.acquisition_id,
         )
+        .map_err(|error| error.to_string())
     })?;
     Ok(AgentReleaseHoldResponse {
         schema: CONTROL_SCHEMA,
@@ -174,6 +223,7 @@ fn release_for_config(
         resume_session: hold.resume_session.clone(),
         acquisition_id: acquisition_id.to_string(),
         authorization_id,
+        pause_projection_pending: false,
     })
 }
 

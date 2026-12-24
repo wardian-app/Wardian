@@ -3,6 +3,11 @@ use crate::state::AppState;
 use wardian_core::control::{ProviderInputReadiness, ProviderReadyEvidence};
 use wardian_core::models::AgentTelemetry;
 
+/// Provider sampling cannot resolve an operator or runtime-policy hold.
+pub(super) fn is_lifecycle_status(status: &str) -> bool {
+    matches!(status, "Paused" | "Stop unconfirmed" | "Dormant")
+}
+
 pub(super) fn set_snapshot_status(snap: &AgentSnapshot, next_status: &str) {
     if snap.provider == "codex"
         && matches!(
@@ -20,7 +25,8 @@ pub(super) fn set_snapshot_status(snap: &AgentSnapshot, next_status: &str) {
         return;
     };
     let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    if observation.current_status == next_status {
+    if observation.current_status == next_status || is_lifecycle_status(&observation.current_status)
+    {
         return;
     }
     let previous_status = observation.current_status.clone();

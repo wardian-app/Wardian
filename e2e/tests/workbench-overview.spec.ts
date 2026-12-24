@@ -61,6 +61,7 @@ async function bootOverview(
     document: WorkbenchDocumentV1;
     agents: WorkbenchAgentFixture[];
     viewport: { width: number; height: number };
+    responses?: Record<string, unknown>;
   },
 ): Promise<WorkbenchIpcMockController> {
   await page.setViewportSize(options.viewport);
@@ -75,8 +76,10 @@ async function bootOverview(
   const controller = await installWorkbenchIpcMock(page, {
     load_result: primaryLoad(options.document),
     agents: options.agents,
+    responses: options.responses,
   });
   await page.goto("/");
+  await expect(page.getByTestId("app-shell")).toBeVisible({ timeout: 30_000 });
   await expect(surfaceTab(page, "agents-overview")).toHaveAttribute("aria-selected", "true");
   await expect(surfacePanel(page, "agents-overview")).toBeVisible();
   return controller;
@@ -187,6 +190,34 @@ test("restores persisted Single independently of roster targets and falls back w
   await expect(overviewMode(page)).toHaveAttribute("data-overview-mode", "single");
   await expect(page.locator("#agent-card-agent-alpha")).toBeVisible();
   await expect(visibleAgentCards(page)).toHaveCount(1);
+});
+
+test("saves an idle-sleep preference while automatic sleep is inactive", async ({ page }) => {
+  await bootOverview(page, {
+    document: overviewDocument("single", ALPHA_AGENT.session_id),
+    agents: [{ ...ALPHA_AGENT, provider: "codex", session_name: "Synthetic Coder" }],
+    viewport: { width: 1920, height: 1080 },
+    responses: {
+      list_provider_readiness: [{ provider: "codex", display_name: "Codex", available: true, executable: "codex", reason: null }],
+      list_provider_model_catalog: { provider: "codex", models: [], refresh_error: null },
+      load_agent_chat_page: {
+        session_id: ALPHA_AGENT.session_id, conversation_id: "synthetic-session",
+        generation: "generation", source_epoch: null, revision: "revision", events: [],
+        next_before: null, unchanged: false, reset: false, progress: "ready", aliases: [],
+        removed_ids: [], detail: null, bytes_read: 0, records_decoded: 0,
+      },
+    },
+  });
+  await page.getByLabel("Agent Synthetic Coder", { exact: true }).click({ modifiers: ["Control"] });
+  await page.getByTestId("sidebar-tab-agent-config").click();
+  const idlePolicy = page.getByLabel("Sleep after verified idle");
+  await expect(idlePolicy).toHaveValue("0");
+  await expect(idlePolicy).toHaveAccessibleDescription(/Automatic sleep is currently inactive/);
+  await idlePolicy.selectOption("300");
+  await expect(idlePolicy).toHaveValue("300");
+  if (process.env.WARDIAN_DORMANCY_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WARDIAN_DORMANCY_SCREENSHOT, animations: "disabled" });
+  }
 });
 
 test("keeps later Grid row gutters aligned after scrolling", async ({ page }) => {

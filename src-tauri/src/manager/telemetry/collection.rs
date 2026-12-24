@@ -667,7 +667,7 @@ pub(super) async fn collect_agent_metrics_with_sampler(
                     &lease_now,
                 )
                 .is_some();
-            let current_status = if is_offline && active_execution_conflict {
+            let current_status = if is_offline && active_execution_conflict && !super::status::is_lifecycle_status(&observed_status) {
                 "Headless".to_string()
             } else {
                 observed_status

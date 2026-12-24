@@ -190,6 +190,9 @@ fn preserve_pi_session_identity_for_settings(current: &AgentConfig, config: &mut
 }
 
 fn normalize_complete_config_settings(config: &mut AgentConfig) -> Result<(), String> {
+    if config.dormancy_idle_seconds == Some(0) {
+        return Err("Automatic dormancy needs a positive idle duration".into());
+    }
     config.model = normalize_complete_setting(config.model.take(), "model")?;
     let effort = normalize_complete_setting(
         agent_reasoning_effort(config).map(str::to_owned),
@@ -740,6 +743,7 @@ fn launch_only_config_changed(current: &AgentConfig, desired: &AgentConfig) -> b
         if let Some(object) = value.as_object_mut() {
             object.remove("session_name");
             object.remove("description");
+            object.remove("dormancy_idle_seconds");
             object.remove("model");
             if let Some(provider_config) = object
                 .get_mut("provider_config")

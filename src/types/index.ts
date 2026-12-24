@@ -371,6 +371,7 @@ export interface AgentConfig {
     output_format?: "text" | "json" | "stream-json";
     custom_args?: string;
     session_persistence?: "default" | "fresh" | "resume";
+    dormancy_idle_seconds?: number | null;
     conversation_logging?: "default" | "enabled" | "disabled";
 
     // Claude-specific fields

@@ -255,6 +255,27 @@ export const remoteClient = {
     );
     return result.snapshot;
   },
+  updateDraftPresence(sessionId: string, presentationId: string, releaseGeneration?: number) {
+    return remoteJson<{ runtime_generation: number }>(
+      `/remote/api/agents/${encodeURIComponent(sessionId)}/draft-presence`,
+      {
+        method: "POST",
+        body: JSON.stringify({ presentation_id: presentationId, release_generation: releaseGeneration }),
+      },
+    );
+  },
+  findDraftPresence(sessionId: string, presentationId: string) {
+    return remoteJson<{ runtime_generation: number | null }>(
+      `/remote/api/agents/${encodeURIComponent(sessionId)}/draft-presence`,
+      { method: "POST", body: JSON.stringify({ presentation_id: presentationId, lookup: true }) },
+    );
+  },
+  discardDraftPresenceAttempt(sessionId: string, presentationId: string) {
+    return remoteJson<{ runtime_generation: number | null }>(
+      `/remote/api/agents/${encodeURIComponent(sessionId)}/draft-presence`,
+      { method: "POST", body: JSON.stringify({ presentation_id: presentationId, discard_attempt: true }) },
+    );
+  },
   async sendPrompt(target: string, prompt: string, inputMode: RemoteAgentInputMode = "message", inboxItemId?: string,
     options?: Pick<RemoteAgentActionRequest, "attachment_ids" | "submission_id" | "chat_composer">) {
     const request: RemoteAgentActionRequest =

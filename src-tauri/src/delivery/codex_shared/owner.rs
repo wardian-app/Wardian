@@ -500,6 +500,49 @@ pub struct CodexSharedOwner {
     job: Mutex<Option<crate::utils::process::RuntimeProcessJob>>,
 }
 
+impl CodexSharedOwner {
+    #[cfg(all(test, windows))]
+    pub(crate) fn is_registered_dispatch(&self) -> bool {
+        self.client.registered_writer.get().is_some()
+    }
+
+    /// Positive evidence that this exact private owner has a saved thread and
+    /// can be joined using the existing stop proof on this platform.
+    pub(crate) async fn has_restorable_dormancy_thread(&self, session_id: &str) -> bool {
+        #[cfg(windows)]
+        {
+            let contained = self.job.try_lock().is_ok_and(|job| {
+                job.as_ref()
+                    .is_some_and(crate::utils::process::RuntimeProcessJob::contained_from_launch)
+            });
+            if !contained
+                || self
+                    .verified_thread
+                    .lock()
+                    .ok()
+                    .as_deref()
+                    .and_then(Option::as_deref)
+                    != Some(session_id)
+            {
+                return false;
+            }
+            let codex_home = self.attachment.codex_home.clone();
+            let session_id = session_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::manager::codex::codex_session_file_path_in(&codex_home, &session_id)
+                    .is_some()
+            })
+            .await
+            .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = session_id;
+            false
+        }
+    }
+}
+
 impl std::fmt::Debug for CodexSharedOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CodexSharedOwner")
@@ -760,10 +803,14 @@ impl CodexSharedOwner {
                 return Err(error);
             }
         };
-        if let Some(registered) = &registered {
-            if let Err(error) = registered.begin_effect() {
+        if let Some(gate) = &registered_gate {
+            if let Err(error) = gate.begin_effect() {
                 restore_launch_overlay(&mut launch_config)?;
-                return Err(CodexSharedError::uncertain(error.to_string()));
+                return Err(if error.failed_before_submit() {
+                    CodexSharedError::unsupported(error.to_string())
+                } else {
+                    CodexSharedError::uncertain(error.to_string())
+                });
             }
         }
         let child_spawn_at = std::time::Instant::now();
@@ -910,6 +957,9 @@ impl CodexSharedOwner {
             ).await?;
             timings.proxy_connect = proxy_connect_at.elapsed();
             connected = Some(client.clone());
+            if let Some(registered) = &registered {
+                client.bind_registered_writer(&registered.ownership)?;
+            }
             let initialization_deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
             let initialize = async {
                 let initialize_at = std::time::Instant::now();

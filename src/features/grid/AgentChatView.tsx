@@ -8,6 +8,7 @@ import type { Dispatch, DragEvent, KeyboardEvent, SetStateAction } from "react";
 import type { AgentChatEvent, AgentConfig, AgentModelSelectionUpdateResult, AgentTelemetry } from "../../types";
 import { ModelReadout } from "../../components/ModelReadout";
 import { observedModelDetails, observedModelFor } from "../../utils/observedModel";
+import { lifecycleHoldMessage } from "../../utils/statusUtils";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { reasoningEffortForConfig } from "../agents/configUtils";
 import { ProviderModelSelector, type ModelSelection } from "../agents/ProviderModelSelector";
@@ -28,6 +29,8 @@ import { chatEventDisplayKey } from "../chat/chatEventIdentity";
 import { ChatScrollBoundary, type useChatScrollPositions } from "../chat/ChatScrollBoundary";
 import { captureChatScrollAnchor, isNearTranscriptBottom, type ChatScrollAnchor } from "../chat/chatScrollAnchor";
 import { useChatReadingPresentation } from "../chat/useChatReadingPresentation";
+import { useDesktopDraftPresence } from "../chat/useDraftPresence";
+import { ClosedDraftAction } from "../chat/ClosedDraftAction";
 import { matchingSlashCommands } from "../chat/slashCommands";
 import {
   isProcessingAgentStatus,
@@ -133,11 +136,19 @@ export function AgentChatView({
   const setActiveDraft = onDraftChange ?? setInternalDraft;
   const draftRevision = useRef(0);
   const activeStatus = status ?? telemetry?.current_status ?? null;
+  const draftPresence = useDesktopDraftPresence(
+    sessionId,
+    telemetry?.runtime_generation,
+    presentationVisible && !readOnly,
+    activeDraft.length > 0 || attachments.length > 0 || isSubmitting,
+    (agent?.provider ?? provider) === "codex" && !agent?.is_off,
+  );
+  const disabledReason = lifecycleHoldMessage(activeStatus) ?? (readOnly ? "Read only" : draftPresence.reason);
   const followUp = useChatFollowUp<{
     text: string; files: ChatAttachment[]; revision: number; scope: ReturnType<typeof chat.submissionScope>;
   }>(
     { session_id: sessionId, conversation_id: page?.conversation_id, source_epoch: page?.source_epoch },
-    activeStatus, readOnly || isSubmitting || isInterrupting,
+    activeStatus, disabledReason !== null || isSubmitting || isInterrupting,
     (item) => {
       if (chat.isCurrentScope(item.scope)) void submitPrompt(item.text, true, item.files, item.revision);
     },
@@ -222,7 +233,6 @@ export function AgentChatView({
 
   const hasActionRequired = mergedEvents.some((event) => event.status === "action_required");
   const liveApprovalId = useMemo(() => liveApprovalEventId(sortTranscriptEvents(mergedEvents)), [mergedEvents]);
-  const disabledReason = readOnly ? "Read only" : null;
   const openChangedFile = useMemo(() => {
     const workspace = workspacePath?.trim();
     if (!workbenchNavigation || !workspace) return undefined;
@@ -496,6 +506,7 @@ export function AgentChatView({
         ) : null}
       </div>
       </ChatScrollBoundary>
+      {!readOnly ? <ClosedDraftAction presence={draftPresence} /> : null}
       <ChatComposer
         agent={agent}
         observed={agent && telemetry?.session_id ? observedModelFor(

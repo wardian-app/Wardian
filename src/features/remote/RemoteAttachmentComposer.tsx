@@ -1,7 +1,9 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { File, Plus, Send, X } from "lucide-react";
 import type { RemoteAgentSummary } from "../../types";
 import { QueuedPrompt, selectComposerText, useChatFollowUp } from "../chat/useChatFollowUp";
+import { useDraftPresence } from "../chat/useDraftPresence";
+import { ClosedDraftAction } from "../chat/ClosedDraftAction";
 import { remoteClient, RemoteRequestError } from "./remoteClient";
 import { REMOTE_ATTACHMENT_ACCEPT, useRemoteAttachments } from "./useRemoteAttachments";
 
@@ -16,7 +18,7 @@ interface FrozenSubmission {
   attachment_ids: string[];
 }
 
-export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAccepted, activation, conversationId, sourceEpoch, inactive, parked, canSubmit, onDraftChange, automaticDeliveryBlocked, submissionLocked }: {
+export function RemoteAttachmentComposer({ agent, disabledReason: lifecycleReason, sendText, onAccepted, activation, conversationId, sourceEpoch, inactive, parked, canSubmit, onDraftChange, automaticDeliveryBlocked, submissionLocked }: {
   activation?: number;
   conversationId?: string | null;
   sourceEpoch?: string | null;
@@ -44,7 +46,20 @@ export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAc
   const textarea = useRef<HTMLTextAreaElement>(null);
   const revision = useRef(0);
   const [pending, setPending] = useState<FrozenSubmission | null>(null);
+  const attachDraft = useCallback(async (presentationId: string) => {
+    const claim = await remoteClient.updateDraftPresence(agent.session_id, presentationId);
+    return claim.runtime_generation;
+  }, [agent.session_id]);
+  const releaseDraft = useCallback((presentationId: string, generation: number) =>
+    remoteClient.updateDraftPresence(agent.session_id, presentationId, generation), [agent.session_id]);
+  const lookupDraft = useCallback(async (presentationId: string) =>
+    (await remoteClient.findDraftPresence(agent.session_id, presentationId)).runtime_generation, [agent.session_id]);
+  const discardAttempt = useCallback((presentationId: string) =>
+    remoteClient.discardDraftPresenceAttempt(agent.session_id, presentationId), [agent.session_id]);
   const dirty = prompt.length > 0 || attachments.chips.length > 0 || busy || uncertain !== null;
+  const needsDraftPresence = agent.draft_presence && ((!inactive && !lifecycleReason) || dirty);
+  const draftPresence = useDraftPresence(agent.session_id, "remote", needsDraftPresence ? agent.session_id : null, dirty, attachDraft, releaseDraft, { lookup: lookupDraft, discardAttempt });
+  const disabledReason = lifecycleReason ?? draftPresence.reason;
   useLayoutEffect(() => { onDraftChange?.(dirty); }, [dirty, onDraftChange]);
   const followUp = useChatFollowUp<FrozenSubmission>(
     { session_id: agent.session_id, activation, conversation_id: conversationId, source_epoch: sourceEpoch },
@@ -167,6 +182,7 @@ export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAc
           <button type="button" className={control} aria-label={`Remove ${chip.file.name}`} disabled={reserved?.attachment_ids.includes(chip.id)} onClick={() => attachments.remove(chip.id)}><X className="h-4 w-4" /></button>
         </div>)}
       </div>}
+      <ClosedDraftAction presence={draftPresence} />
       <div className="flex items-end gap-1">
         <div className="relative">
           <button type="button" aria-label="Attach file" aria-expanded={menu} disabled={Boolean(disabledReason || uncertain)} className={`${composerControl} text-muted hover:bg-wardian-card-bg-muted disabled:opacity-50`} onClick={() => setMenu(!menu)}><Plus aria-hidden="true" className="h-5 w-5" /></button>

@@ -35,6 +35,7 @@ function ConfigureAgentForm({ agent, agentClasses, telemetry, onSaved }: Omit<Pr
   const [copiedLog, setCopiedLog] = useState(false);
   const [providerReadiness, setProviderReadiness] = useState<ProviderReadiness[] | null>(null);
   const [providerNote, setProviderNote] = useState<string | null>(null);
+  const [dormancyReport, setDormancyReport] = useState<string | null>(null);
   const openLibraryAt = useLibraryStore((s) => s.openLibraryAt);
 
   useEffect(() => {
@@ -52,6 +53,20 @@ function ConfigureAgentForm({ agent, agentClasses, telemetry, onSaved }: Omit<Pr
       cancelled = true;
     };
   }, []);
+
+  const runtimeStatus = telemetry[agentId]?.current_status;
+  useEffect(() => {
+    if (!saved.dormancy_idle_seconds) {
+      setDormancyReport(null);
+      return;
+    }
+    let cancelled = false;
+    invoke<string>("agent_dormancy_report", { sessionId: agentId }).then(
+      (report) => { if (!cancelled) setDormancyReport(report); },
+      () => { if (!cancelled) setDormancyReport("Sleep eligibility is unavailable."); },
+    );
+    return () => { cancelled = true; };
+  }, [agentId, saved.dormancy_idle_seconds, runtimeStatus]);
 
   const providerOptions = useMemo(
     () => (providerReadiness ? buildProviderOptions(providerReadiness) : buildUngatedProviderOptions()),
@@ -217,6 +232,33 @@ function ConfigureAgentForm({ agent, agentClasses, telemetry, onSaved }: Omit<Pr
               setEdits(prev => ({ ...prev, model: selection.model, provider_config }));
             }}
           />
+          <div>
+            <label className="block text-[10px] font-bold text-muted-neutral mb-1" htmlFor="configure-agent-idle-sleep">
+              Sleep after verified idle
+            </label>
+            <select
+              className="w-full bg-[var(--color-wardian-input-bg)] border border-wardian-border rounded px-3 py-2 text-sm text-primary"
+              id="configure-agent-idle-sleep"
+              value={config.dormancy_idle_seconds ?? 0}
+              aria-describedby={dormancyReport
+                ? "configure-agent-idle-sleep-availability configure-agent-idle-sleep-report"
+                : "configure-agent-idle-sleep-availability"}
+              onChange={(event) => updateField("dormancy_idle_seconds", Number(event.target.value) || null)}
+            >
+              <option value={0}>Never</option>
+              <option value={300}>5 minutes</option>
+              <option value={900}>15 minutes</option>
+              <option value={1800}>30 minutes</option>
+              <option value={3600}>1 hour</option>
+              {config.dormancy_idle_seconds && ![300, 900, 1800, 3600].includes(config.dormancy_idle_seconds) ? (
+                <option value={config.dormancy_idle_seconds}>{config.dormancy_idle_seconds} seconds</option>
+              ) : null}
+            </select>
+            <p id="configure-agent-idle-sleep-availability" className="mt-1 text-xs text-muted-neutral">
+              Automatic sleep is currently inactive. This setting saves your preference.
+            </p>
+            {dormancyReport ? <p id="configure-agent-idle-sleep-report" className="mt-1 text-xs text-muted-neutral">{dormancyReport}</p> : null}
+          </div>
           <div>
             <div className="flex justify-between items-center mb-1">
               <label className="block text-[10px] font-bold text-muted-neutral">Agent ID</label>

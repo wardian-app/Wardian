@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useState } from "react";
 import type { AgentChatPage, RemoteAgentSummary } from "../../types";
+import { lifecycleHoldMessage } from "../../utils/statusUtils";
 import { RemoteAttachmentComposer } from "./RemoteAttachmentComposer";
 import { useRemoteStore } from "./useRemoteStore";
 
@@ -8,7 +9,6 @@ function chatInputDisabledReason(status: string | null | undefined): string | nu
   if (normalized.includes("action")) return null;
   if (normalized.includes("off")) return "Agent is off";
   if (normalized.includes("headless")) return "Agent is headless";
-  if (normalized.includes("paused")) return "Agent is paused";
   if (normalized.includes("error")) return "Agent is in an error state";
   return null;
 }
@@ -66,7 +66,7 @@ function ScopedComposer({ agent, selected, onDraftChange }: {
     <div hidden={!visible} className="shrink-0">
       <RemoteAttachmentComposer key={draft.incarnation} agent={agent}
         activation={scope?.clearAttempt} conversationId={draft.conversation ?? "unverified"}
-        disabledReason={scope?.denied ? "Chat access is unavailable" : chatInputDisabledReason(agent.status)}
+        disabledReason={scope?.denied ? "Chat access is unavailable" : lifecycleHoldMessage(agent.status) ?? chatInputDisabledReason(agent.status)}
         automaticDeliveryBlocked={!verified}
         submissionLocked={scope?.clearing}
         inactive={!visible || sending} parked={!visible} canSubmit={ownsVisibleChat}

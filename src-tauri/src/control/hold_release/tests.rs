@@ -38,7 +38,10 @@ fn history(home: &Path) -> std::path::PathBuf {
         .join("lifecycle-history.jsonl")
 }
 async fn fixture() -> (TestWardianHome, Arc<AppState>, ConversationLease) {
-    let home = TestWardianHome::new_async().await;
+    fixture_in(TestWardianHome::new_async().await).await
+}
+
+async fn fixture_in(home: TestWardianHome) -> (TestWardianHome, Arc<AppState>, ConversationLease) {
     let state = Arc::new(AppState::new());
     let mut agent = crate::control::tests::test_agent(AGENT, "Legacy", "Coder");
     agent.process_id = None;
@@ -54,6 +57,143 @@ async fn fixture() -> (TestWardianHome, Arc<AppState>, ConversationLease) {
     let hold = hold();
     save_leases(std::slice::from_ref(&hold)).unwrap();
     (home, state, hold)
+}
+
+#[tokio::test]
+async fn attested_release_confirms_only_the_pause_bound_to_its_old_owner() {
+    use wardian_core::agent_lifecycle_intent::{
+        bind_agent_pause_hold, load_agent_lifecycle_intent, record_agent_pause, PauseTarget,
+    };
+
+    let (home, state, hold) = fixture().await;
+    let mut other = hold.clone();
+    other.acquisition_id = "other-acquisition".into();
+    save_leases(&[hold.clone(), other.clone()]).unwrap();
+    let pause = record_agent_pause(
+        AGENT,
+        None,
+        PauseTarget {
+            host_incarnation: [1; 16],
+            runtime_generation: Some(7),
+        },
+    )
+    .unwrap();
+    bind_agent_pause_hold(AGENT, pause.revision, &hold.acquisition_id).unwrap();
+
+    release_for_state(
+        &state,
+        AGENT,
+        other.acquisition_id,
+        true,
+        None,
+        no_candidates,
+        operator,
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_agent_lifecycle_intent(AGENT).unwrap(), Some(pause));
+    assert_eq!(load_leases_checked().unwrap(), vec![hold.clone()]);
+
+    release_for_state(
+        &state,
+        AGENT,
+        hold.acquisition_id,
+        true,
+        None,
+        no_candidates,
+        operator,
+    )
+    .await
+    .unwrap();
+    assert!(load_leases_checked().unwrap().is_empty());
+    wardian_core::db::init_db_at_path(&home.path().join("state.db")).unwrap();
+    let confirmed = load_agent_lifecycle_intent(AGENT).unwrap().unwrap();
+    assert_eq!(confirmed.revision, pause.revision);
+    assert_eq!(confirmed.pause_target, pause.pause_target);
+    assert!(confirmed.pause_stop_confirmed);
+}
+
+#[tokio::test]
+async fn audited_dormant_release_keeps_its_receipt_across_roster_write_failure() {
+    use wardian_core::agent_lifecycle_intent::{
+        advance_agent_lifecycle_intent, record_agent_dormancy, AgentLifecycleIntent,
+        DormancyBinding, PauseTarget,
+    };
+
+    let (home, state, hold) = fixture_in(TestWardianHome::in_memory_async().await).await;
+    state.agent_order.lock().await.push(AGENT.into());
+    {
+        let agents = state.agents.lock().await;
+        *agents[AGENT].current_status.lock().unwrap() = "Stop unconfirmed".into();
+        agents[AGENT].config.lock().unwrap().is_off = false;
+    }
+    let active = advance_agent_lifecycle_intent(AGENT, None, AgentLifecycleIntent::Active).unwrap();
+    let dormant = record_agent_dormancy(
+        AGENT,
+        active.revision,
+        PauseTarget {
+            host_incarnation: [1; 16],
+            runtime_generation: Some(7),
+        },
+        &DormancyBinding {
+            provider: hold.provider.clone(),
+            provider_session_id: hold.resume_session.clone(),
+            settings_fingerprint: "fixture-settings".into(),
+        },
+        &hold.acquisition_id,
+    )
+    .unwrap();
+    let blocked_roster = home.path().join("settings/state.json");
+    std::fs::create_dir_all(&blocked_roster).unwrap();
+
+    let mut released = release_for_state(
+        &state,
+        AGENT,
+        hold.acquisition_id.clone(),
+        true,
+        None,
+        no_candidates,
+        operator,
+    )
+    .await
+    .unwrap();
+    let _lifecycle = state.lock_agent_lifecycle(AGENT).await;
+    assert!(reconcile_release_projection(&state, &mut released)
+        .await
+        .is_none());
+    let response = serde_json::to_value(&released).unwrap();
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["pause_projection_pending"], true);
+    assert_eq!(released.acquisition_id, hold.acquisition_id);
+    assert!(load_leases_checked().unwrap().is_empty());
+    let confirmed = load_agent_lifecycle_intent(AGENT).unwrap().unwrap();
+    assert!(confirmed.pause_stop_confirmed && confirmed.dormant);
+    assert_eq!(confirmed.revision, dormant.revision);
+    assert_eq!(
+        *state.agents.lock().await[AGENT]
+            .current_status
+            .lock()
+            .unwrap(),
+        "Stop unconfirmed"
+    );
+
+    std::fs::remove_dir(blocked_roster).unwrap();
+    // Retry Pause uses this same revision and its already released acquisition.
+    let status = crate::commands::agent::project_confirmed_pause(&state, AGENT, confirmed)
+        .await
+        .unwrap();
+    assert_eq!(*status.lock().unwrap(), "Dormant");
+    assert_eq!(load_agent_lifecycle_intent(AGENT).unwrap(), Some(confirmed));
+    let saved: Vec<AgentConfig> =
+        serde_json::from_slice(&std::fs::read(home.path().join("settings/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].is_off);
+    let audit = std::fs::read_to_string(history(home.path())).unwrap();
+    assert_eq!(audit.lines().count(), 1);
+    let authorization: Authorization = serde_json::from_str(&audit).unwrap();
+    assert_eq!(authorization.authorization_id, released.authorization_id);
+    assert_eq!(authorization.hold, hold);
 }
 
 #[tokio::test]

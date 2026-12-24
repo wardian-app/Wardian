@@ -20,6 +20,8 @@ This page documents the current command surface registered in `src-tauri/src/lib
 - `kill_agent` (internal compatibility alias for forced agent deletion)
 - `pause_agent`
 - `resume_agent`
+- `agent_dormancy_report` reads the current eligibility for policy sleep.
+- `update_chat_draft_presence` registers or cleanly detaches a desktop editor for an exact terminal generation.
 - `clear_agent_session`
 - `rename_agent`
 - `reorder_agents`

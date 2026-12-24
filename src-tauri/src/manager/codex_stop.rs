@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use wardian_core::agent_lifecycle_intent::{confirm_agent_pause_stop, PauseTarget};
 
 #[cfg(test)]
 #[path = "codex_stop/tests.rs"]
@@ -41,6 +42,7 @@ struct Entry {
     status_arc: Arc<Mutex<String>>,
     terminal_complete: std::sync::atomic::AtomicBool,
     prior_hold: Option<wardian_core::conversation_lease::ConversationLeaseOwner>,
+    pause_confirmation: Option<(i64, PauseTarget)>,
     tree_exited: std::sync::atomic::AtomicBool,
     codex_owner: Option<crate::delivery::native_broker::CapturedCodexStop>,
     recovery_owner: Option<RecoveryOwner>,
@@ -109,6 +111,7 @@ fn prepare_with_timeout(
         remove_terminal: false,
         provider: "codex",
         prior_hold: None,
+        pause_confirmation: None,
         codex_owner: None,
         recovery_owner: None,
         executor: tokio::runtime::Handle::try_current().ok(),
@@ -123,6 +126,7 @@ pub(crate) struct StopRegistration {
     remove_terminal: bool,
     provider: &'static str,
     prior_hold: Option<wardian_core::conversation_lease::ConversationLeaseOwner>,
+    pause_confirmation: Option<(i64, PauseTarget)>,
     codex_owner: Option<crate::delivery::native_broker::CapturedCodexStop>,
     recovery_owner: Option<RecoveryOwner>,
     executor: Option<tokio::runtime::Handle>,
@@ -157,6 +161,11 @@ impl StopRegistration {
         hold: Option<wardian_core::conversation_lease::ConversationLeaseOwner>,
     ) -> Self {
         self.prior_hold = hold;
+        self
+    }
+
+    pub(crate) fn with_pause_confirmation(mut self, pause: Option<(i64, PauseTarget)>) -> Self {
+        self.pause_confirmation = pause;
         self
     }
 
@@ -221,6 +230,7 @@ impl StopRegistration {
             provider: self.provider,
             terminal_complete: std::sync::atomic::AtomicBool::new(false),
             prior_hold: self.prior_hold,
+            pause_confirmation: self.pause_confirmation,
             tree_exited: std::sync::atomic::AtomicBool::new(false),
             codex_owner: self.codex_owner,
             recovery_owner: self.recovery_owner,
@@ -278,6 +288,17 @@ impl StopHandle {
             release(&self.0);
         }
         Ok(())
+    }
+
+    /// Observe exact thread-writer closure after the captured stop finished.
+    pub(crate) async fn wait_for_writer_exit(&self) -> Result<bool, String> {
+        self.wait().await?;
+        let receipt = self
+            .0
+            .writer_exit
+            .lock()
+            .map_err(|_| "Codex writer exit receipt lock poisoned")?;
+        Ok(receipt.is_some())
     }
 
     /// Observe a later exit after an uncertain stop, without issuing another
@@ -376,8 +397,29 @@ pub(crate) fn retry_stop(home: &Path, agent_id: &str) -> Result<(), String> {
 /// Online lifecycle recovery uses only an acquisition already bound to retained
 /// runtime handles. An older persisted hold without that binding stays fenced.
 pub(crate) async fn recover_prior_hold(home: &Path, agent_id: &str) -> Result<(), String> {
+    recover_matching_hold(home, agent_id, None).await
+}
+
+/// Retry the retained worker for the exact hold attached to a Pause revision.
+pub(crate) async fn recover_pause_hold(
+    home: &Path,
+    agent_id: &str,
+    acquisition_id: &str,
+) -> Result<(), String> {
+    recover_matching_hold(home, agent_id, Some(acquisition_id)).await
+}
+
+async fn recover_matching_hold(
+    home: &Path,
+    agent_id: &str,
+    acquisition_id: Option<&str>,
+) -> Result<(), String> {
     for entry in entries(&key(home, agent_id)?) {
-        if entry.prior_hold.is_some() {
+        if entry
+            .prior_hold
+            .as_ref()
+            .is_some_and(|hold| acquisition_id.is_none_or(|id| hold.acquisition_id == id))
+        {
             start(&entry, false);
             wait(&entry).await?;
             release(&entry);
@@ -495,7 +537,13 @@ fn start(entry: &Arc<Entry>, allow_captured: bool) {
                         .ok_or("Bound Codex hold is missing; writer receipt retained")?;
                     // The private receipt validates agent/owner-generation/thread and
                     // compares the entire acquisition under both lease locks.
-                    captured_owner.release_hold(receipt, hold)?;
+                    captured_owner.release_hold(receipt, hold, |exact| {
+                        if let Some((revision, target)) = worker.pause_confirmation {
+                            confirm_agent_pause_stop(&exact.agent_id, revision, target)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(())
+                    })?;
                 } else {
                     log_retained_writer_hold();
                 }

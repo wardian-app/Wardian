@@ -2007,7 +2007,7 @@ async fn dispatch_background_task(
         },
         None,
         None,
-        Some(current.config_identity.clone()),
+        Some(current.registered_start_target()),
     )
     .await;
     let (outcome, information_outcome) = match &result {

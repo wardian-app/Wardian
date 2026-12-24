@@ -136,16 +136,11 @@ impl TerminalInputSink for BrokerTerminalInputSink {
                         .await
                 }
             };
-            result.map_err(|error| {
-                if error
-                    == crate::state::terminal_session::TerminalBrokerError::InvalidRequest(
-                        "automation_task_closed",
-                    )
-                {
-                    TerminalInputError::before_write("automation_task_closed")
-                } else {
-                    TerminalInputError::state_unknown(error.to_string())
-                }
+            result.map_err(|error| match error {
+                crate::state::terminal_session::TerminalBrokerError::InvalidRequest(
+                    reason @ ("automation_task_closed" | "runtime_input_sealed"),
+                ) => TerminalInputError::before_write(reason),
+                _ => TerminalInputError::state_unknown(error.to_string()),
             })
         })
     }
@@ -270,6 +265,9 @@ impl<'a> AutomatedTerminalInputSink<'a> {
                         | crate::state::terminal_session::TerminalBrokerError::StaleRuntimeGeneration {
                             ..
                         }
+                        | crate::state::terminal_session::TerminalBrokerError::InvalidRequest(
+                            "runtime_input_sealed"
+                        )
                         | crate::state::terminal_session::TerminalBrokerError::ConversationLeaseConflict
                         | crate::state::terminal_session::TerminalBrokerError::ConversationLeaseAdmission(_)
                 );

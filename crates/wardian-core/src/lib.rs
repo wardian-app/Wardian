@@ -1,3 +1,4 @@
+pub mod agent_lifecycle_intent;
 pub mod agent_messaging;
 pub mod agent_replacement;
 pub mod agent_roster_proof;

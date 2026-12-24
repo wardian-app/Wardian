@@ -7,6 +7,9 @@ export type AgentDisplayStatus =
   | "Action Needed"
   | "Pending..."
   | "Off"
+  | "Paused"
+  | "Dormant"
+  | "Stop unconfirmed"
   | "Headless"
   | "Restoring"
   | "Error";
@@ -32,6 +35,12 @@ export function normalizeAgentStatus(status: string | undefined): AgentDisplaySt
     case "off":
     case "offline":
       return "Off";
+    case "paused":
+      return "Paused";
+    case "dormant":
+      return "Dormant";
+    case "stop_unconfirmed":
+      return "Stop unconfirmed";
     case "headless":
       return "Headless";
     case "restoring":
@@ -55,6 +64,9 @@ export function formatAgentStatusLabel(status: string | undefined): string {
       return "Pending";
     case "Idle":
     case "Off":
+    case "Paused":
+    case "Dormant":
+    case "Stop unconfirmed":
     case "Headless":
     case "Restoring":
     case "Error":
@@ -72,6 +84,7 @@ export function getAgentStatusColorToken(status: string | undefined): string {
     case "Processing...":
       return "var(--color-wardian-processing)";
     case "Action Needed":
+    case "Stop unconfirmed":
       return "var(--color-wardian-warning)";
     case "Headless":
       return "var(--color-wardian-headless)";
@@ -94,6 +107,7 @@ export function getAgentStatusIndicatorClass(status: string | undefined): string
     case "Processing...":
       return "bg-wardian-processing";
     case "Action Needed":
+    case "Stop unconfirmed":
       return "bg-wardian-warning";
     case "Headless":
       return "bg-wardian-headless";
@@ -119,7 +133,8 @@ export function deriveEffectiveStatus(
 ): AgentDisplayStatus {
   let effectiveStatus: AgentDisplayStatus = normalizeAgentStatus(metricsStatus) ?? "Pending...";
 
-  // Backend "Headless" and "Restoring" statuses are authoritative — pass them through unchanged.
+  // The backend owns lifecycle holds. A stale title or off flag cannot resolve one.
+  if (isLifecycleHold(effectiveStatus)) return effectiveStatus;
   if (effectiveStatus === "Headless") return "Headless";
   if (effectiveStatus === "Restoring") return "Restoring";
 
@@ -161,6 +176,24 @@ export function deriveEffectiveStatus(
   return effectiveStatus;
 }
 
+function isLifecycleHold(status: AgentDisplayStatus): boolean {
+  return status === "Paused" || status === "Dormant" || status === "Stop unconfirmed";
+}
+
+/** Keep the composer draft while its runtime is held. */
+export function lifecycleHoldMessage(status: string | null | undefined): string | null {
+  switch (normalizeAgentStatus(status ?? undefined)) {
+    case "Paused":
+      return "Agent is paused";
+    case "Dormant":
+      return "Agent is dormant";
+    case "Stop unconfirmed":
+      return "Previous runtime stop is unconfirmed";
+    default:
+      return null;
+  }
+}
+
 /**
  * Cleans raw thought text: strips emoji prefixes and trailing parentheticals.
  */
@@ -191,6 +224,9 @@ export function deriveCurrentThought(
     currentThought = cleanThought(rawTitle.slice(5).trim());
   }
 
+  if (isLifecycleHold(effectiveStatus)) {
+    return { thought: effectiveStatus, status: effectiveStatus };
+  }
   if (isOff && !isHeadless) {
     return { thought: "Off", status: "Off" };
   }
@@ -408,6 +444,7 @@ export function getAgentStatusTextClass(status: string): string {
     case "Restoring":
       return "text-wardian-processing";
     case "Action Needed":
+    case "Stop unconfirmed":
       return "text-wardian-warning";
     case "Error":
       return "text-wardian-error";
@@ -435,6 +472,9 @@ export function getStatusColorClass(effectiveStatus: string): string {
   }
   if (normalizedStatus === "Off") {
     return "bg-wardian-off shadow-none";
+  }
+  if (normalizedStatus === "Stop unconfirmed") {
+    return "bg-wardian-warning shadow-none";
   }
   if (normalizedStatus === "Restoring") {
     return "bg-wardian-processing shadow-[0_0_8px_var(--color-wardian-processing)] animate-pulse";

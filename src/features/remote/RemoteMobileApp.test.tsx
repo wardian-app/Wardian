@@ -4648,6 +4648,11 @@ Visible second line` : `Message ${i + 1}`,
   });
 
   it("shows lifecycle actions in agent detail while keeping watchlist rows action-free", async () => {
+    const roster = [
+      { session_id: "agent-1", session_name: "Running Coder", status: "Processing..." },
+      { session_id: "agent-2", session_name: "Offline Coder", status: "Off" },
+      { session_id: "agent-3", session_name: "Paused Coder", status: "Paused" },
+    ];
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       if (url === "/remote/api/session") {
         return Promise.resolve(
@@ -4665,26 +4670,10 @@ Visible second line` : `Message ${i + 1}`,
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              agents: [
-                {
-                  session_id: "agent-1",
-                  session_name: "Running Coder",
-                  agent_class: "Coder",
-                  provider: "codex",
-                  workspace: "<absolute-workspace-path>",
-                  status: "Processing...",
-                  latest_text: null,
-                },
-                {
-                  session_id: "agent-2",
-                  session_name: "Offline Coder",
-                  agent_class: "Coder",
-                  provider: "codex",
-                  workspace: "<absolute-workspace-path>",
-                  status: "Off",
-                  latest_text: null,
-                },
-              ],
+              agents: roster.map((agent) => ({
+                ...agent, agent_class: "Coder", provider: "codex",
+                workspace: "<absolute-workspace-path>", latest_text: null,
+              })),
             }),
             { status: 200 },
           ),
@@ -4700,7 +4689,7 @@ Visible second line` : `Message ${i + 1}`,
           }),
         );
       }
-      if (["/remote/api/agents/agent-1/chat", "/remote/api/agents/agent-2/chat"].includes(new URL(url, "http://wardian.test").pathname)) {
+      if (roster.some((agent) => new URL(url, "http://wardian.test").pathname === `/remote/api/agents/${agent.session_id}/chat`)) {
         return Promise.resolve(new Response(JSON.stringify({ ...chatPageFields, events: [] }), { status: 200 }));
       }
       return Promise.resolve(new Response("{}", { status: 404 }));
@@ -4715,6 +4704,7 @@ Visible second line` : `Message ${i + 1}`,
     expect(screen.queryByRole("button", { name: "Start Session" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Clone" })).not.toBeInTheDocument();
     await userEvent.click(runningRow);
+    await vi.dynamicImportSettled();
     expect(await screen.findByTestId("remote-agent-detail")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Clone" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Pause" })).toBeVisible();
@@ -4730,6 +4720,12 @@ Visible second line` : `Message ${i + 1}`,
     expect(screen.queryByRole("button", { name: "Clone" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start Session" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /Back to remote agents/i }));
+    await userEvent.click(screen.getByRole("button", { name: /Open Paused Coder details/i }));
+    expect(await screen.findByRole("button", { name: "Resume" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "New Session" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Start Session" })).not.toBeInTheDocument();
   });
 
   it("does not expose selected-agent clone in the mobile roster", async () => {

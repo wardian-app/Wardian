@@ -1367,6 +1367,24 @@ describe('AgentWatchlist', () => {
     expect(screen.queryByText('Restart Session')).not.toBeInTheDocument();
   });
 
+  it('offers Resume for a confirmed pause and Retry Pause for an unconfirmed stop', () => {
+    const observe = (current_status: string) => seedProjections({
+      telemetry: { ...sampleTelemetry, 'agent-2': { ...sampleTelemetry['agent-2'], current_status } },
+    });
+    observe('Paused');
+    render(<AgentWatchlist {...defaultProps} />);
+    fireEvent.contextMenu(screen.getByText('Beta').closest('.watchlist-row')!);
+
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'New Session' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Start Session' })).not.toBeInTheDocument();
+
+    act(() => observe('Stop unconfirmed'));
+    expect(screen.getByRole('button', { name: 'Retry Pause' })).toBeEnabled();
+    expect(screen.getByTestId('context-start')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'New Session' })).toBeDisabled();
+  });
+
   it('shows last_queried column header when visible in prefs', () => {
     render(
       <AgentWatchlist

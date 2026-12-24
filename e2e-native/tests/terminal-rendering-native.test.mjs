@@ -1,6 +1,7 @@
 // @tier nightly — Runs on the nightly schedule; too slow or too broad for every pull request.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,14 +23,18 @@ import { openWorkbenchSurface } from "../lib/workbench.mjs";
 
 const skipNativeBuild = process.env.WARDIAN_NATIVE_SKIP_BUILD === "1";
 const RUN_ID = `${process.pid}-${Date.now()}`;
-const PROVIDER_SESSION_ID = `e2e-terminal-rendering-${RUN_ID}`;
+const PROVIDER_SESSION_ID = randomUUID();
+const HAS_EXACT_PTY_STOP = process.platform === "win32";
 const SESSION_NAME = `E2E-Terminal-Rendering-${RUN_ID}`;
 const { Terminal: HeadlessTerminal } = xtermHeadless;
 const RENDER_LINES = Array.from(
   { length: 42 },
   (_, index) => `render-${String(index + 1).padStart(2, "0")} | ▐ glyph | ✓ check | cafe | omega Ω`,
 );
-const RAW_FRAME = `\u001b[2J\u001b[H${RENDER_LINES.join("\r\n")}\r\n`;
+const CLAUDE_READY = HAS_EXACT_PTY_STOP
+  ? "Claude Code v2.0.0\r\n❯ Try ask Claude\r\n────────\r\nHaiku 4.5 | workspace\r\n? for shortcuts\r\n"
+  : "";
+const RAW_FRAME = `\u001b[2J\u001b[H${RENDER_LINES.join("\r\n")}\r\n${CLAUDE_READY}`;
 const TERMINAL_HOST_SELECTOR = '[data-testid="agent-terminal-host"]';
 
 async function invokeTauri(driver, command, args = {}) {
@@ -112,10 +117,30 @@ async function writeDebugArtifact(driver, harness, presentationId, name) {
   return filePath;
 }
 
-function createRenderingMockScript() {
-  const scriptPath = path.join(os.tmpdir(), `wardian-rendering-mock-${RUN_ID}.cjs`);
+function createRenderingMockScript(harness) {
+  const shimDirectory = HAS_EXACT_PTY_STOP ? path.join(harness.isolatedHome, "rendering-provider") : null;
+  const scriptPath = shimDirectory
+    ? path.join(shimDirectory, "rendering-fixture.js")
+    : path.join(os.tmpdir(), `wardian-rendering-mock-${RUN_ID}.cjs`);
+  if (shimDirectory) {
+    fs.mkdirSync(shimDirectory, { recursive: true });
+    fs.writeFileSync(path.join(shimDirectory, "package.json"), JSON.stringify({ type: "commonjs" }));
+    // Use Claude's normal Windows launch containment with synthetic output.
+    fs.writeFileSync(
+      path.join(shimDirectory, "claude.cmd"),
+      `@ECHO off\r\nSET "dp0=%~dp0"\r\n"${process.execPath}" "%dp0%\\rendering-fixture.js" %*\r\n`,
+    );
+  }
   const script = `
 "use strict";
+if (process.argv.includes("--version")) {
+  process.stdout.write("2.0.0 (Claude Code)\\n");
+  process.exit(0);
+}
+if (process.argv.includes("--help")) {
+  process.stdout.write("--resume --session-id --model\\n");
+  process.exit(0);
+}
 const init = JSON.stringify({
   type: "init",
   session_id: ${JSON.stringify(PROVIDER_SESSION_ID)},
@@ -136,10 +161,10 @@ process.stdin.resume();
 setInterval(() => {}, 1000);
 `;
   fs.writeFileSync(scriptPath, script, "utf8");
-  return scriptPath;
+  return { scriptPath, shimDirectory };
 }
 
-async function spawnRenderingMockAgent(driver, workspacePath) {
+async function spawnRenderingAgent(driver, workspacePath) {
   return await invokeTauri(driver, "spawn_agent", {
     req: {
       sessionName: SESSION_NAME,
@@ -147,7 +172,7 @@ async function spawnRenderingMockAgent(driver, workspacePath) {
       folder: workspacePath,
       resumeSession: PROVIDER_SESSION_ID,
       isOff: false,
-      configOverride: { provider: "mock" },
+      configOverride: { provider: HAS_EXACT_PTY_STOP ? "claude" : "mock" },
     },
   });
 }
@@ -249,9 +274,15 @@ test("agent terminal rendering matches outside xterm after split UTF-8, resize, 
 
   prepareIsolatedHome(harness);
 
-  const mockScript = createRenderingMockScript();
+  const { scriptPath: mockScript, shimDirectory } = createRenderingMockScript(harness);
   const previousMockScript = process.env.WARDIAN_MOCK_SCRIPT;
+  const previousPath = process.env.PATH;
+  const previousPathExt = process.env.PATHEXT;
   process.env.WARDIAN_MOCK_SCRIPT = mockScript;
+  if (shimDirectory) {
+    process.env.PATH = [shimDirectory, previousPath].filter(Boolean).join(path.delimiter);
+    process.env.PATHEXT = ".CMD;.EXE;.BAT";
+  }
 
   let session;
   try {
@@ -260,6 +291,10 @@ test("agent terminal rendering matches outside xterm after split UTF-8, resize, 
     t.skip(String(error));
     return;
   } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousPathExt === undefined) delete process.env.PATHEXT;
+    else process.env.PATHEXT = previousPathExt;
     if (previousMockScript === undefined) {
       delete process.env.WARDIAN_MOCK_SCRIPT;
     } else {
@@ -276,7 +311,9 @@ test("agent terminal rendering matches outside xterm after split UTF-8, resize, 
   await waitForAppShell(driver, 20000);
   await driver.manage().window().setRect({ width: 1280, height: 900 });
 
-  const agent = await spawnRenderingMockAgent(driver, harness.repoRoot);
+  const workspace = path.join(harness.isolatedHome, "rendering-workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const agent = await spawnRenderingAgent(driver, workspace);
   const sessionId = agent.session_id;
   assert.match(
     sessionId,
@@ -312,13 +349,47 @@ test("agent terminal rendering matches outside xterm after split UTF-8, resize, 
   await assertInsideMatchesOutside(driver, presentationId);
   await writeScreenshot(driver, harness, "scrolled-top");
 
-  await invokeTauri(driver, "pause_agent", { sessionId });
+  if (HAS_EXACT_PTY_STOP) {
+    const leasePath = path.join(harness.isolatedHome, "runtime", "conversation-leases.json");
+    await driver.wait(() => {
+      if (!fs.existsSync(leasePath)) return false;
+      const { leases } = JSON.parse(fs.readFileSync(leasePath, "utf8"));
+      return !leases.some((lease) => lease.agent_id === sessionId
+        && lease.provider === "claude"
+        && lease.owner_kind === "provider_spawn");
+    }, 20000, "synthetic Claude startup did not release the exact provider lease");
+    await invokeTauri(driver, "pause_agent", { sessionId });
+  } else {
+    await assert.rejects(
+      invokeTauri(driver, "pause_agent", { sessionId }),
+      /The earlier runtime stop is still unconfirmed/,
+    );
+  }
+  const pausedMetrics = await invokeTauri(driver, "list_agent_metrics", {});
+  assert.equal(
+    pausedMetrics.find((entry) => entry.session_id === sessionId)?.current_status,
+    HAS_EXACT_PTY_STOP ? "Paused" : "Stop unconfirmed",
+  );
+  await assert.rejects(
+    invokeTauri(driver, "clear_agent_session", { sessionId }),
+    HAS_EXACT_PTY_STOP
+      ? /Resume this agent before creating a new session/
+      : /cannot clear agent .* while its saved conversation is in use .*\(uncertain_previous_provider\)/,
+  );
   const afterPause = await readRenderedText(driver, presentationId);
   assert.ok(
     afterPause.text.includes("▐ glyph"),
     `Expected rendered rows to remain inspectable after pause, got ${JSON.stringify(afterPause)}`,
   );
   await writeScreenshot(driver, harness, "paused");
+
+  if (!HAS_EXACT_PTY_STOP) {
+    await assert.rejects(
+      invokeTauri(driver, "resume_agent", { sessionId }),
+      /cannot resume agent .* while its saved conversation is in use .*\(uncertain_previous_provider\)/,
+    );
+    return;
+  }
 
   await invokeTauri(driver, "resume_agent", { sessionId });
   const afterResume = await waitForRenderedGlyphs(driver, presentationId, 3);

@@ -70,7 +70,7 @@ impl QueuedCodexStart {
 }
 use crate::delivery::codex_shared::{
     CodexSettingsUpdate, CodexSharedError, CodexSharedOwner, CodexSharedReceipt, CodexThreadExit,
-    CodexTuiAttachment,
+    CodexTuiAttachment, CodexTurnActivity,
 };
 use std::time::Duration;
 
@@ -127,6 +127,29 @@ pub(crate) struct CapturedCodexStop {
     _admission: CodexStopAdmission,
 }
 
+/// Provider evidence pinned to the exact native registration. Admission still
+/// has to fence provider writes before using this as stop evidence.
+pub(crate) struct CodexDormancyOwner {
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    owner: Arc<CodexSharedOwner>,
+    pub(crate) generation: u64,
+    pub(crate) activity: CodexTurnActivity,
+    pub(crate) activity_revision: u64,
+}
+
+impl CodexDormancyOwner {
+    pub(crate) fn activity_is_current(&self) -> bool {
+        self.with_current_activity(|| ()).is_some()
+    }
+
+    /// Hold one native activity revision across a synchronous durable commit.
+    pub(crate) fn with_current_activity<T>(&self, commit: impl FnOnce() -> T) -> Option<T> {
+        self.owner
+            .client
+            .with_activity_revision(&self.activity, self.activity_revision, commit)
+    }
+}
+
 impl CapturedCodexStop {
     pub(crate) async fn finish(
         &self,
@@ -176,11 +199,15 @@ impl CapturedCodexStop {
         &self,
         receipt: &CodexThreadExit,
         hold: &wardian_core::conversation_lease::ConversationLease,
+        on_verified_exit: impl FnOnce(
+            &wardian_core::conversation_lease::ConversationLease,
+        ) -> Result<(), String>,
     ) -> Result<(), String> {
         receipt.release_hold(
             hold,
             self.owner_generation
                 .ok_or("Captured Codex owner generation is absent")?,
+            on_verified_exit,
         )
     }
 }
@@ -215,7 +242,7 @@ impl NativeDeliveryBroker {
         }
         let request = self
             .codex_creations
-            .register(agent_id, generation)
+            .register(agent_id, generation, CodexCreationKind::RegisteredDispatch)
             .map_err(|rejection| {
                 error(
                     NativeDeliveryErrorCode::CapabilityUnavailable,
@@ -532,9 +559,13 @@ impl NativeDeliveryBroker {
         admission: ColdOwnerAdmission,
     ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
         // Capture disposal revisions before the first await or detached spawn.
+        let kind = match &admission {
+            ColdOwnerAdmission::Interactive => CodexCreationKind::Attached,
+            ColdOwnerAdmission::Registered { .. } => CodexCreationKind::RegisteredDispatch,
+        };
         let request = self
             .codex_creations
-            .register(&spec.target_agent_id, spec.generation)
+            .register(&spec.target_agent_id, spec.generation, kind)
             .map_err(|rejection| match rejection {
                 CodexCreationRejection::Stopping
                     if matches!(admission, ColdOwnerAdmission::Registered { .. }) =>
@@ -551,6 +582,12 @@ impl NativeDeliveryBroker {
         tokio::spawn(async move {
             let agent_id = spec.target_agent_id.clone();
             let generation = spec.generation;
+            let registered_ownership = match &admission {
+                ColdOwnerAdmission::Interactive => None,
+                ColdOwnerAdmission::Registered { registered, .. } => {
+                    Some(registered.ownership.clone())
+                }
+            };
             let started = broker
                 .create_shared_codex_inner(
                     spec,
@@ -562,6 +599,14 @@ impl NativeDeliveryBroker {
                 )
                 .await;
             let created = started.as_ref().is_ok_and(|(_, created)| *created);
+            if let (Ok((owner, true)), Some(ownership)) = (&started, registered_ownership) {
+                broker.watch_registered_pause(
+                    agent_id.clone(),
+                    generation,
+                    owner.clone(),
+                    ownership,
+                );
+            }
             if reply.send(started.map(|(owner, _)| owner)).is_err() && created {
                 let _ = broker.dispose_codex_generation(&agent_id, generation).await;
             }
@@ -569,6 +614,57 @@ impl NativeDeliveryBroker {
         result.await.map_err(|_| {
             CodexSharedError::uncertain("owner initialization ended without its result")
         })?
+    }
+
+    /// Keep watching the exact owned process after initialization returns.
+    pub(crate) fn watch_registered_pause(
+        self: &Arc<Self>,
+        agent_id: String,
+        generation: u64,
+        owner: Arc<CodexSharedOwner>,
+        ownership: Arc<crate::delivery::registered_process::RegisteredProcessOwnership>,
+    ) {
+        let broker = self.clone();
+        tokio::spawn(async move {
+            if ownership.wait_for_pause_stop().await {
+                broker
+                    .finish_registered_pause_stop(&agent_id, generation, &owner)
+                    .await;
+            }
+        });
+    }
+
+    async fn finish_registered_pause_stop(
+        &self,
+        agent_id: &str,
+        generation: u64,
+        owner: &Arc<CodexSharedOwner>,
+    ) {
+        loop {
+            let gate = self.owner_gate(agent_id).await.lock_owned().await;
+            let selected = self
+                .sessions
+                .lock()
+                .await
+                .get(agent_id)
+                .is_some_and(|handle| {
+                    handle.generation == generation
+                        && handle
+                            .shared_codex
+                            .as_ref()
+                            .is_some_and(|installed| Arc::ptr_eq(installed, owner))
+                });
+            let stopped = if selected {
+                self.stop_registered_owner(agent_id, Some(generation)).await
+            } else {
+                owner.shutdown().await.map_err(shared_error)
+            };
+            drop(gate);
+            if stopped.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     async fn create_shared_codex_inner(
@@ -658,6 +754,7 @@ impl NativeDeliveryBroker {
             owner.client.receipt("owner_ready")?;
             return Ok((owner, false));
         }
+        let registered_dispatch = registered.is_some();
         let capabilities = NativeTransportCapabilities::degraded("codex", "codex_app_server_ws");
         let (starting_tx, mut starting_rx) = mpsc::channel(1);
         let (starting_stopped, starting_exit) = tokio::sync::watch::channel(false);
@@ -669,16 +766,40 @@ impl NativeDeliveryBroker {
                 capabilities: capabilities.clone(),
                 tx: starting_tx,
                 shared_codex: None,
+                registered_dispatch,
                 codex_tui_runtime_generation: None,
                 stopped: Some(starting_exit),
             },
         );
         drop(sessions);
         self.owner_changes.notify_waiters();
+        #[cfg(test)]
+        {
+            let barrier = self
+                .codex_creation_test
+                .after_starting_slot
+                .lock()
+                .unwrap()
+                .get(&spec.generation)
+                .cloned();
+            if let Some(barrier) = barrier {
+                barrier.reached.notify_one();
+                barrier.release.notified().await;
+            }
+        }
+        let registered_ownership = registered.as_ref().map(|start| start.ownership.clone());
+        let pause_stop = async move {
+            if let Some(ownership) = registered_ownership {
+                let _ = ownership.wait_for_pause_stop().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let cancellation = async {
             tokio::select! {
                 _ = &mut cancelled => {},
                 _ = starting_rx.recv() => {},
+                _ = pause_stop => {},
             }
         };
         let start = async {
@@ -789,6 +910,7 @@ impl NativeDeliveryBroker {
                     },
                     tx,
                     shared_codex: Some(owner.clone()),
+                    registered_dispatch,
                     codex_tui_runtime_generation: None,
                     stopped: None,
                 },
@@ -955,6 +1077,72 @@ impl NativeDeliveryBroker {
             .client
             .receipt("owner_ready")
             .map_err(shared_error)
+    }
+
+    /// Try to pin a positively idle, restore-qualified native owner. A busy
+    /// registration stays live and is reconsidered on a later observation.
+    pub(crate) async fn try_pin_dormancy_owner(
+        &self,
+        agent_id: &str,
+        runtime_generation: u64,
+        native_id: &str,
+        model: &str,
+    ) -> Result<CodexDormancyOwner, &'static str> {
+        let gate = self
+            .owner_gate(agent_id)
+            .await
+            .try_lock_owned()
+            .map_err(|_| "Native owner is busy")?;
+        let handle = self
+            .sessions
+            .lock()
+            .await
+            .get(agent_id)
+            .cloned()
+            .filter(|handle| {
+                handle.provider == "codex"
+                    && handle.codex_tui_runtime_generation == Some(runtime_generation)
+            })
+            .ok_or("There is no native owner for the current terminal")?;
+        let owner = handle
+            .shared_codex
+            .ok_or("There is no private Codex owner")?;
+        let receipt = owner
+            .client
+            .receipt("owner_ready")
+            .map_err(|_| "Native owner is not ready")?;
+        if receipt.wardian_agent_id != agent_id
+            || receipt.generation != handle.generation
+            || receipt.provider_session_id != native_id
+            || owner.attachment.model_override.as_deref() != Some(model)
+        {
+            return Err("The running provider does not match the saved settings");
+        }
+        let (activity, activity_revision) = {
+            let observations = owner.client.observations();
+            let observed = observations.borrow();
+            (observed.activity(), observed.activity_revision())
+        };
+        if !matches!(
+            activity,
+            CodexTurnActivity::Idle(_) | CodexTurnActivity::IdleWithoutTurn
+        ) {
+            return Err("The native provider has not reported idle");
+        }
+        if !owner.has_restorable_dormancy_thread(native_id).await {
+            return Err("The native owner cannot verify retirement and exact restore");
+        }
+        let pinned = CodexDormancyOwner {
+            _gate: gate,
+            owner,
+            generation: handle.generation,
+            activity,
+            activity_revision,
+        };
+        if !pinned.activity_is_current() {
+            return Err("Provider activity changed while checking sleep eligibility");
+        }
+        Ok(pinned)
     }
 
     /// Pins the exact already-bound idle owner for metadata finalization. Uses
@@ -1559,6 +1747,7 @@ mod tests {
                     ),
                     tx,
                     shared_codex: None,
+                    registered_dispatch: false,
                     codex_tui_runtime_generation: None,
                     stopped: Some(observed),
                 },
@@ -2000,7 +2189,10 @@ mod tests {
                         None,
                         None,
                         std::future::pending(),
-                        broker.codex_creations.register("late", 1).unwrap(),
+                        broker
+                            .codex_creations
+                            .register("late", 1, CodexCreationKind::Attached)
+                            .unwrap(),
                         ColdOwnerAdmission::default(),
                     )
                     .await
@@ -2042,6 +2234,7 @@ mod tests {
                     ),
                     tx,
                     shared_codex: None,
+                    registered_dispatch: false,
                     codex_tui_runtime_generation: None,
                     stopped: Some(observed),
                 },
@@ -2074,6 +2267,7 @@ mod tests {
                 capabilities: NativeTransportCapabilities::degraded("codex", "codex_app_server_ws"),
                 tx,
                 shared_codex: None,
+                registered_dispatch: false,
                 codex_tui_runtime_generation: None,
                 stopped: Some(observed),
             },
@@ -2100,6 +2294,7 @@ mod tests {
                     capabilities: NativeProviderProtocol::CodexAppServer.capabilities("0.153.4"),
                     tx,
                     shared_codex: None,
+                    registered_dispatch: false,
                     codex_tui_runtime_generation: None,
                     stopped: Some(observed),
                 },

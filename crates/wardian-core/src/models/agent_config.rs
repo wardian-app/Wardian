@@ -334,6 +334,8 @@ pub struct AgentConfig {
     pub system_include_directories: Option<Vec<String>>,
     pub custom_args: Option<String>,
     pub session_persistence: AgentSessionPersistenceOverride,
+    /// Explicit time without verified work before policy may suspend a runtime.
+    pub dormancy_idle_seconds: Option<u32>,
     pub conversation_logging: AgentConversationLoggingSetting,
     pub fresh_provider_session_id: Option<String>,
     pub provider_config: ProviderConfig,
@@ -388,6 +390,7 @@ impl Default for AgentConfig {
             system_include_directories: None,
             custom_args: None,
             session_persistence: AgentSessionPersistenceOverride::Default,
+            dormancy_idle_seconds: None,
             conversation_logging: AgentConversationLoggingSetting::Default,
             fresh_provider_session_id: None,
             provider_config: ProviderConfig::Claude(ClaudeProviderConfig::default()),
@@ -442,6 +445,7 @@ struct AgentConfigCompat {
     pub system_include_directories: Option<Vec<String>>,
     pub custom_args: Option<String>,
     pub session_persistence: AgentSessionPersistenceOverride,
+    pub dormancy_idle_seconds: Option<u32>,
     pub conversation_logging: AgentConversationLoggingSetting,
     pub fresh_provider_session_id: Option<String>,
     pub provider_config: Option<serde_json::Value>,
@@ -493,6 +497,7 @@ impl Default for AgentConfigCompat {
             system_include_directories: default.system_include_directories,
             custom_args: default.custom_args,
             session_persistence: default.session_persistence,
+            dormancy_idle_seconds: default.dormancy_idle_seconds,
             conversation_logging: default.conversation_logging,
             fresh_provider_session_id: None,
             provider_config: None,
@@ -628,6 +633,7 @@ impl From<AgentConfigCompat> for AgentConfig {
             system_include_directories: compat.system_include_directories,
             custom_args: compat.custom_args,
             session_persistence: compat.session_persistence,
+            dormancy_idle_seconds: compat.dormancy_idle_seconds,
             conversation_logging: compat.conversation_logging,
             fresh_provider_session_id: pending_pi_session,
             provider_config,
@@ -887,6 +893,9 @@ impl AgentConfig {
         )?;
         map.serialize_entry("custom_args", &self.custom_args)?;
         map.serialize_entry("session_persistence", &self.session_persistence)?;
+        if let Some(seconds) = self.dormancy_idle_seconds {
+            map.serialize_entry("dormancy_idle_seconds", &seconds)?;
+        }
         map.serialize_entry("conversation_logging", &self.conversation_logging)?;
         if let Some(id) = self.pending_pi_session_id() {
             map.serialize_entry("fresh_provider_session_id", id)?;
