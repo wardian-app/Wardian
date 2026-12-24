@@ -169,10 +169,21 @@ pub(crate) fn prepare_recovery_launch(
         || prepared.config.provider != "codex"
         || prepared.config.model.as_deref() != Some(model)
         || !prepared.bootstrap_provider_session
-        || prepared.actual_resume.is_some()
+        || prepared.actual_resume.as_deref()
+            != witness
+                .bootstrap
+                .as_ref()
+                .map(|proof| proof.artifact.native_id.as_str())
         || capture_codex_context(&mut prepared)? != witness.launch_context_json
     {
         return Err("The prepared Codex launch no longer matches the witnessed inputs.".into());
+    }
+    if let Some(proof) = &witness.bootstrap {
+        let native_id = &proof.artifact.native_id;
+        prepared.config.fresh_provider_session_id = None;
+        manager::apply_provider_identity("codex", &mut prepared.config, native_id)?;
+        prepared.actual_resume = Some(native_id.clone());
+        prepared.bootstrap_provider_session = false;
     }
     Ok(prepared)
 }
@@ -250,7 +261,7 @@ pub(crate) async fn bootstrap_prepared_agent_spawn(
             "bootstrap Codex recovery",
             CodexRecoveryLeaseScope::Exact {
                 agent_id: &prepared.config.session_id,
-                native_id: "",
+                native_id: prepared.actual_resume.as_deref().unwrap_or(""),
             },
         )?;
         manager::spawn::check_provider_spawn_candidates(&prepared.config)?;
@@ -301,6 +312,12 @@ pub(crate) async fn bootstrap_prepared_agent_spawn(
                 return Err(
                     "spawn operation lost ownership before provider identity was recorded".into(),
                 );
+            }
+            if !recovery_only {
+                if let Some(context) = &mut prepared.codex_launch_context {
+                    std::sync::Arc::make_mut(context)
+                        .attach_original_spawn_claim(operation_id, attempt_id);
+                }
             }
         }
         let provider = prepared.config.provider.clone();

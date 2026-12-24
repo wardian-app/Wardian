@@ -27,8 +27,11 @@ pub(crate) use habitat_alias::{
 pub(crate) use preparation_turn::preparation_turn;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-pub(crate) use storage::directory_identity;
 pub(crate) use storage::HomePreparationGuard;
+pub(crate) use storage::{
+    bootstrap_file_identity, directory_identity, finish_bootstrap_rollout,
+    open_exact_bootstrap_rollout,
+};
 
 /// Hash an existing ownership record through the no-follow, bounded reader.
 /// Removal stores the digest, never the record's paths or credential contents.

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod abandon;
+pub mod bootstrap;
 pub mod saved;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +15,17 @@ pub mod saved;
 pub enum Action {
     FinalizeRegistered,
     LaunchIfAbsent,
+    ResumeBootstrap,
+}
+
+impl Action {
+    fn launch_code(self) -> Option<&'static str> {
+        match self {
+            Self::FinalizeRegistered => None,
+            Self::LaunchIfAbsent => Some("launch_if_absent"),
+            Self::ResumeBootstrap => Some("resume_bootstrap"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,16 +127,32 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             lease_acquisition_id TEXT NOT NULL,
             original_error_code TEXT,
             original_error_message TEXT,
-            accepted_at TEXT NOT NULL
+            accepted_at TEXT NOT NULL,
+            action TEXT NOT NULL DEFAULT 'launch_if_absent'
         )",
     )?;
+    let mut columns = conn.prepare("PRAGMA table_info(agent_spawn_codex_launch_audit)")?;
+    let has_action = columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|column| column == "action");
+    drop(columns);
+    if !has_action {
+        conn.execute_batch(
+            "ALTER TABLE agent_spawn_codex_launch_audit
+             ADD COLUMN action TEXT NOT NULL DEFAULT 'launch_if_absent'",
+        )?;
+    }
     abandon::migrate(conn)?;
+    bootstrap::migrate(conn)?;
     saved::migrate(conn)
 }
 
 /// Seal the exact preparation snapshot while the exclusive owner still sees
 /// the old attempt before its launch fence. Quarantine uses the same transaction.
 pub(super) fn record_pre_effect_witnesses(conn: &Connection, now: &str) -> rusqlite::Result<()> {
+    bootstrap::retire_terminal(conn)?;
     conn.execute(
         "INSERT INTO agent_spawn_codex_pre_effect_witnesses (
             operation_id, original_attempt_id, planned_agent_id, payload_hash, session_name,
@@ -281,22 +309,24 @@ fn read_launch_receipt(
     conn: &Connection,
     request: &Request,
 ) -> Result<Option<LaunchAccepted>, Blocker> {
-    let stored: Option<(String, String, String, Option<String>)> = conn
+    let stored: Option<(String, String, String, Option<String>, String)> = conn
         .query_row(
-            "SELECT a.original_attempt_id, a.accepted_attempt_id, a.effective_model, o.planned_agent_id
+            "SELECT a.original_attempt_id, a.accepted_attempt_id, a.effective_model, o.planned_agent_id, a.action
              FROM agent_spawn_codex_launch_audit a LEFT JOIN agent_spawn_operations o
                ON o.operation_id = a.operation_id
              WHERE a.operation_id = ?1",
             [&request.operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let Some((original_attempt_id, accepted_attempt_id, effective_model, agent_id)) = stored else {
+    let Some((original_attempt_id, accepted_attempt_id, effective_model, agent_id, action)) =
+        stored
+    else {
         // A committed finalization also excludes new launch admission.
         let _ = read_receipt(conn, request)?;
         return Ok(None);
     };
-    if request.action != Action::LaunchIfAbsent
+    if request.action.launch_code() != Some(action.as_str())
         || request.expected_attempt_id != original_attempt_id
         || request.expected_model != effective_model
     {
@@ -311,7 +341,7 @@ fn read_launch_receipt(
         original_attempt_id,
         accepted_attempt_id,
         agent_id: agent_id.ok_or_else(storage_unavailable)?,
-        action: Action::LaunchIfAbsent,
+        action: request.action,
         effective_model,
     }))
 }
@@ -421,13 +451,14 @@ fn read_plan_for(
 pub struct WitnessedLaunch {
     pub plan: AgentSpawnPlan,
     pub launch_context_json: String,
+    pub bootstrap: Option<bootstrap::ClosedBootstrap>,
 }
 
 fn read_launch(conn: &Connection, request: &Request) -> Result<WitnessedLaunch, Blocker> {
-    if request.action != Action::LaunchIfAbsent {
+    if request.action.launch_code().is_none() {
         return Err(Blocker::new(
             "spawn_recovery_invalid_action",
-            "This route requires launch-if-absent.",
+            "This route requires an explicit guarded launch action.",
         ));
     }
     if read_receipt(conn, request)?.is_some()
@@ -442,8 +473,14 @@ fn read_launch(conn: &Connection, request: &Request) -> Result<WitnessedLaunch, 
             "The operation already has a committed recovery action.",
         ));
     }
-    let plan = read_uncertain(conn, &request.operation_id, &request.expected_attempt_id)?;
-    let launch_context_json = witnessed_launch(conn, &request.operation_id)?;
+    let (plan, launch_context_json, bootstrap) = if request.action == Action::ResumeBootstrap {
+        let (plan, evidence, context) = bootstrap::read_original(conn, request)?;
+        (plan, context, Some(evidence))
+    } else {
+        let plan = read_uncertain(conn, &request.operation_id, &request.expected_attempt_id)?;
+        let context = witnessed_launch(conn, &request.operation_id)?;
+        (plan, context, None)
+    };
     if canonical_uuid(&plan.operation.agent_id, "agent id").as_ref() != Ok(&plan.operation.agent_id)
     {
         return Err(Blocker::new(
@@ -451,7 +488,7 @@ fn read_launch(conn: &Connection, request: &Request) -> Result<WitnessedLaunch, 
             "The planned agent identity is unavailable.",
         ));
     }
-    if conn.query_row(
+    if bootstrap.is_none() && conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE session_id=?1 OR session_name=?2 COLLATE NOCASE)
              OR EXISTS(SELECT 1 FROM native_session_bindings WHERE target_agent_id=?1)",
         params![plan.operation.agent_id, plan.operation.agent_name],
@@ -465,6 +502,7 @@ fn read_launch(conn: &Connection, request: &Request) -> Result<WitnessedLaunch, 
     Ok(WitnessedLaunch {
         plan,
         launch_context_json,
+        bootstrap,
     })
 }
 
@@ -489,9 +527,16 @@ pub fn claim_recovery_launch(
     crate::conversation_lease::inspect_leases_locked(|leases| {
         let now = chrono::Utc::now();
         let agent = &expected.plan.operation.agent_id;
+        let native = expected
+            .bootstrap
+            .as_ref()
+            .map_or("", |proof| proof.artifact.native_id.as_str());
         let exact_lease = leases
             .iter()
-            .filter(|lease| &lease.agent_id == agent)
+            .filter(|lease| {
+                &lease.agent_id == agent
+                    || (!native.is_empty() && lease.resume_session.eq_ignore_ascii_case(native))
+            })
             .all(|lease| {
                 lease.owner() == *guard.owner()
                     || (lease.mode != "uncertain_previous_provider"
@@ -504,14 +549,14 @@ pub fn claim_recovery_launch(
                     && lease.owner_kind == "agent_lifecycle"
                     && lease.provider == "codex"
                     && lease.mode == "lifecycle_transition"
-                    && lease.resume_session.is_empty()
+                    && lease.resume_session == native
                     && chrono::DateTime::parse_from_rfc3339(&lease.expires_at)
                         .is_ok_and(|expiry| expiry > now)
             });
         if !exact_lease {
             return Err(Blocker::new(
                 "spawn_recovery_lease_conflict",
-                "The exact vacant-agent lease is unavailable or conflicts.",
+                "The exact launch lease is unavailable or conflicts.",
             ));
         }
         crate::db::get_db_conn(|conn| {
@@ -544,7 +589,10 @@ fn claim_launch_with_conn(
     }
     let attempt = super::new_operation_id();
     tx.execute(
-        "INSERT INTO agent_spawn_codex_launch_audit VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO agent_spawn_codex_launch_audit (
+            operation_id, original_attempt_id, accepted_attempt_id, effective_model,
+            lease_acquisition_id, original_error_code, original_error_message, accepted_at, action
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
             request.operation_id,
             request.expected_attempt_id,
@@ -553,7 +601,11 @@ fn claim_launch_with_conn(
             lease_id,
             expected.plan.operation.error_code,
             expected.plan.operation.error_message,
-            now
+            now,
+            request
+                .action
+                .launch_code()
+                .ok_or_else(storage_unavailable)?,
         ],
     )?;
     let changed = tx.execute(

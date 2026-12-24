@@ -250,3 +250,22 @@ This work does not change Chat, Serve, trust authorization, introduce a daemon
 or HTTP endpoint, or deploy/replace a live application. Full build and test
 verification, independent local review, issue-linked publication, and hosted
 CI remain later delivery gates.
+
+### Same-thread recovery before attachment
+
+A durable local Codex bootstrap can reserve its native thread ID and record the
+exact metadata-only rollout revision. The original owner must bind that witness
+to its exact attempt before process creation. Whole-owner exit before proxy
+connection can close the witness. Other Wardian operations addressing the same
+native identity invalidate it before they can affect the original bootstrap.
+
+The explicit resume action compares the original attempt and name claim under
+the roster and exact conversation lease. It verifies the current launch
+configuration, quiescence, and the original rollout in its captured storage
+authority. If the original bootstrap is still eligible, one transaction records
+an action receipt and claims one attempt for that same thread. The provisional
+registration consumes the existing native identity and preserves a verified
+saved placeholder through rollback. Input submission is a separate operation.
+
+Missing evidence, competing ownership, and changes to the original rollout or
+storage authority preserve the unknown outcome.

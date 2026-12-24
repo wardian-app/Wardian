@@ -166,6 +166,7 @@ pub(super) async fn register_new_agent(
                 session_id.clone(),
                 native_id,
             )
+            .preserving_original_placeholder(lease.heartbeat.original_placeholder().cloned())
         } else {
             manager::RegistrationPublicationState::default()
         }));
@@ -843,7 +844,12 @@ async fn detach_matching_codex(
                             generation,
                             order_index,
                         };
-                        let snapshot = manager::state_configs_snapshot(&agents, &order);
+                        let mut snapshot = manager::state_configs_snapshot(&agents, &order);
+                        if let Some(original) =
+                            recovery.and_then(|capture| capture.publication.original_placeholder())
+                        {
+                            snapshot.push(original.clone());
+                        }
                         if let Err(error) = manager::try_save_state_snapshot_unlocked(&snapshot) {
                             return Err(DetachProvisionalError::Persistence { detached, error });
                         }

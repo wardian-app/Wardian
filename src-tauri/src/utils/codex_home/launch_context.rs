@@ -18,6 +18,10 @@ struct SourceFingerprint {
 /// only in the existing ephemeral preparation and projection paths.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CodexLaunchContext {
+    #[serde(skip_serializing)]
+    original_spawn_claim: Option<wardian_core::agent_spawn::recovery::bootstrap::SpawnClaim>,
+    #[serde(skip_serializing)]
+    original_spawn_lease: Option<wardian_core::conversation_lease::ConversationLeaseOwner>,
     wardian_home: PathBuf,
     upstream: UpstreamHome,
     policy: CodexRuntimePolicy,
@@ -96,6 +100,8 @@ impl CodexLaunchContext {
         .map(|(name, value)| (name, fingerprint_os_string(&value)))
         .collect();
         Ok(Self {
+            original_spawn_claim: None,
+            original_spawn_lease: None,
             wardian_home,
             upstream,
             policy,
@@ -113,18 +119,54 @@ impl CodexLaunchContext {
         let (policy, settings_path, settings_digest) =
             crate::utils::shell::load_codex_runtime_policy_source()
                 .map_err(|_| "Codex launch policy or source is no longer readable".to_string())?;
-        let current = Self::capture_selected(
+        let mut current = Self::capture_selected(
             policy,
             self.effective_policy.clone(),
             settings_path,
             settings_digest,
         )
         .map_err(|_| "Codex launch policy or source is no longer readable".to_string())?;
+        current
+            .original_spawn_claim
+            .clone_from(&self.original_spawn_claim);
+        current
+            .original_spawn_lease
+            .clone_from(&self.original_spawn_lease);
         if current == *self {
             Ok(())
         } else {
             Err("Codex launch policy or source changed during preparation".to_string())
         }
+    }
+
+    /// Carry the durable attempt without changing the persisted launch inputs.
+    pub(crate) fn attach_original_spawn_claim(&mut self, operation_id: &str, attempt_id: &str) {
+        self.original_spawn_claim =
+            Some(wardian_core::agent_spawn::recovery::bootstrap::SpawnClaim {
+                operation_id: operation_id.to_owned(),
+                attempt_id: attempt_id.to_owned(),
+            });
+    }
+
+    pub(crate) fn original_spawn_claim(
+        &self,
+    ) -> Option<&wardian_core::agent_spawn::recovery::bootstrap::SpawnClaim> {
+        self.original_spawn_claim.as_ref()
+    }
+
+    pub(crate) fn attach_original_spawn_lease(
+        &mut self,
+        lease: wardian_core::conversation_lease::ConversationLeaseOwner,
+    ) {
+        if self.original_spawn_claim.is_some() {
+            self.original_spawn_lease = Some(lease);
+        }
+    }
+
+    pub(crate) fn original_spawn_lease(
+        &self,
+    ) -> Option<&wardian_core::conversation_lease::ConversationLeaseOwner> {
+        self.original_spawn_lease.as_ref()
     }
 
     pub(crate) fn effective_policy(&self) -> &CodexRuntimePolicy {

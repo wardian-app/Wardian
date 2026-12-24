@@ -2225,7 +2225,7 @@ pub(crate) async fn prepare_codex_owner_after_reservation<T, F, Fut>(
     StartupRestoreSpawnError,
 >
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(wardian_core::conversation_lease::ConversationLeaseOwner) -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     // Native owner preparation can start a provider writer before the PTY
@@ -2237,12 +2237,9 @@ where
             .ok_or_else(|| {
                 StartupRestoreSpawnError::Other("Codex recovery lease handoff changed".into())
             })?;
-        heartbeat.ensure_codex_recovery_scope(
-            "retarget Codex recovery",
-            wardian_core::conversation_lease::CodexRecoveryLeaseScope::Attach {
-                agent_id: &config.session_id,
-                native_id: provider_spawn_session_identity(config),
-            },
+        heartbeat.ensure_codex_recovery_registration(
+            &config.session_id,
+            provider_spawn_session_identity(config),
         )?;
         check_provider_spawn_candidates(config)?;
         lease
@@ -2254,7 +2251,9 @@ where
         )?
     };
     lease.retain_on_drop();
-    let owner = prepare().await.map_err(StartupRestoreSpawnError::Other)?;
+    let owner = prepare(lease.owner().clone())
+        .await
+        .map_err(StartupRestoreSpawnError::Other)?;
     Ok((lease, owner))
 }
 
@@ -3223,7 +3222,14 @@ async fn spawn_agent_inner(
             inherited_lease,
             gate.recovery_heartbeat.as_deref(),
             gate.reclaim_dead_provider_spawn_owner,
-            || async {
+            |lease_owner| async {
+                let mut launch_context = codex_launch_context.clone();
+                if let Some(context) = launch_context
+                    .as_mut()
+                    .filter(|context| context.original_spawn_claim().is_some())
+                {
+                    std::sync::Arc::make_mut(context).attach_original_spawn_lease(lease_owner);
+                }
                 app_state
                     .native_delivery
                     .prepare_codex_tui(
@@ -3234,7 +3240,7 @@ async fn spawn_agent_inner(
                             workspace: provider_cwd.clone(),
                             config: config.clone(),
                         },
-                        codex_launch_context.clone(),
+                        launch_context,
                         gate.recovery_heartbeat.clone(),
                     )
                     .await
@@ -6636,7 +6642,7 @@ mod tests {
             Some(lease),
             Some(&heartbeat),
             false,
-            || async {
+            |_| async {
                 entered.send(()).unwrap();
                 continue_preparation.await.unwrap();
                 Ok(())
@@ -6719,7 +6725,7 @@ mod tests {
             ..Default::default()
         };
         let (mut lease, owner) =
-            prepare_codex_owner_after_reservation(&config, None, None, false, || async {
+            prepare_codex_owner_after_reservation(&config, None, None, false, |_| async {
                 let leases = wardian_core::conversation_lease::load_leases_checked()?;
                 assert!(leases.iter().any(|entry| {
                     entry.agent_id == config.session_id && entry.mode == "lifecycle_transition"
@@ -6751,7 +6757,7 @@ mod tests {
             wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Acquired
         ));
         let prepared = std::sync::atomic::AtomicBool::new(false);
-        let result = prepare_codex_owner_after_reservation(&config, None, None, false, || async {
+        let result = prepare_codex_owner_after_reservation(&config, None, None, false, |_| async {
             prepared.store(true, std::sync::atomic::Ordering::Release);
             Ok(())
         })
@@ -6767,9 +6773,13 @@ mod tests {
         };
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(20),
-            prepare_codex_owner_after_reservation(&cancelled_config, None, None, false, || async {
-                std::future::pending::<Result<(), String>>().await
-            }),
+            prepare_codex_owner_after_reservation(
+                &cancelled_config,
+                None,
+                None,
+                false,
+                |_| async { std::future::pending::<Result<(), String>>().await },
+            ),
         )
         .await;
         assert!(cancelled.is_err());

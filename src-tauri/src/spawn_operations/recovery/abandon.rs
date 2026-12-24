@@ -54,6 +54,13 @@ fn check_provider_authorities(home: &Path, plan: &Plan) -> Result<(), Blocker> {
 
 /// Read only the original storage authority, without selecting today's CODEX_HOME.
 pub(super) fn captured_upstream(home: &Path, context: &str) -> Result<PathBuf, Blocker> {
+    captured_upstream_authority(home, context).map(|authority| authority.path)
+}
+
+pub(super) fn captured_upstream_authority(
+    home: &Path,
+    context: &str,
+) -> Result<codex_home::UpstreamHome, Blocker> {
     #[derive(Deserialize)]
     struct StorageAuthority {
         wardian_home: std::path::PathBuf,
@@ -74,7 +81,10 @@ pub(super) fn captured_upstream(home: &Path, context: &str) -> Result<PathBuf, B
     if authority.upstream.explicit && upstream != authority.upstream.path {
         return Err(unverified());
     }
-    Ok(upstream)
+    Ok(codex_home::UpstreamHome {
+        path: upstream,
+        explicit: authority.upstream.explicit,
+    })
 }
 
 async fn abandon_with(
@@ -247,25 +257,7 @@ fn check_provider_home(
     native_id: &str,
 ) -> Result<(), Blocker> {
     let mut remaining = 100_000;
-    let entries = read_dir(home)?.ok_or_else(unverified)?;
-    for entry in entries {
-        let entry = entry.map_err(|_| unverified())?;
-        consume(&mut remaining)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("state_") {
-            if name.ends_with(".sqlite") {
-                check_thread_database(&entry.path(), native_id)?;
-            } else if let Some(database) = name
-                .strip_suffix("-wal")
-                .or_else(|| name.strip_suffix("-shm"))
-                .filter(|name| name.ends_with(".sqlite"))
-            {
-                require_file(&entry.path())?.ok_or_else(unverified)?;
-                require_file(&home.join(database))?.ok_or_else(unverified)?;
-            }
-        }
-    }
+    check_thread_databases(home, native_id, &mut remaining)?;
     for (name, depth) in [("sessions", 3), ("archived_sessions", 0)] {
         let root = home.join(name);
         // Projection links are expected. Only skip a link to the exact,
@@ -291,6 +283,42 @@ fn check_provider_home(
     check_session_index(&home.join("session_index.jsonl"), native_id)
 }
 
+pub(super) fn verify_no_index_evidence(
+    home: &Path,
+    native_id: &str,
+    remaining: &mut usize,
+) -> Result<(), Blocker> {
+    check_thread_databases(home, native_id, remaining)?;
+    check_session_index(&home.join("session_index.jsonl"), native_id)
+}
+
+fn check_thread_databases(
+    home: &Path,
+    native_id: &str,
+    remaining: &mut usize,
+) -> Result<(), Blocker> {
+    let entries = read_dir(home)?.ok_or_else(unverified)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| unverified())?;
+        consume(remaining)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("state_") {
+            if name.ends_with(".sqlite") {
+                check_thread_database(&entry.path(), native_id)?;
+            } else if let Some(database) = name
+                .strip_suffix("-wal")
+                .or_else(|| name.strip_suffix("-shm"))
+                .filter(|name| name.ends_with(".sqlite"))
+            {
+                require_file(&entry.path())?.ok_or_else(unverified)?;
+                require_file(&home.join(database))?.ok_or_else(unverified)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_dir(path: &Path) -> Result<Option<fs::ReadDir>, Blocker> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !crate::utils::fs::is_directory_link(&metadata) => {
@@ -314,26 +342,21 @@ fn scan_rollouts(
     remaining: &mut usize,
 ) -> Result<(), Blocker> {
     visit_rollouts(path, directories, remaining, &mut |path, _| {
-        if let Some(stem) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| {
-                name.strip_prefix("rollout-")
-                    .and_then(|name| name.strip_suffix(".jsonl"))
-            })
-        {
-            if stem
-                .split('_')
-                .next()
-                .and_then(|name| name.get(name.len().checked_sub(native_id.len())?..))
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(native_id))
-            {
-                return Err(abandon::provider_effect());
-            }
+        if rollout_name_claims_identity(path, native_id) {
+            return Err(abandon::provider_effect());
         }
         Ok(false)
     })
     .map(drop)
+}
+
+pub(super) fn rollout_name_claims_identity(path: &Path, native_id: &str) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("rollout-")?.strip_suffix(".jsonl"))
+        .and_then(|stem| stem.split('_').next())
+        .and_then(|name| name.get(name.len().checked_sub(native_id.len())?..))
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(native_id))
 }
 
 /// Find positive rollout evidence in the validated live projection. Nested
@@ -368,7 +391,7 @@ pub(super) fn find_qualified_rollout(
     Ok(false)
 }
 
-fn visit_rollouts(
+pub(super) fn visit_rollouts(
     path: &Path,
     directories: usize,
     budget: &mut usize,
@@ -407,7 +430,7 @@ fn check_thread_database(path: &Path, native_id: &str) -> Result<(), Blocker> {
         .map_err(|_| unverified())?;
     let found: bool = database
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 COLLATE NOCASE)",
             [native_id],
             |row| row.get(0),
         )

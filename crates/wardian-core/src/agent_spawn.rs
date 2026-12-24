@@ -664,6 +664,9 @@ fn mark_registered_if_active(
         if changed == 1 && !still_active(&tx, &agent_id)? {
             return Ok(None);
         }
+        if changed == 1 && provider == "codex" {
+            recovery::bootstrap::retire(&tx, operation_id)?;
+        }
         tx.commit()?;
         Ok(Some(changed == 1))
     })

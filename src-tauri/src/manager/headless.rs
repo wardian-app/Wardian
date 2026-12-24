@@ -505,6 +505,21 @@ pub(crate) async fn run_headless_with_client_authority(
     let config_override = options.config_override;
     let provider = ProviderFactory::resolve(provider_name)?;
     crate::providers::readiness::ensure_provider_available_for_launch(provider_name)?;
+    if provider_name == "codex" {
+        if let Some(native_id) = resume_session.filter(|native_id| !native_id.trim().is_empty()) {
+            let native_id = native_id.to_owned();
+            let owner = options.lease_owner.clone();
+            tokio::task::spawn_blocking(move || {
+                wardian_core::agent_spawn::recovery::bootstrap::fence_direct_resume(
+                    &native_id,
+                    owner.as_ref(),
+                )
+            })
+            .await
+            .map_err(|_| HeadlessRunError::definite("Codex startup evidence is unavailable"))?
+            .map_err(|error| HeadlessRunError::definite(error.message))?;
+        }
+    }
     let persisted_config = persisted_agent_config(wardian_session_id);
     let memory_enabled = crate::utils::memory_feature_enabled();
     let memory_process_key = resume_session
@@ -1349,6 +1364,7 @@ fn trust_codex_bootstrap_workspace(
 fn materialize_codex_session_rollout(
     codex_home: &std::path::Path,
     cwd: &std::path::Path,
+    operation: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -1379,8 +1395,55 @@ fn materialize_codex_session_rollout(
             "model_provider": "openai",
         }
     });
-    std::fs::write(&rollout_path, format!("{rollout}\n"))
+    let rollout = format!("{rollout}\n");
+    let relative_path = rollout_path
+        .strip_prefix(codex_home)
+        .map_err(|_| "Codex bootstrap escaped its prepared projection".to_string())?
+        .to_string_lossy()
+        .replace('\\', "/");
+    use wardian_core::agent_spawn::recovery::bootstrap;
+    let reservation = operation.and_then(|(operation_id, attempt_id)| {
+        use sha2::{Digest, Sha256};
+        let bytes = u32::try_from(rollout.len()).ok()?;
+        match bootstrap::reserve_local_write(
+            operation_id,
+            attempt_id,
+            &session_id,
+            &format!("{:x}", Sha256::digest(rollout.as_bytes())),
+            bytes,
+            &relative_path,
+        ) {
+            Ok(reservation) => reservation,
+            Err(blocker) => {
+                log_debug(&format!(
+                    "[Wardian] Local bootstrap proof unavailable: {}",
+                    blocker.code
+                ));
+                None
+            }
+        }
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&rollout_path)
         .map_err(|_| "Could not create the Codex session rollout".to_string())?;
+    std::io::Write::write_all(&mut file, rollout.as_bytes())
+        .map_err(|_| "Could not create the Codex session rollout".to_string())?;
+    if let Some(reservation) = reservation {
+        if let Ok(revision) =
+            crate::utils::codex_home::finish_bootstrap_rollout(file, &rollout_path)
+        {
+            if let Err(blocker) = bootstrap::finish_local_write(reservation, &revision) {
+                log_debug(&format!(
+                    "[Wardian] Local bootstrap proof could not be finalized: {}",
+                    blocker.code
+                ));
+            }
+        }
+    } else {
+        drop(file);
+    }
 
     if codex_session_file_path_in(codex_home, &session_id).is_none() {
         return Err("Codex did not recognize the fresh session rollout".to_string());
@@ -1482,10 +1545,10 @@ async fn obtain_session_id_inner(
                 "materialize Codex recovery rollout",
                 agent_id,
                 "",
-                || materialize_codex_session_rollout(&agent_codex_home, cwd),
+                || materialize_codex_session_rollout(&agent_codex_home, cwd, None),
             )?
         } else {
-            materialize_codex_session_rollout(&agent_codex_home, cwd)
+            materialize_codex_session_rollout(&agent_codex_home, cwd, operation)
         };
         match materialized {
                 Ok(session_id) => {
@@ -2936,8 +2999,8 @@ mod tests {
         let home = tempfile::tempdir().expect("Codex home");
         let cwd = Path::new("D:/Development/Wardian");
 
-        let session_id =
-            materialize_codex_session_rollout(home.path(), cwd).expect("materialize Codex rollout");
+        let session_id = materialize_codex_session_rollout(home.path(), cwd, None)
+            .expect("materialize Codex rollout");
         let rollout_path =
             codex_session_file_path_in(home.path(), &session_id).expect("locate Codex rollout");
         let rollout: serde_json::Value = serde_json::from_str(

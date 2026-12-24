@@ -163,7 +163,7 @@ pub(super) async fn dispatch(
                         .await
                         .map(Response::Finalized)
                 }
-                Action::LaunchIfAbsent => {
+                Action::LaunchIfAbsent | Action::ResumeBootstrap => {
                     crate::spawn_operations::recover_launch(app.clone(), request)
                         .await
                         .map(Response::LaunchAccepted)

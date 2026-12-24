@@ -322,6 +322,261 @@ impl portable_pty::Child for RecoveryFixtureChild {
     }
 }
 
+struct ScopedEnv(&'static str, Option<std::ffi::OsString>);
+impl ScopedEnv {
+    fn set(name: &'static str, value: &std::path::Path) -> Self {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self(name, old)
+    }
+}
+impl Drop for ScopedEnv {
+    fn drop(&mut self) {
+        if let Some(value) = &self.1 {
+            std::env::set_var(self.0, value);
+        } else {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn bootstrap_recovery_fences_original_attempt_and_never_materializes_twice() {
+    exercise_exact_bootstrap_recovery(true).await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn bootstrap_recovery_admits_the_pre_registration_summary_without_a_placeholder() {
+    exercise_exact_bootstrap_recovery(false).await;
+}
+
+#[cfg(windows)]
+async fn exercise_exact_bootstrap_recovery(save_placeholder: bool) {
+    use crate::commands::agent::{bootstrap_prepared_agent_spawn, prepare_durable_agent_spawn};
+    use agent_spawn::recovery::bootstrap::{self, SpawnClaim};
+
+    let home = TestWardianHome::new_async().await;
+    let bin = home.path().join("bin");
+    let upstream = home.path().join("upstream");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&upstream).unwrap();
+    std::fs::write(bin.join("codex.exe"), b"not an executable").unwrap();
+    let _path = ScopedEnv::set("PATH", &bin);
+    let _upstream = ScopedEnv::set("CODEX_HOME", &upstream);
+    let fixture_provider = crate::providers::ProviderFactory::resolve("codex").unwrap();
+    assert_eq!(
+        std::path::Path::new(&fixture_provider.get_executable().0),
+        bin.join("codex.exe"),
+        "the fallback must select only the inert synthetic executable"
+    );
+    let agent = agent_spawn::new_operation_id();
+    let operation = agent_spawn::new_operation_id();
+    let original = AgentSpawnRequest {
+        provider: "codex".into(),
+        class: "Generalist".into(),
+        name: Some("bootstrap-recovery-fixture".into()),
+        workspace: Some(home.path().to_string_lossy().replace('\\', "/")),
+        model: Some(ORIGINAL_MODEL.into()),
+        reasoning_effort: None,
+    };
+    agent_spawn::admit(&operation, &original, &agent, None).unwrap();
+    let plan = agent_spawn::claim_queued(&operation).unwrap().unwrap();
+    let attempt = plan.attempt_id.clone().unwrap();
+    let mut prepared = prepare_durable_agent_spawn(original, plan).unwrap();
+    assert!(agent_spawn::mark_launching(&operation, &attempt).unwrap());
+    assert!(bootstrap_prepared_agent_spawn(
+        &mut prepared,
+        Some(&(operation.clone(), attempt.clone())),
+        None,
+    )
+    .await
+    .unwrap()
+    .is_none());
+    let native = prepared.config.resume_session.clone().unwrap();
+    let original_claim = SpawnClaim {
+        operation_id: operation.clone(),
+        attempt_id: attempt.clone(),
+    };
+    let started = chrono::Utc::now();
+    let original_lease = wardian_core::conversation_lease::ConversationLease {
+        agent_id: agent.clone(),
+        provider: "codex".into(),
+        resume_session: native.clone(),
+        owner_kind: "provider_spawn".into(),
+        owner_id: "fixture-original-owner".into(),
+        acquisition_id: agent_spawn::new_operation_id(),
+        owner_node_id: None,
+        mode: "lifecycle_transition".into(),
+        started_at: started.to_rfc3339(),
+        heartbeat_at: started.to_rfc3339(),
+        expires_at: (started + chrono::Duration::minutes(20)).to_rfc3339(),
+    };
+    let old_lease_owner = original_lease.owner();
+    wardian_core::conversation_lease::acquire_lease(original_lease, &started.to_rfc3339())
+        .expect("persist the original exact startup acquisition");
+    let owner = bootstrap::bind_first_owner(
+        &agent,
+        Some(&native),
+        7,
+        Some(&original_claim),
+        Some(&old_lease_owner),
+    )
+    .unwrap()
+    .expect("local bootstrap must bind its exact first owner");
+    let request = Request {
+        operation_id: operation.clone(),
+        expected_attempt_id: attempt,
+        expected_model: ORIGINAL_MODEL.into(),
+        action: Action::ResumeBootstrap,
+    };
+    db::upsert_agent(&AgentUpsert {
+        session_id: &agent,
+        session_name: &prepared.config.session_name,
+        description: "",
+        agent_class: &prepared.config.agent_class,
+        provider: "codex",
+        workspace: Some(&prepared.config.folder),
+        project: None,
+        is_off: false,
+        created_at: None,
+    })
+    .unwrap();
+    prepared.config.system_include_directories = Some(
+        crate::utils::fs::resolve_system_include_directories(&prepared.config.agent_class, &agent),
+    );
+    if save_placeholder {
+        crate::manager::try_save_state_snapshot(std::slice::from_ref(&prepared.config)).unwrap();
+    }
+    agent_spawn::recover_after_owner_acquired().unwrap();
+
+    let state = AppState::new();
+    state.agent_roster_restored.store(true, Ordering::Release);
+    let without_closure = admit_launch_with(&state, request.clone(), |_, _, _, _| {
+        panic!("recovery reached process validation without the exact closure")
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(without_closure.code, "spawn_recovery_bootstrap_unverified");
+    // The owner-layer test exercises the real contained child join. This
+    // admission fixture inserts the same generation-bound closure receipt.
+    bootstrap::witness_exit_before_rpc(owner).unwrap();
+    assert!(wardian_core::conversation_lease::load_leases_checked()
+        .unwrap()
+        .iter()
+        .all(|lease| lease.owner() != old_lease_owner));
+
+    let mut wrong_model = request.clone();
+    wrong_model.expected_model = CORRECTED_MODEL.into();
+    assert_eq!(
+        admit_launch_with(&state, wrong_model, |_, _, _, _| Ok(()))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "spawn_recovery_bootstrap_unverified"
+    );
+
+    let competing = crate::commands::agent::acquire_agent_lifecycle_transition_lease_for_identity(
+        &agent_spawn::new_operation_id(),
+        "different-agent",
+        "codex",
+        &native,
+        "fixture",
+    )
+    .unwrap();
+    assert_eq!(
+        admit_launch_with(&state, request.clone(), |_, _, _, _| Ok(()))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "spawn_recovery_lease_conflict"
+    );
+    drop(competing);
+
+    let rollout = crate::manager::codex::codex_session_file_path_in(&upstream, &native).unwrap();
+    let original_bytes = std::fs::read(&rollout).unwrap();
+    let expected = (agent.clone(), native.clone());
+    let (receipt, mut recovered, registration) = admit_launch_with(
+        &state,
+        request.clone(),
+        move |agent_id, native_id, recorded_pid, _| {
+            assert_eq!(
+                (agent_id, native_id),
+                (expected.0.as_str(), expected.1.as_str())
+            );
+            assert_eq!(recorded_pid, None);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.action, Action::ResumeBootstrap);
+    assert_eq!(receipt.original_attempt_id, request.expected_attempt_id);
+    assert_eq!(
+        recovered.config.resume_session.as_deref(),
+        Some(native.as_str())
+    );
+    assert_eq!(state.agents.lock().await.len(), 0);
+    let keys = (operation, receipt.accepted_attempt_id.clone());
+    assert!(agent_spawn::mark_launching(&keys.0, &keys.1).unwrap());
+    let registration =
+        bootstrap_prepared_agent_spawn(&mut recovered, Some(&keys), Some(registration))
+            .await
+            .unwrap()
+            .expect("same-thread registration retains the exact lease");
+    registration
+        .heartbeat
+        .ensure_codex_recovery_scope(
+            "fixture exact scope",
+            wardian_core::conversation_lease::CodexRecoveryLeaseScope::Exact {
+                agent_id: &agent,
+                native_id: &native,
+            },
+        )
+        .unwrap();
+    let owner = registration.lease.owner().clone();
+    let start_count = std::cell::Cell::new(0);
+    let (guard, ()) = crate::manager::spawn::prepare_codex_owner_after_reservation(
+        &recovered.config,
+        Some(registration.lease),
+        Some(&registration.heartbeat),
+        false,
+        |_| async {
+            start_count.set(start_count.get() + 1);
+            Ok(())
+        },
+    )
+    .await
+    .expect("same-thread owner preparation must accept its exact prebound lease");
+    let publication =
+        crate::manager::RegistrationPublicationState::for_recovery(owner, agent.clone(), native);
+    publication.mark_recovery_committed_for_test();
+    publication.with_recovery_activation(|| Ok(())).unwrap();
+    assert_eq!(std::fs::read(rollout).unwrap(), original_bytes);
+
+    // Response replay runs ahead of worker admission, even with no slots.
+    let no_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let replayed = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        replay_or_admit_launch(no_slots, request, |_, _| async {
+            panic!("an exact recovery receipt cannot start another worker")
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(replayed, receipt);
+    assert_eq!(start_count.get(), 1);
+    drop(guard);
+    agent_spawn::recover_after_owner_acquired().unwrap();
+    assert!(agent_spawn::restore_is_excluded(&agent).unwrap());
+    assert!(agent_spawn::queued_operation_ids().unwrap().is_empty());
+}
+
 async fn exercise_guarded_registration(case: Option<&str>) {
     use crate::commands::agent::{
         bootstrap_prepared_agent_spawn, prepare_durable_agent_spawn, RecoveryPendingRegistration,
@@ -336,24 +591,6 @@ async fn exercise_guarded_registration(case: Option<&str>) {
     let write_failure = case == Some("write-failure");
     let reader_eof = case == Some("reader-eof");
     let failed_registration = lease_loss.is_some() || write_failure;
-    struct ScopedEnv(&'static str, Option<std::ffi::OsString>);
-    impl ScopedEnv {
-        fn set(name: &'static str, value: &std::path::Path) -> Self {
-            let old = std::env::var_os(name);
-            std::env::set_var(name, value);
-            Self(name, old)
-        }
-    }
-    impl Drop for ScopedEnv {
-        fn drop(&mut self) {
-            if let Some(value) = &self.1 {
-                std::env::set_var(self.0, value);
-            } else {
-                std::env::remove_var(self.0);
-            }
-        }
-    }
-
     let home = TestWardianHome::new_async().await;
     let bin = home.path().join("bin");
     let upstream = home.path().join("upstream");
@@ -567,7 +804,7 @@ async fn exercise_guarded_registration(case: Option<&str>) {
                     Some(inherited.lease),
                     Some(&inherited.heartbeat),
                     false,
-                    || async { Ok(()) },
+                    |_| async { Ok(()) },
                 )
                 .await
                 .unwrap();

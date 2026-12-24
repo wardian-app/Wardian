@@ -409,6 +409,41 @@ pub(crate) fn spawn_codex_owner_at_lease_boundary<T>(
     spawn()
 }
 
+/// Limit outstanding storage evidence work even if a cancelled observer has
+/// already returned and its blocking SQLite call is still unwinding.
+async fn bootstrap_evidence_job<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    cancelled: impl Future<Output = ()>,
+    verify: impl FnOnce() -> Result<T, wardian_core::agent_spawn::recovery::Blocker> + Send + 'static,
+) -> Result<T, CodexSharedError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    tokio::pin!(cancelled);
+    let interrupted =
+        || CodexSharedError::unsupported("Codex owner bootstrap evidence was interrupted");
+    let slot = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(interrupted()),
+        _ = tokio::time::sleep_until(deadline) => return Err(interrupted()),
+        result = SLOTS.acquire() => result.map_err(|_| interrupted())?,
+    };
+    let mut job = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        verify()
+    });
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => {},
+        _ = tokio::time::sleep_until(deadline) => {},
+        result = &mut job => {
+            return result
+                .map_err(|_| interrupted())?
+                .map_err(|error| CodexSharedError::unsupported(error.message));
+        }
+    }
+    job.abort();
+    Err(interrupted())
+}
+
 impl CodexSharedOwner {
     /// Caller holds the agent lifecycle/ownership gate. No process is started by push.
     pub(crate) async fn start(
@@ -463,6 +498,32 @@ impl CodexSharedOwner {
         timings.quiescent = quiescent_at.elapsed();
         let preparation_deadline =
             tokio::time::Instant::from_std(timings.started_at) + STARTUP_TIMEOUT;
+        let original_bootstrap = if cfg!(windows) {
+            codex_launch_context
+                .as_ref()
+                .and_then(|context| context.original_spawn_claim())
+                .cloned()
+        } else {
+            None
+        };
+        let bootstrap_native = spec
+            .config
+            .resume_session
+            .clone()
+            .or_else(|| spec.config.fresh_provider_session_id.clone());
+        {
+            let agent_id = spec.target_agent_id.clone();
+            let native_id = bootstrap_native.clone();
+            let claim = original_bootstrap.clone();
+            bootstrap_evidence_job(preparation_deadline, &mut cancelled, move || {
+                wardian_core::agent_spawn::recovery::bootstrap::fence_owner_preparation(
+                    &agent_id,
+                    native_id.as_deref(),
+                    claim.as_ref(),
+                )
+            })
+            .await?;
+        }
         let (habitat, codex_home) = prepare_owner_habitat_after_observation(
             &spec.workspace,
             &spec.config.agent_class,
@@ -545,6 +606,26 @@ impl CodexSharedOwner {
         #[cfg(windows)]
         let backfill_home =
             startup_backfill::cold_home(&wardian_home, &spec.target_agent_id, &codex_home);
+        let bootstrap_owner = {
+            let agent_id = spec.target_agent_id.clone();
+            let generation = spec.generation;
+            let lease_owner = codex_launch_context
+                .as_ref()
+                .and_then(|context| context.original_spawn_lease())
+                .cloned();
+            bootstrap_evidence_job(preparation_deadline, &mut cancelled, move || {
+                wardian_core::agent_spawn::recovery::bootstrap::bind_first_owner(
+                    &agent_id,
+                    bootstrap_native.as_deref(),
+                    generation,
+                    original_bootstrap.as_ref(),
+                    lease_owner.as_ref(),
+                )
+            })
+            .await?
+        };
+        #[cfg(not(windows))]
+        let _ = bootstrap_owner;
         let child_spawn_at = std::time::Instant::now();
         let spawned = spawn_codex_owner_at_lease_boundary(spec, recovery_heartbeat, || {
             #[cfg(windows)]
@@ -580,6 +661,8 @@ impl CodexSharedOwner {
         let mut stderr_capture = CodexStderrCapture::start(stderr, stderr_redaction);
         timings.child_spawn = child_spawn_at.elapsed();
         let mut connected = None;
+        #[cfg(windows)]
+        let mut proxy_attempted = false;
         let mut owned_socket = None;
         let mut verified_thread = None;
         let timings = &mut timings;
@@ -626,6 +709,10 @@ impl CodexSharedOwner {
                 } else {
                     proxy_command.env_remove(key);
                 }
+            }
+            #[cfg(windows)]
+            {
+                proxy_attempted = true;
             }
             let proxy_connect_at = std::time::Instant::now();
             let client = CodexSharedClient::connect_proxy(
@@ -762,6 +849,21 @@ impl CodexSharedOwner {
                     client.close().await;
                 }
                 #[cfg(windows)]
+                let closed_bootstrap = if bootstrap_owner.is_some()
+                    && !proxy_attempted
+                    && timings.socket_wait_diagnostic.is_some_and(|evidence| {
+                        matches!(
+                            evidence.outcome,
+                            SocketWaitOutcome::TimedOut | SocketWaitOutcome::ChildExited
+                        ) && evidence.socket_presence == SocketPresence::Missing
+                    })
+                    && job.stop_and_join_tokio(&mut child).await.is_ok()
+                {
+                    bootstrap_owner
+                } else {
+                    None
+                };
+                #[cfg(windows)]
                 drop(job);
                 #[cfg(unix)]
                 {
@@ -774,6 +876,21 @@ impl CodexSharedOwner {
                 restore_launch_overlay(&mut launch_config)?;
                 if let Some(socket) = owned_socket {
                     socket.remove_after_exit()?;
+                }
+                #[cfg(windows)]
+                if let Some(witness) = closed_bootstrap {
+                    // The owner's IPC boundary stayed closed and the exact job
+                    // joined. A failed write retains the ambiguous operation.
+                    let _ = bootstrap_evidence_job(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                        std::future::pending(),
+                        move || {
+                            wardian_core::agent_spawn::recovery::bootstrap::witness_exit_before_rpc(
+                                witness,
+                            )
+                        },
+                    )
+                    .await;
                 }
                 Err(error)
             }
