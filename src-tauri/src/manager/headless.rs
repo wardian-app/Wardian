@@ -1515,41 +1515,47 @@ async fn obtain_session_id_inner(
         .unwrap_or("");
     let bootstrap_session_id = config
         .and_then(|cfg| (!cfg.session_id.trim().is_empty()).then_some(cfg.session_id.as_str()));
-    let habitat_root = if provider_name == "codex" {
-        if let Some(context) = codex_launch_context {
-            let Some(session_id) = bootstrap_session_id else {
-                return Err("Codex bootstrap identity is missing".to_string());
-            };
-            if let Some(heartbeat) = recovery_heartbeat {
-                heartbeat.ensure_codex_recovery_scope(
-                    "prepare Codex recovery rollout",
-                    CodexRecoveryLeaseScope::Exact {
-                        agent_id: session_id,
-                        native_id: "",
-                    },
-                )?;
-            }
-            let habitat = prepare_habitat_workspace(cwd, class_name, session_id)?;
-            let wardian_home = get_wardian_home().ok_or("Could not find Wardian home")?;
-            let _preparation =
-                crate::utils::codex_home::acquire_preparation(&wardian_home, session_id)?;
-            ensure_codex_home_projection_with_context(&habitat, cwd, session_id, context)?;
-            if let crate::utils::codex_messaging::Registration::Unavailable(reason) =
-                crate::utils::codex_messaging::ensure_managed_messaging(&wardian_home, session_id)?
-            {
-                log_debug(&format!("[Wardian] Codex messaging unavailable: {reason}"));
-            }
-            Some(habitat)
-        } else {
-            prepare_provider_habitat(provider_name, cwd, class_name, bootstrap_session_id)?
+    let (habitat_root, codex_preparation) = if let Some(context) =
+        codex_launch_context.filter(|_| provider_name == "codex")
+    {
+        let Some(session_id) = bootstrap_session_id else {
+            return Err("Codex bootstrap identity is missing".to_string());
+        };
+        if let Some(heartbeat) = recovery_heartbeat {
+            heartbeat.ensure_codex_recovery_scope(
+                "prepare Codex recovery rollout",
+                CodexRecoveryLeaseScope::Exact {
+                    agent_id: session_id,
+                    native_id: "",
+                },
+            )?;
         }
+        let habitat = prepare_habitat_workspace(cwd, class_name, session_id)?;
+        let wardian_home = get_wardian_home().ok_or("Could not find Wardian home")?;
+        let preparation = crate::utils::codex_home::acquire_preparation(&wardian_home, session_id)?;
+        // The original durable launch uses the same active and archived
+        // namespaces as the interactive owner. Keep preparation held until
+        // the draft is written through that projection.
+        ensure_codex_home_projection_with_context(&habitat, cwd, session_id, context)?;
+        if let crate::utils::codex_messaging::Registration::Unavailable(reason) =
+            crate::utils::codex_messaging::ensure_managed_messaging(&wardian_home, session_id)?
+        {
+            log_debug(&format!("[Wardian] Codex messaging unavailable: {reason}"));
+        }
+        (Some(habitat), Some(preparation))
     } else {
-        prepare_provider_habitat(provider_name, cwd, class_name, bootstrap_session_id)?
+        (
+            prepare_provider_habitat(provider_name, cwd, class_name, bootstrap_session_id)?,
+            None,
+        )
     };
     if provider_name == "codex" && habitat_root.is_some() {
         let agent_id = bootstrap_session_id.ok_or("Codex habitat identity is missing")?;
         let wardian_home = get_wardian_home().ok_or("Could not find Wardian home")?;
-        let _preparation = crate::utils::codex_home::acquire_preparation(&wardian_home, agent_id)?;
+        let _preparation = match codex_preparation {
+            Some(preparation) => preparation,
+            None => crate::utils::codex_home::acquire_preparation(&wardian_home, agent_id)?,
+        };
         let agent_codex_home =
             crate::utils::codex_home::resolve_managed_home(&wardian_home, agent_id)?;
 
@@ -1573,7 +1579,9 @@ async fn obtain_session_id_inner(
                     log_debug("[WARDIAN-DEBUG] Materialized a fresh local Codex session rollout.");
                     return Ok(session_id);
                 }
-                Err(error) if recovery_heartbeat.is_some() => return Err(error),
+                // A durable attempt can already have left rollout bytes behind.
+                // Falling back to a provider bootstrap would start another thread.
+                Err(error) if operation.is_some() || recovery_heartbeat.is_some() => return Err(error),
                 Err(error) => log_debug(&format!(
                     "[WARDIAN-DEBUG] Codex session rollout materialization unavailable; using legacy bootstrap: {error}"
                 )),
