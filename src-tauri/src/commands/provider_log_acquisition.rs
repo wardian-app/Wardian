@@ -314,6 +314,8 @@ fn acquire_provider_log_batch_bounded(
         recover_legacy_rows,
         emit_source_proof,
     } = options;
+    let _reader = crate::state::telemetry_ingest::codex_observation::read(path)
+        .ok_or(io::ErrorKind::WouldBlock)?;
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
@@ -788,6 +790,8 @@ fn observe_provider_log_policy_for_identity(
     trust_source_from_start: bool,
     expected_identity: Option<&ProviderLogNativeIdentity>,
 ) -> io::Result<ProviderLogBatch> {
+    let _reader = crate::state::telemetry_ingest::codex_observation::read(path)
+        .ok_or(io::ErrorKind::WouldBlock)?;
     let mut file = std::fs::File::open(path)?;
     let file_len = file.metadata()?.len();
     let canonical_path = std::fs::canonicalize(path)?.to_string_lossy().to_string();
@@ -950,6 +954,8 @@ fn ensure_observed_identity(
 pub(crate) fn observe_provider_log_source(
     path: &Path,
 ) -> io::Result<crate::state::background_capture::SourceObservation> {
+    let _reader = crate::state::telemetry_ingest::codex_observation::read(path)
+        .ok_or(io::ErrorKind::WouldBlock)?;
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     let wal = if path.extension().is_some_and(|ext| ext == "db") {

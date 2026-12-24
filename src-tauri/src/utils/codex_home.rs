@@ -162,6 +162,14 @@ pub(crate) fn owner_preparation_home(home: &Path, agent_id: &str) -> Result<Path
     canonical(&source)
 }
 
+/// Same-volume Windows directory moves can fail while a descendant is open.
+/// Preserve the existing layout and tell the owner when another try can help.
+pub(super) fn preparation_move_blocked(error: &std::io::Error) -> Option<&'static str> {
+    (cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))).then_some(
+        "Could not move the Codex session files. Close apps or terminals using this Codex home, then retry startup.",
+    )
+}
+
 /// Owner gate required, after prior writers joined AND recover_launch_config
 /// succeeded on owner_preparation_home's result. No global or temporary home is
 /// ever selected. Short homes retain their existing physical location.

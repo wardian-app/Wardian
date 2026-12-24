@@ -119,6 +119,8 @@ fn validated_source(
     {
         return None;
     }
+    let _reader =
+        crate::state::telemetry_ingest::codex_observation::read(Path::new(&captured.path))?;
     let path = std::fs::canonicalize(&captured.path).ok()?;
     if config.provider == "claude" {
         let exact = crate::manager::claude::claude_session_log(roots, session).ok()??;
@@ -128,7 +130,10 @@ fn validated_source(
     }
     if !roots
         .iter()
-        .filter_map(|root| root.canonicalize().ok())
+        .filter_map(|root| {
+            let _reader = crate::state::telemetry_ingest::codex_observation::read(root)?;
+            root.canonicalize().ok()
+        })
         .any(|root| {
             if config.provider == "codex" {
                 path.starts_with(&root)

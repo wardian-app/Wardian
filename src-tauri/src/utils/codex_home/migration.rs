@@ -1,6 +1,7 @@
 //! Immutable intent + verified readiness receipt; directory topology records progress.
 //! Interrupted partial copies remain inspectable and never overwrite their source.
 use super::{canonical, no_overlay, storage, tree, Intent, Ready, READY};
+use crate::state::telemetry_ingest::codex_observation;
 use std::path::Path;
 
 pub(super) fn ready(intent: &Intent) -> Result<Option<Ready>, String> {
@@ -50,6 +51,14 @@ pub(super) fn resume(intent: &Intent) -> Result<(), String> {
         }
         return Ok(()); // Complete mapping may contain newer provider state.
     }
+    // Keep observation excluded until the link is published or this attempt
+    // returns. The immutable intent still governs any subsequent recovery.
+    let _observation = codex_observation::pause(&[
+        &intent.source,
+        &intent.target,
+        &intent.staging(),
+        &intent.backup(),
+    ])?;
     let receipt = match ready(intent)? {
         Some(receipt) => receipt,
         None => prepare_transfer(intent)?,
@@ -61,7 +70,7 @@ pub(super) fn resume(intent: &Intent) -> Result<(), String> {
         validate_target(intent, &receipt, &intent.staging())?;
         unchanged(intent, &intent.staging())?;
         source_matches(intent, &intent.source)?;
-        std::fs::rename(intent.staging(), &intent.target).map_err(storage::error)?;
+        codex_observation::rename(&intent.staging(), &intent.target).map_err(rename_error)?;
     }
     validate_target(intent, &receipt, &intent.target)?;
     unchanged(intent, &intent.target)?;
@@ -73,7 +82,7 @@ pub(super) fn resume(intent: &Intent) -> Result<(), String> {
                 );
             }
             source_matches(intent, &intent.source)?;
-            std::fs::rename(&intent.source, intent.backup()).map_err(storage::error)?;
+            codex_observation::rename(&intent.source, &intent.backup()).map_err(rename_error)?;
         }
         source_matches(intent, &intent.backup())?;
     } else if storage::exists(&intent.source)? || storage::exists(&intent.backup())? {
@@ -103,14 +112,20 @@ fn prepare_transfer(intent: &Intent) -> Result<Ready, String> {
         return publish_ready(intent, &intent.target, false);
     }
     source_matches(intent, &intent.source)?;
-    match std::fs::rename(&intent.source, &intent.target) {
+    match codex_observation::rename(&intent.source, &intent.target) {
         Ok(()) => {
             source_matches(intent, &intent.target)?;
             publish_ready(intent, &intent.target, false)
         }
         Err(error) if cross_volume(&error) => copy_ready(intent),
-        Err(error) => Err(storage::error(error)),
+        Err(error) => Err(rename_error(error)),
     }
+}
+
+fn rename_error(error: std::io::Error) -> String {
+    super::preparation_move_blocked(&error)
+        .map(str::to_owned)
+        .unwrap_or_else(|| storage::error(error))
 }
 
 pub(super) fn copy_ready(intent: &Intent) -> Result<Ready, String> {
