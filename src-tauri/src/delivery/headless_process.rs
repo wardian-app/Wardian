@@ -521,6 +521,9 @@ mod tests {
         std::env::set_var("WARDIAN_MOCK_SCENARIO", "headless_delayed");
         std::env::set_var("WARDIAN_MOCK_DELAY_MS", "5000");
         let workspace = tempfile::tempdir().unwrap();
+        // Match the canonical workspace passed by normal delivery, including
+        // Windows paths whose temp directory is spelled through an alias.
+        let cwd = crate::utils::fs::validate_workspace_path(workspace.path()).unwrap();
         let state = crate::state::AppState::new();
         let agent = crate::control::tests::test_agent("agent-1", "Owned worker", "Coder");
         let identity = agent.config.clone();
@@ -561,7 +564,7 @@ mod tests {
         let request = HeadlessProcessPromptRequest {
             node: "fallback".into(),
             provider: "mock".into(),
-            cwd: workspace.path().into(),
+            cwd,
             prompt: "synthetic prompt".into(),
             session_id: "agent-1".into(),
             memory_agent_id: Some("agent-1".into()),
