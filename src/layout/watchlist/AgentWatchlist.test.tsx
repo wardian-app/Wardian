@@ -1421,7 +1421,10 @@ describe('AgentWatchlist', () => {
     seedProjections({ telemetry: { 'agent-1': metrics } });
     const props = { ...defaultProps, agents, offAgentIds: new Set<string>() };
     const { rerender } = render(<AgentWatchlist {...props} />);
-    expect(screen.getByText('Selected · zeta')).toBeVisible();
+    expect(screen.getByText('zeta', { exact: true })).toBeVisible();
+    expect(screen.getByLabelText('Agent Alpha')).toHaveAccessibleDescription(
+      'zeta. Selected in the provider. Saved model: alpha.',
+    );
 
     const prefs: WatchlistPrefs = {
       ...defaultPrefs,
@@ -1431,16 +1434,21 @@ describe('AgentWatchlist', () => {
     rerender(<AgentWatchlist {...props} prefs={prefs} />);
     const order = () => screen.getAllByLabelText(/^Agent (Alpha|Beta)$/).map(row => row.getAttribute('aria-label'));
     expect(order()).toEqual(['Agent Beta', 'Agent Alpha']);
-    expect(screen.getByText('Saved · beta')).toBeVisible();
+    expect(screen.getByText('beta', { exact: true })).toBeVisible();
+    expect(screen.getByLabelText('Agent Beta')).toHaveAccessibleDescription(
+      'beta. Provider has not reported a model. Saved model: beta.',
+    );
     rerender(<AgentWatchlist {...props} prefs={prefs} offAgentIds={new Set(['agent-1'])} />);
-    expect(screen.getByText('Saved · alpha')).toBeVisible();
+    expect(screen.getByText('alpha', { exact: true, selector: 'span' })).toBeVisible();
     expect(screen.queryByText(/zeta/)).toBeNull();
     expect(order()).toEqual(['Agent Alpha', 'Agent Beta']);
     rerender(<AgentWatchlist {...props} prefs={prefs} />);
     act(() => seedProjections({ telemetry: {
       'agent-1': { ...metrics, observed_model: { ...observed, source: 'last_turn', model: 'aardvark' } },
     } }));
-    expect(screen.getByText('Last turn · aardvark')).toBeVisible();
+    expect(screen.getByText('aardvark', { exact: true })).toHaveAttribute(
+      'title', 'aardvark · Reported on the last turn. Saved model: alpha.',
+    );
     expect(order()).toEqual(['Agent Alpha', 'Agent Beta']);
   });
 
@@ -1467,7 +1475,7 @@ describe('AgentWatchlist', () => {
     );
 
     expect(screen.getByText('Antigravity')).toBeInTheDocument();
-    expect(screen.getByText('Saved · planner')).toBeVisible();
+    expect(screen.getByText('planner', { exact: true })).toBeVisible();
   });
 
   describe('drag activation', () => {

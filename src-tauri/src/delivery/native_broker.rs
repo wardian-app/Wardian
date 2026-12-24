@@ -27,7 +27,7 @@ use crate::providers::{CodexProvider, PiProvider, ProviderFactory};
 
 mod codex;
 pub(crate) use codex::shared_error as codex_shared_error;
-pub(crate) use codex::CapturedCodexStop;
+pub(crate) use codex::{CapturedCodexStop, CodexBackgroundPreparation};
 
 #[cfg(test)]
 pub(crate) use codex::shared_error as codex_shared_error_for_test;
@@ -461,13 +461,30 @@ type CodexCreationRevisionMap =
 struct CodexCreationRegistry {
     revisions: std::sync::Mutex<CodexCreationRevisionMap>,
     stopping: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    background: std::sync::Mutex<HashMap<String, std::sync::Weak<CodexBackgroundStart>>>,
+}
+
+/// The background worker retains its exact lease acquisition and generation.
+/// Cancellation and roster publication use the same short commit gate.
+#[derive(Debug)]
+pub(crate) struct CodexBackgroundStart {
+    pub(crate) generation: u64,
+    owner: wardian_core::conversation_lease::ConversationLeaseOwner,
+    request: CodexCreationRequest,
+    pub(crate) publication: Arc<Mutex<()>>,
+}
+
+impl CodexBackgroundStart {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.request.is_cancelled()
+    }
 }
 
 /// Keeps new preparations out while a retained stop owns the generation gate.
 /// Without this admission fence a new request could wait forever behind a
 /// failed stop instead of returning its retained-fence error.
 #[derive(Debug)]
-struct CodexStopAdmission {
+pub(crate) struct CodexStopAdmission {
     stopping: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     agent_id: String,
 }
@@ -494,6 +511,23 @@ struct CodexCreationRequest {
     observed_revision: u64,
 }
 
+#[derive(Debug)]
+enum CodexCreationRejection {
+    Stopping,
+    Unavailable(&'static str),
+}
+
+impl CodexCreationRejection {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Stopping => {
+                "Codex runtime is stopping; retained owner fence excludes preparation"
+            }
+            Self::Unavailable(message) => message,
+        }
+    }
+}
+
 impl CodexCreationRegistry {
     fn pause_for_stop(&self, agent_id: &str) -> Result<CodexStopAdmission, &'static str> {
         let mut stopping = self
@@ -511,18 +545,16 @@ impl CodexCreationRegistry {
         &self,
         agent_id: &str,
         generation: u64,
-    ) -> Result<CodexCreationRequest, &'static str> {
-        let stopping = self
-            .stopping
-            .lock()
-            .map_err(|_| "Codex stop admission lock poisoned")?;
+    ) -> Result<CodexCreationRequest, CodexCreationRejection> {
+        let stopping = self.stopping.lock().map_err(|_| {
+            CodexCreationRejection::Unavailable("Codex stop admission lock poisoned")
+        })?;
         if stopping.contains_key(agent_id) {
-            return Err("Codex runtime is stopping; retained owner fence excludes preparation");
+            return Err(CodexCreationRejection::Stopping);
         }
-        let mut revisions = self
-            .revisions
-            .lock()
-            .map_err(|_| "Codex creation registry lock poisoned")?;
+        let mut revisions = self.revisions.lock().map_err(|_| {
+            CodexCreationRejection::Unavailable("Codex creation registry lock poisoned")
+        })?;
         revisions.retain(|_, revision| revision.strong_count() > 0);
         let revision = revisions
             .entry((agent_id.to_owned(), generation))
@@ -670,6 +702,25 @@ impl NativeDeliveryBroker {
         &self,
         request: NativeDeliveryAdmission,
     ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
+        self.admit_record(request, false)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    /// A stored queued record can be observed again, but only its first
+    /// admission may schedule a background owner. Never replay after restart.
+    pub(crate) async fn admit_codex_start(
+        &self,
+        request: NativeDeliveryAdmission,
+    ) -> Result<(NativeDeliveryRecord, bool), NativeBrokerError> {
+        self.admit_record(request, true).await
+    }
+
+    async fn admit_record(
+        &self,
+        request: NativeDeliveryAdmission,
+        check_interaction_id: bool,
+    ) -> Result<(NativeDeliveryRecord, bool), NativeBrokerError> {
         let _mutation = self.mutation_lock.lock().await;
         if deadline_has_passed(request.deadline_at.as_deref()) {
             return Err(error(
@@ -687,6 +738,20 @@ impl NativeDeliveryBroker {
                 )
             })?;
         let canonical_hash = canonical_hash(&request);
+        if check_interaction_id {
+            if let Some(existing) =
+                wardian_core::db::native_delivery(&request.interaction_id).map_err(db_error)?
+            {
+                if existing.canonical_hash == canonical_hash {
+                    return Ok((existing, false));
+                }
+                return Err(error(
+                    NativeDeliveryErrorCode::IdempotencyConflict,
+                    "interaction already admitted with a different request",
+                    false,
+                ));
+            }
+        }
         if let Some(key) = request
             .caller_idempotency_key
             .as_deref()
@@ -702,7 +767,7 @@ impl NativeDeliveryBroker {
             .map_err(db_error)?;
             if let Some(existing) = existing {
                 if existing.canonical_hash == canonical_hash {
-                    return Ok(existing);
+                    return Ok((existing, false));
                 }
                 return Err(error(
                     NativeDeliveryErrorCode::IdempotencyConflict,
@@ -736,9 +801,29 @@ impl NativeDeliveryBroker {
             created_at: now.clone(),
             updated_at: now,
         };
-        wardian_core::db::upsert_native_delivery(&record).map_err(db_error)?;
-        self.append_evidence(&record, NativeEvidenceSource::WardianQueue, "admitted")?;
-        Ok(record)
+        Self::commit_admission(&record)?;
+        Ok((record, true))
+    }
+
+    pub(crate) async fn settle_codex_start(
+        &self,
+        id: &str,
+        phase: NativeDeliveryPhase,
+        message: String,
+    ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
+        let _mutation = self.mutation_lock.lock().await;
+        let record = self.get(id)?;
+        if record.phase.is_terminal() {
+            return Ok(record);
+        }
+        self.advance_record(
+            record,
+            phase,
+            NativeEvidenceSource::WardianQueue,
+            (None, None),
+            Some(message),
+            "codex_background_exit",
+        )
     }
 
     pub(crate) async fn dispatch_with_client_authority(
@@ -983,20 +1068,25 @@ impl NativeDeliveryBroker {
         &self,
         interaction_id: &str,
     ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
-        let record = self.get(interaction_id)?;
-        if record.phase == NativeDeliveryPhase::Queued {
-            return self
-                .advance(
-                    interaction_id,
+        let record = {
+            let _publication = self.codex_delivery_publication_lock(interaction_id).await?;
+            let mutation = self.mutation_lock.lock().await;
+            let record = self.get(interaction_id)?;
+            if record.phase == NativeDeliveryPhase::Queued {
+                let settled = self.advance_record(
+                    record,
                     NativeDeliveryPhase::Cancelled,
                     NativeEvidenceSource::Caller,
-                    None,
-                    None,
+                    (None, None),
                     Some("cancelled before provider submission".to_string()),
                     "cancel_queued",
-                )
-                .await;
-        }
+                )?;
+                drop(mutation);
+                self.signal_codex_start_cancellation(&settled)?;
+                return Ok(settled);
+            }
+            record
+        };
         let sessions = self.sessions.lock().await;
         let handle = sessions
             .get(&record.envelope.target_agent_id)
@@ -1082,16 +1172,43 @@ impl NativeDeliveryBroker {
         &self,
         interaction_id: &str,
     ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
-        self.advance(
-            interaction_id,
-            NativeDeliveryPhase::Withdrawn,
-            NativeEvidenceSource::Caller,
-            None,
-            None,
-            Some("withdrawn while still queued".to_string()),
-            "withdraw",
-        )
-        .await
+        let _publication = self.codex_delivery_publication_lock(interaction_id).await?;
+        let settled = self
+            .advance(
+                interaction_id,
+                NativeDeliveryPhase::Withdrawn,
+                NativeEvidenceSource::Caller,
+                None,
+                None,
+                Some("withdrawn while still queued".to_string()),
+                "withdraw",
+            )
+            .await?;
+        if settled.phase == NativeDeliveryPhase::Withdrawn {
+            self.signal_codex_start_cancellation(&settled)?;
+        }
+        Ok(settled)
+    }
+
+    fn signal_codex_start_cancellation(
+        &self,
+        record: &NativeDeliveryRecord,
+    ) -> Result<(), NativeBrokerError> {
+        if record.provider == "codex" {
+            self.codex_creations
+                .cancel(
+                    &record.envelope.target_agent_id,
+                    Some(record.envelope.generation),
+                )
+                .map_err(|message| {
+                    error(
+                        NativeDeliveryErrorCode::TransportUnavailable,
+                        message,
+                        false,
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     /// Close a native record that never crossed the provider boundary because
@@ -2087,11 +2204,18 @@ impl NativeDeliveryBroker {
         self: &Arc<Self>,
         spec: NativeSessionSpec,
     ) -> Result<NativeSessionHandle, NativeBrokerError> {
-        let _gate = self
-            .owner_gate(&spec.target_agent_id)
-            .await
-            .lock_owned()
-            .await;
+        let gate = self.owner_gate(&spec.target_agent_id).await;
+        let _gate = if spec.provider == "codex" {
+            gate.try_lock_owned().map_err(|_| {
+                error(
+                    NativeDeliveryErrorCode::CapabilityUnavailable,
+                    "Codex owner is starting or stopping; no provider input was sent",
+                    false,
+                )
+            })?
+        } else {
+            gate.lock_owned().await
+        };
         if spec.provider == "opencode" {
             return Err(error(
                 NativeDeliveryErrorCode::CapabilityUnavailable,
@@ -2171,7 +2295,26 @@ impl NativeDeliveryBroker {
         evidence_key: &str,
     ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
         let _mutation = self.mutation_lock.lock().await;
-        let mut record = self.get(interaction_id)?;
+        let record = self.get(interaction_id)?;
+        self.advance_record(
+            record,
+            next,
+            source,
+            (provider_request_id, provider_turn_id),
+            detail,
+            evidence_key,
+        )
+    }
+
+    fn advance_record(
+        &self,
+        mut record: NativeDeliveryRecord,
+        next: NativeDeliveryPhase,
+        source: NativeEvidenceSource,
+        (provider_request_id, provider_turn_id): (Option<String>, Option<String>),
+        detail: Option<String>,
+        evidence_key: &str,
+    ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
         let evidence = NativeDeliveryEvidence {
             interaction_id: record.envelope.interaction_id.clone(),
             message_id: record.envelope.message_id.clone(),
@@ -2211,12 +2354,7 @@ impl NativeDeliveryBroker {
         Ok(record)
     }
 
-    fn append_evidence(
-        &self,
-        record: &NativeDeliveryRecord,
-        source: NativeEvidenceSource,
-        key: &str,
-    ) -> Result<(), NativeBrokerError> {
+    fn commit_admission(record: &NativeDeliveryRecord) -> Result<(), NativeBrokerError> {
         let evidence = NativeDeliveryEvidence {
             interaction_id: record.envelope.interaction_id.clone(),
             message_id: record.envelope.message_id.clone(),
@@ -2225,13 +2363,15 @@ impl NativeDeliveryBroker {
             provider: record.provider.clone(),
             transport: record.transport.clone(),
             phase: record.phase,
-            source,
+            source: NativeEvidenceSource::WardianQueue,
             provider_request_id: record.provider_request_id.clone(),
             provider_turn_id: record.provider_turn_id.clone(),
             detail: record.detail.clone(),
             observed_at: now(),
         };
-        append_evidence_with_key(&evidence, key)
+        let event_id = native_evidence_id(&evidence, "admitted");
+        wardian_core::db::commit_native_delivery_admission(record, &event_id, &evidence)
+            .map_err(db_error)
     }
 }
 
@@ -3779,6 +3919,12 @@ fn append_evidence_with_key(
     evidence: &NativeDeliveryEvidence,
     key: &str,
 ) -> Result<(), NativeBrokerError> {
+    wardian_core::db::append_native_delivery_evidence(&native_evidence_id(evidence, key), evidence)
+        .map(|_| ())
+        .map_err(db_error)
+}
+
+fn native_evidence_id(evidence: &NativeDeliveryEvidence, key: &str) -> String {
     let event_key = format!(
         "{}:{}:{}:{}:{}",
         evidence.interaction_id,
@@ -3787,10 +3933,7 @@ fn append_evidence_with_key(
         evidence.provider_turn_id.as_deref().unwrap_or(""),
         evidence.detail.as_deref().unwrap_or("")
     );
-    let event_id = format!("nev_{:x}", Sha256::digest(event_key.as_bytes()));
-    wardian_core::db::append_native_delivery_evidence(&event_id, evidence)
-        .map(|_| ())
-        .map_err(db_error)
+    format!("nev_{:x}", Sha256::digest(event_key.as_bytes()))
 }
 
 fn protocol_request_id(value: &serde_json::Value) -> Option<String> {

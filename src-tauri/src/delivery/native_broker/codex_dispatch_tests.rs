@@ -1,8 +1,146 @@
 //! Process-free shared submission failure persistence regressions.
 use super::*;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
+
+#[tokio::test]
+async fn queued_codex_owns_one_write_and_refuses_cancelled_or_expired_bind() {
+    let _lock = crate::utils::wardian_test_env_lock_async().await;
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    wardian_core::db::init_db_at_path(&db_path).unwrap();
+    let broker = NativeDeliveryBroker::new();
+    let request = |id: &str| NativeDeliveryAdmission {
+        interaction_id: id.into(),
+        message_id: id.into(),
+        target_agent_id: "agent".into(),
+        sender_agent_id: None,
+        provider: "codex".into(),
+        generation: 7,
+        operation: NativeMessageOperation::StartTurn,
+        caller_idempotency_key: None,
+        parent_interaction_id: None,
+        deadline_at: None,
+        body: "fixture input".into(),
+    };
+    let injection = rusqlite::Connection::open(&db_path).unwrap();
+    injection.execute_batch("CREATE TRIGGER reject_queued_evidence BEFORE INSERT ON native_delivery_evidence WHEN NEW.phase = 'queued' BEGIN SELECT RAISE(FAIL, 'queued evidence unavailable'); END;").unwrap();
+    assert!(broker.admit_codex_start(request("ready")).await.is_err());
+    assert_eq!(
+        broker.get("ready").unwrap_err().code,
+        NativeDeliveryErrorCode::NotFound
+    );
+    injection
+        .execute_batch("DROP TRIGGER reject_queued_evidence")
+        .unwrap();
+    drop(injection);
+    let (ready, created) = broker.admit_codex_start(request("ready")).await.unwrap();
+    assert!(created);
+    let (observed, created) = broker.admit_codex_start(request("ready")).await.unwrap();
+    assert!(!created);
+    assert_eq!(observed.envelope, ready.envelope);
+    let (cancelled, _) = broker
+        .admit_codex_start(request("cancelled"))
+        .await
+        .unwrap();
+    broker.cancel("cancelled").await.unwrap();
+    let (mut expired, _) = broker.admit_codex_start(request("expired")).await.unwrap();
+    expired.envelope.deadline_at =
+        Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+    wardian_core::db::upsert_native_delivery(&expired).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "turn/start");
+            assert_eq!(request["params"]["clientUserMessageId"], "ready");
+            socket
+                .send(Message::Text(
+                    json!({"id":request["id"],"result":{"turn":{"id":"only-turn"}}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                socket.next().await,
+                Some(Ok(Message::Close(_))) | None
+            ));
+        });
+        let client = crate::delivery::codex_shared::CodexSharedClient::connect(
+            "agent".into(),
+            7,
+            &endpoint,
+            "test-owned-token",
+        )
+        .await
+        .unwrap();
+        client
+            .bind(&json!({"thread":{"id":"owned","canAcceptDirectInput":true,"turns":[]}}))
+            .unwrap();
+        let cancel_error = broker
+            .submit_shared_codex_input(&client, &cancelled, None)
+            .await
+            .unwrap_err();
+        assert!(!cancel_error.provider_boundary_crossed);
+        let expiry_error = broker
+            .submit_shared_codex_input(&client, &expired, None)
+            .await
+            .unwrap_err();
+        assert_eq!(expiry_error.code, NativeDeliveryErrorCode::DeadlineExpired);
+        let receipt = broker
+            .submit_shared_codex_input(&client, &ready, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt.provider_turn_id.as_deref(), Some("only-turn"));
+        assert!(broker
+            .submit_shared_codex_input(&client, &observed, None)
+            .await
+            .is_err());
+        let writer = client.hold_test_writer().await;
+        let mut late_request = request("writer-deadline");
+        late_request.deadline_at =
+            Some((chrono::Utc::now() + chrono::Duration::milliseconds(500)).to_rfc3339());
+        let (late, _) = broker.admit_codex_start(late_request).await.unwrap();
+        let sending = broker.submit_shared_codex_input(&client, &late, None);
+        tokio::pin!(sending);
+        use std::{future::Future, task::Poll};
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert_eq!(
+            broker.get("writer-deadline").unwrap().phase,
+            NativeDeliveryPhase::Dispatching
+        );
+        assert!(broker.cancel("writer-deadline").await.is_err());
+        assert_eq!(
+            broker.get("writer-deadline").unwrap().phase,
+            NativeDeliveryPhase::Dispatching
+        );
+        tokio::time::sleep(Duration::from_millis(510)).await;
+        drop(writer);
+        assert_eq!(
+            sending.await.unwrap_err().code,
+            NativeDeliveryErrorCode::DeadlineExpired
+        );
+        assert_eq!(
+            broker.get("writer-deadline").unwrap().phase,
+            NativeDeliveryPhase::Expired
+        );
+        client.close().await;
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 async fn shared_dispatch_closed_before_submit_persists_failure_without_replay() {

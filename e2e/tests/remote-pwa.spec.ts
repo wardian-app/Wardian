@@ -9,6 +9,68 @@ test.use({
   userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
 });
 
+test("Remote Watchlist uses bare model names and agent details expose the source on touch", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 625 });
+  await page.addInitScript(() => localStorage.setItem("wardian.remote.agentDefaultViewMode", "chat"));
+  const agents = [
+    {
+      session_id: "alpha", session_name: "Alpha", agent_class: "Coder", provider: "claude",
+      status: "Idle", workspace: "<agent-workspace>", latest_text: null,
+      observed_model: { model: "claude-opus-4-6", source: "last_turn" },
+    },
+    {
+      session_id: "beta", session_name: "Beta", agent_class: "Reviewer", provider: "pi",
+      status: "Idle", workspace: "<agent-workspace>", latest_text: null,
+      observed_model: { model: "openai/gpt-5.6-luna", source: "selected" },
+    },
+  ];
+  await page.route("**/remote/api/**", async (route) => {
+    const endpoint = new URL(route.request().url()).pathname;
+    const payloads: Record<string, unknown> = {
+      "/remote/api/session": { csrf_nonce: "fixture-csrf", expires_at: "2099-01-01T00:00:00Z", absolute_expires_at: "2099-01-01T00:00:00Z" },
+      "/remote/api/agents": { agents },
+      "/remote/api/watchlists": { watchlists: [], teams: [] },
+      "/remote/api/queue": { items: [] },
+      "/remote/api/automations": { automations: [] },
+      "/remote/api/agents/alpha/chat": {
+        session_id: "alpha", conversation_id: "fixture-conversation", source_epoch: null,
+        generation: "fixture-source", revision: "fixture-revision",
+        events: [], progress: "ready", unchanged: false, reset: false,
+        aliases: [], removed_ids: [], detail: null, next_before: null,
+        bytes_read: 0, records_decoded: 0,
+      },
+    };
+    await route.fulfill({ json: payloads[endpoint] ?? {} });
+  });
+  await page.routeWebSocket("**/remote/api/**", () => {});
+  await page.goto("/remote", { waitUntil: "domcontentloaded" });
+
+  const alpha = page.getByRole("button", { name: "Open Alpha details" });
+  const beta = page.getByRole("button", { name: "Open Beta details" });
+  await expect(alpha.getByText("claude-opus-4-6", { exact: true })).toBeVisible();
+  await expect(alpha).toHaveAccessibleDescription("claude-opus-4-6. Reported on the last turn.");
+  await expect(beta.getByText("openai/gpt-5.6-luna", { exact: true })).toBeVisible();
+  await expect(beta).toHaveAccessibleDescription("openai/gpt-5.6-luna. Selected in the provider.");
+
+  const screenshots = process.env.WARDIAN_MODEL_READOUT_SCREENSHOTS;
+  if (screenshots) {
+    await page.screenshot({ path: path.join(screenshots, "remote-model-roster.png"), animations: "disabled" });
+  }
+  await alpha.tap();
+  const detail = page.getByTestId("remote-agent-detail");
+  const modelReadout = detail.locator("summary").filter({ hasText: /^claude-opus-4-6$/ });
+  const source = detail.getByText("Reported on the last turn.", { exact: true });
+  await expect(modelReadout).toBeVisible();
+  await expect(source).not.toBeVisible();
+  await modelReadout.tap();
+  await expect(source).toBeVisible();
+  if (screenshots) {
+    await detail.locator("header").first().screenshot({
+      path: path.join(screenshots, "remote-model-source.png"), animations: "disabled",
+    });
+  }
+});
+
 test("remote Inbox shows the agent and workflow on each workflow outcome", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 541 });
   const now = Date.now();

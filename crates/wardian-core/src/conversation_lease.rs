@@ -7,6 +7,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
+    io::Read,
     sync::Mutex,
 };
 
@@ -349,7 +350,7 @@ fn lease_lock_path() -> Option<std::path::PathBuf> {
     lease_path().map(|path| path.with_file_name("conversation-leases.lock"))
 }
 
-fn acquire_lease_file_lock() -> Result<ConversationLeaseFileLock, String> {
+fn open_lease_lock_file() -> Result<File, String> {
     let path = lease_lock_path()
         .ok_or_else(|| "failed to resolve conversation lease lock path".to_string())?;
     if let Some(parent) = path.parent() {
@@ -357,13 +358,17 @@ fn acquire_lease_file_lock() -> Result<ConversationLeaseFileLock, String> {
             format!("failed to create conversation lease lock directory: {error}")
         })?;
     }
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(&path)
-        .map_err(|error| format!("failed to open conversation lease lock: {error}"))?;
+        .map_err(|error| format!("failed to open conversation lease lock: {error}"))
+}
+
+fn acquire_lease_file_lock() -> Result<ConversationLeaseFileLock, String> {
+    let file = open_lease_lock_file()?;
     FileExt::lock_exclusive(&file)
         .map_err(|error| format!("failed to lock conversation leases: {error}"))?;
     Ok(ConversationLeaseFileLock { file })
@@ -376,10 +381,28 @@ pub fn load_leases() -> Vec<ConversationLease> {
 /// Loads persisted leases without treating unreadable or malformed ownership
 /// state as an empty lease set. Startup recovery must fail closed on errors.
 pub fn load_leases_checked() -> Result<Vec<ConversationLease>, String> {
+    load_leases_checked_with_limit(None)
+}
+
+fn load_leases_checked_with_limit(limit: Option<u64>) -> Result<Vec<ConversationLease>, String> {
     let Some(path) = lease_path() else {
         return Err("failed to resolve conversation lease path".to_string());
     };
-    let content = match std::fs::read_to_string(path) {
+    let content = match limit.map_or_else(
+        || std::fs::read_to_string(&path),
+        |limit| {
+            let mut content = String::new();
+            File::open(&path)?
+                .take(limit + 1)
+                .read_to_string(&mut content)?;
+            if content.len() as u64 > limit {
+                return Err(std::io::Error::other(
+                    "conversation lease store exceeds inspection limit",
+                ));
+            }
+            Ok(content)
+        },
+    ) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("failed to read conversation leases: {error}")),
@@ -408,6 +431,22 @@ pub(crate) fn inspect_leases_locked<T>(
         .map_err(|_| "conversation lease lock poisoned".to_string())?;
     let _file_guard = acquire_lease_file_lock()?;
     Ok(inspect(&load_leases_checked()?))
+}
+
+/// Try a short, fail-closed inspection for observers already holding a roster
+/// barrier. A busy writer is never interpreted as an empty lease set.
+pub(crate) fn try_inspect_leases_locked<T>(
+    max_bytes: u64,
+    inspect: impl FnOnce(&[ConversationLease]) -> T,
+) -> Result<T, String> {
+    let _process_guard = LEASE_FILE_LOCK
+        .try_lock()
+        .map_err(|_| "conversation lease store is busy or poisoned".to_string())?;
+    let file = open_lease_lock_file()?;
+    FileExt::try_lock_exclusive(&file)
+        .map_err(|error| format!("conversation lease store is unavailable: {error}"))?;
+    let _file_guard = ConversationLeaseFileLock { file };
+    Ok(inspect(&load_leases_checked_with_limit(Some(max_bytes))?))
 }
 
 pub fn save_leases(leases: &[ConversationLease]) -> std::io::Result<()> {

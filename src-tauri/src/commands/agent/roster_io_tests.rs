@@ -240,6 +240,60 @@ async fn background_fixture(state: &AppState) -> crate::delivery::native_broker:
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn background_publication_checks_expiry_at_the_physical_write() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = crate::utils::wardian_test_env_lock_async().await;
+    let temp = tempfile::tempdir().expect("temp home");
+    unsafe { std::env::set_var("WARDIAN_HOME", temp.path()) };
+    let _home = WardianHomeGuard;
+    let state = std::sync::Arc::new(AppState::new());
+    let spec = background_fixture(&state).await;
+    let expired = std::sync::Arc::new(AtomicBool::new(false));
+    let check = expired.clone();
+    let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let publish_gate = gate.clone();
+    let task_state = state.clone();
+    let (probe, entered, release, supervisor) = controlled_gate();
+    let publication = tokio::spawn(async move {
+        crate::manager::ROSTER_IO_PROBE
+            .scope(
+                std::cell::RefCell::new(Some(probe)),
+                crate::manager::codex_shared::publish_background_identity(
+                    &task_state,
+                    &spec,
+                    "00000000-0000-4000-8000-000000000001",
+                    false,
+                    Some(publish_gate),
+                    move || {
+                        if check.load(Ordering::Acquire) {
+                            Err("deadline_expired".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ),
+            )
+            .await
+    });
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(3), entered).await;
+    let cancellation = gate.lock().await;
+    expired.store(true, Ordering::Release);
+    drop(cancellation);
+    let _ = release.send(());
+    supervisor.join().unwrap();
+    assert!(matches!(reached, Ok(Ok(()))));
+    assert_eq!(publication.await.unwrap().unwrap_err(), "deadline_expired");
+    assert!(!temp.path().join("settings/state.json").exists());
+    assert!(state.agents.lock().await["agent-1"]
+        .config
+        .lock()
+        .unwrap()
+        .resume_session
+        .is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_background_publication_finishes_memory_after_disk_commit() {
     let _guard = crate::utils::wardian_test_env_lock_async().await;
     let temp = tempfile::tempdir().expect("temp home");
@@ -273,6 +327,8 @@ async fn cancelled_background_publication_finishes_memory_after_disk_commit() {
                     &spec,
                     "00000000-0000-4000-8000-000000000001",
                     false,
+                    None,
+                    || Ok(()),
                 ),
             )
             .await
@@ -334,6 +390,8 @@ async fn roster_write_failures_preserve_best_effort_and_background_error_policie
         &spec,
         "00000000-0000-4000-8000-000000000001",
         false,
+        None,
+        || Ok(()),
     )
     .await
     .expect_err("background publication reports disk failure");

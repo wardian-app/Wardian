@@ -231,6 +231,11 @@ async fn write_roster<R: tauri::Runtime>(
                     {
                         return Err("Persisted removal saved identity changed".into());
                     }
+                    wardian_core::agent_roster_proof::fence_registration_epoch(
+                        &owner.home.join("state.db"),
+                        &owner.row.session_id,
+                    )
+                    .map_err(|error| error.to_string())?;
                     configs.retain(|config| config.session_id != owner.row.session_id);
                 }
                 Ok(configs)

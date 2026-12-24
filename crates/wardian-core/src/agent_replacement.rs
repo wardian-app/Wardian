@@ -98,6 +98,7 @@ pub struct ReplacementJournalGuard {
 impl ReplacementJournalGuard {
     pub fn begin(record: PendingAgentReplacement, barrier: AgentRosterBarrier) -> io::Result<Self> {
         let path = journal_path(&record.session_id)?;
+        invalidate_roster_proof(&record.session_id)?;
         write_json_atomic(&path, &record)?;
         Ok(Self {
             _lock: barrier,
@@ -164,6 +165,51 @@ impl AgentRosterBarrier {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// Enumerate journal exclusions while holding this exact barrier. A bad
+    /// directory entry or unreadable record makes completeness unprovable.
+    pub fn roster_replacement_ids(&self, limit: usize) -> io::Result<Vec<String>> {
+        let directory = journal_dir()?;
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Err(io::Error::other("replacement journal directory is invalid")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+        let mut ids = Vec::new();
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let path = item.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if ids.len() == limit || !item.file_type()?.is_file() {
+                return Err(io::Error::other(
+                    "replacement journal evidence is unavailable",
+                ));
+            }
+            use std::io::Read;
+            const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+            let mut bytes = Vec::new();
+            File::open(&path)?
+                .take(MAX_RECORD_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_RECORD_BYTES {
+                return Err(io::Error::other(
+                    "replacement journal evidence exceeds its limit",
+                ));
+            }
+            let record: PendingAgentReplacement =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if record.schema != JOURNAL_SCHEMA || journal_path(&record.session_id)? != path {
+                return Err(io::Error::other(
+                    "replacement journal identity is inconsistent",
+                ));
+            }
+            ids.push(record.session_id);
+        }
+        Ok(ids)
     }
 }
 
@@ -380,6 +426,11 @@ fn persist_config(config: &AgentConfig, created_at: Option<&str>) -> io::Result<
         },
     )
     .map_err(io::Error::other)
+}
+
+fn invalidate_roster_proof(session_id: &str) -> io::Result<()> {
+    let path = state_db_path().ok_or_else(|| io::Error::other("state.db is unavailable"))?;
+    crate::agent_roster_proof::fence_registration_epoch(&path, session_id).map_err(io::Error::other)
 }
 
 fn acquire_lock(wait: bool) -> io::Result<Option<File>> {

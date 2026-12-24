@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentConfig } from "../../types";
 import { useAgentTelemetryStore } from "../agents/useAgentTelemetryStore";
-import { observedModelFor, observedModelText } from "../../utils/observedModel";
+import { observedModelFor, observedModelName } from "../../utils/observedModel";
 import type { GardenEntityRef } from "./garden.types";
 import type { GardenSkillGlyph } from "./skillGlyphs";
 import type { TerrainChangeEntry } from "./useTerrainChanges";
@@ -88,11 +88,10 @@ function FileRecord({ path, change }: { path: string; change?: TerrainChangeEntr
 }
 
 function ModelFacts({ agent }: { agent: AgentConfig }) {
-  const observation = useAgentTelemetryStore(state =>
-    observedModelText(observedModelFor(agent, state.telemetry[agent.session_id])),
-  );
+  const observed = useAgentTelemetryStore(state => observedModelFor(agent, state.telemetry[agent.session_id]));
+  const label = observed?.source === "selected" ? "Selected model" : observed ? "Model on last turn" : "Observed model";
   return <>
-    <dt>Observed model</dt><dd>{observation}</dd>
+    <dt>{label}</dt><dd>{observedModelName(observed)}</dd>
     <dt>Saved model</dt><dd>{agent.model || "Provider default"}</dd>
   </>;
 }

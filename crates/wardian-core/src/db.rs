@@ -357,6 +357,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     crate::temporary_workers::migrate(conn)?;
     agent_messaging::migrate(conn)?;
     crate::agent_spawn::migrate(conn)?;
+    crate::agent_roster_proof::migrate(conn)?;
     Ok(())
 }
 
@@ -1649,22 +1650,44 @@ pub fn append_native_delivery_evidence(
     event_id: &str,
     evidence: &NativeDeliveryEvidence,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    get_db_conn(|conn| append_native_delivery_evidence_with_conn(conn, event_id, evidence))
+}
+
+/// Publish the initial queue row and its admission evidence together, before a
+/// caller can schedule an owner or return a durable receipt.
+pub fn commit_native_delivery_admission(
+    record: &NativeDeliveryRecord,
+    event_id: &str,
+    evidence: &NativeDeliveryEvidence,
+) -> Result<(), Box<dyn std::error::Error>> {
     get_db_conn(|conn| {
-        let json = serde_json::to_string(evidence).map_err(to_sql_error)?;
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO native_delivery_evidence (
+        let tx = conn.unchecked_transaction()?;
+        upsert_native_delivery_with_conn(&tx, record)?;
+        append_native_delivery_evidence_with_conn(&tx, event_id, evidence)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+fn append_native_delivery_evidence_with_conn(
+    conn: &Connection,
+    event_id: &str,
+    evidence: &NativeDeliveryEvidence,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let json = serde_json::to_string(evidence).map_err(to_sql_error)?;
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO native_delivery_evidence (
                 event_id, interaction_id, phase, evidence_json, observed_at
              ) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                event_id,
-                evidence.interaction_id,
-                enum_value(&evidence.phase)?,
-                json,
-                evidence.observed_at,
-            ],
-        )?;
-        Ok(inserted == 1)
-    })
+        params![
+            event_id,
+            evidence.interaction_id,
+            enum_value(&evidence.phase)?,
+            json,
+            evidence.observed_at,
+        ],
+    )?;
+    Ok(inserted == 1)
 }
 
 pub fn list_native_delivery_evidence(

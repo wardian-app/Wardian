@@ -32,6 +32,12 @@ pub enum ControlRequest {
         resource: String,
     },
     AgentList,
+    /// Complete registry evidence, available only through the live local owner.
+    OwnerRosterProof {
+        token: ControllerSecret,
+        #[serde(default)]
+        requested_agent_ids: Vec<String>,
+    },
     AgentDelete {
         target: String,
         confirm_name: String,

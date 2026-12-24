@@ -23,8 +23,18 @@ pub(super) fn dispatch(command: &Command) -> Option<i32> {
         }
     }
     if let Command::Agent(args) = command {
-        if let Err(error) = validate_agent_output(args) {
+        if let Err(error) = agent_control::validate_output(args) {
             return Some(finish(Err(error)));
+        }
+        if let Some(AgentCommand::RosterProof {
+            requested_agent_ids,
+        }) = &args.command
+        {
+            return Some(finish(
+                live::owner_roster_proof(requested_agent_ids.clone())
+                    .map_err(control_error)
+                    .and_then(render_json),
+            ));
         }
     }
     if let Command::Automation(AutomationArgs {

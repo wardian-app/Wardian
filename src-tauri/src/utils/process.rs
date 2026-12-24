@@ -599,12 +599,13 @@ impl OwnedBootstrapChild {
         command.kill_on_drop(true);
         #[cfg(windows)]
         {
-            Self::spawn_owned_with_setup(
+            Self::spawn_with_observed_setup(
                 command,
                 || Ok(()),
                 on_started,
                 |job, pid| assign_pid_to_job(job, pid, "contained child"),
                 resume_suspended_process,
+                &mut None,
                 on_setup_closed,
             )
             .map(|(child, job)| Self {
@@ -630,16 +631,25 @@ impl OwnedBootstrapChild {
         assign: impl FnOnce(&win32job::Job, u32) -> Result<(), String>,
         resume: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<(tokio::process::Child, win32job::Job), String> {
-        Self::spawn_owned_with_setup(command, before_spawn, on_started, assign, resume, || {})
+        Self::spawn_with_observed_setup(
+            command,
+            before_spawn,
+            on_started,
+            assign,
+            resume,
+            &mut None,
+            || {},
+        )
     }
 
     #[cfg(windows)]
-    fn spawn_owned_with_setup(
+    fn spawn_with_observed_setup(
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
         on_started: impl FnOnce(),
         assign: impl FnOnce(&win32job::Job, u32) -> Result<(), String>,
         resume: impl FnOnce(u32) -> Result<(), String>,
+        setup_reaper: &mut Option<tokio::task::JoinHandle<()>>,
         on_setup_closed: impl FnOnce() + Send + 'static,
     ) -> Result<(tokio::process::Child, win32job::Job), String> {
         let job = create_kill_on_close_job("contained child")?;
@@ -659,20 +669,22 @@ impl OwnedBootstrapChild {
             // Setup is synchronous, so cancellation cannot split assignment and
             // resume. Retain even an unassigned suspended child until reaped.
             let _ = child.start_kill();
-            tokio::spawn(async move {
+            *setup_reaper = Some(tokio::spawn(async move {
                 let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job.handle() as _, 1) };
                 loop {
                     let _ = child.start_kill();
+                    // Assignment or resume failed before provider execution.
+                    // Still verify closure of the original child and its Job.
                     if child.wait().await.is_ok()
                         && matches!(bootstrap_job_active_processes(&job), Ok(0))
                     {
-                        on_setup_closed();
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 drop(job);
-            });
+                on_setup_closed();
+            }));
             return Err(error);
         }
         Ok((child, job))
@@ -680,7 +692,7 @@ impl OwnedBootstrapChild {
 
     /// Launch a long-lived child and transfer its kill-on-close job together.
     /// No caller can observe the child before assignment and resume complete.
-    #[cfg(all(windows, test))]
+    #[cfg(all(test, windows))]
     pub(crate) fn spawn_contained(
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
@@ -697,28 +709,29 @@ impl OwnedBootstrapChild {
     /// Transfer a runtime child and evidence of containment established before
     /// its first instruction. Only the successful suspended launch can create
     /// this runtime job; arbitrary raw jobs cannot acquire that evidence.
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     pub(crate) fn spawn_contained_runtime(
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
     ) -> Result<(tokio::process::Child, RuntimeProcessJob), String> {
-        Self::spawn_registered_runtime(command, before_spawn, || {}, || {})
+        Self::spawn_contained_runtime_with_reaper(command, before_spawn, || {}, &mut None)
     }
 
     #[cfg(windows)]
-    pub(crate) fn spawn_registered_runtime(
+    pub(crate) fn spawn_contained_runtime_with_reaper(
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
         on_started: impl FnOnce(),
-        on_setup_closed: impl FnOnce() + Send + 'static,
+        setup_reaper: &mut Option<tokio::task::JoinHandle<()>>,
     ) -> Result<(tokio::process::Child, RuntimeProcessJob), String> {
-        Self::spawn_owned_with_setup(
+        Self::spawn_with_observed_setup(
             command,
             before_spawn,
             on_started,
             |job, pid| assign_pid_to_job(job, pid, "contained child"),
             resume_suspended_process,
-            on_setup_closed,
+            setup_reaper,
+            || {},
         )
         .map(|(child, job)| {
             (

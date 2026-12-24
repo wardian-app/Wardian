@@ -56,7 +56,7 @@ pub(super) struct OwnerStartTimings {
     socket_wait_diagnostic: Option<SocketWaitDiagnostic>,
     socket_wait_resources: Value,
     socket_wait_job: Value,
-    socket_wait_backfill_advances: u32,
+    socket_wait_backfill: Value,
     proxy_connect: std::time::Duration,
     initialize: std::time::Duration,
     launch_model: std::time::Duration,
@@ -90,8 +90,11 @@ impl SocketWaitOutcome {
             Self::TimedOut => Err(CodexSharedError::unsupported(
                 "Codex local socket startup timed out",
             )),
-            Self::ChildExited | Self::ChildStatusUnavailable => Err(CodexSharedError::unsupported(
+            Self::ChildExited => Err(CodexSharedError::unsupported(
                 "captured Codex daemon is no longer alive",
+            )),
+            Self::ChildStatusUnavailable => Err(CodexSharedError::unsupported(
+                "captured Codex daemon liveness could not be verified",
             )),
             Self::Cancelled => Err(CodexSharedError::unsupported(
                 "Codex owner startup cancelled",
@@ -240,7 +243,7 @@ impl OwnerStartTimings {
 habitat_ms={} codex_home_ms={} compact_home_ms={} codex_projection_ms={} messaging_ms={} \
             socket_recovery_ms={} launch_config_ms={} child_spawn_ms={} \
             stderr_diagnostic={} socket_wait_ms={} \
-            socket_wait_diagnostic={} socket_wait_resources={} proxy_connect_ms={} initialize_ms={} launch_model_ms={} reviewer_checkpoint_ms={} socket_wait_job={} socket_wait_backfill_advances={}",
+            socket_wait_diagnostic={} socket_wait_resources={} proxy_connect_ms={} initialize_ms={} launch_model_ms={} reviewer_checkpoint_ms={} socket_wait_job={} socket_wait_backfill_advances={} socket_wait_backfill={}",
             self.total.as_millis(),
             self.quiescent.as_millis(),
             self.home_preparation.as_millis(),
@@ -261,7 +264,8 @@ habitat_ms={} codex_home_ms={} compact_home_ms={} codex_projection_ms={} messagi
             self.launch_model.as_millis(),
             self.reviewer_checkpoint.as_millis(),
             self.socket_wait_job,
-            self.socket_wait_backfill_advances,
+            self.socket_wait_backfill["advances"].as_u64().unwrap_or_default(),
+            self.socket_wait_backfill,
         ));
     }
 }
@@ -532,7 +536,46 @@ impl CodexSharedOwner {
         spec: &NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
+        queued_deadline: Option<tokio::time::Instant>,
         cancelled: impl std::future::Future<Output = ()>,
+        registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
+    ) -> Result<Arc<Self>, CodexSharedError> {
+        let interruption = std::sync::OnceLock::new();
+        let cancelled = async {
+            if let Some(deadline) = queued_deadline {
+                let code = tokio::select! {
+                    biased;
+                    _ = cancelled => "cancelled_before_submit",
+                    _ = tokio::time::sleep_until(deadline) => "deadline_expired",
+                };
+                let _ = interruption.set(code);
+            } else {
+                cancelled.await;
+            }
+        };
+        Self::start_inner(
+            spec,
+            codex_launch_context,
+            recovery_heartbeat,
+            queued_deadline,
+            cancelled,
+            registered,
+        )
+        .await
+        .map_err(|error| match interruption.get() {
+            Some(&code) if !error.provider_boundary_crossed => {
+                CodexSharedError::startup_interrupted(code)
+            }
+            _ => error,
+        })
+    }
+
+    async fn start_inner(
+        spec: &NativeSessionSpec,
+        codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
+        recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
+        queued_deadline: Option<tokio::time::Instant>,
+        cancelled: impl Future<Output = ()>,
         registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<Arc<Self>, CodexSharedError> {
         if spec.provider != "codex" || spec.target_agent_id != spec.config.session_id {
@@ -725,6 +768,8 @@ impl CodexSharedOwner {
         }
         let child_spawn_at = std::time::Instant::now();
         let mut started = false;
+        #[cfg(windows)]
+        let mut setup_reaper = None;
         let spawned = spawn_codex_owner_at_lease_boundary(spec, recovery_heartbeat, || {
             let check = || -> Result<(), String> {
                 if cancelled.as_mut().now_or_never().is_some() {
@@ -737,24 +782,12 @@ impl CodexSharedOwner {
             };
             #[cfg(windows)]
             {
-                if let Some(registered) = &registered {
-                    let setup_ownership = registered.ownership.clone();
-                    crate::utils::process::OwnedBootstrapChild::spawn_registered_runtime(
-                        &mut command,
-                        check,
-                        || started = true,
-                        move || {
-                            let _ = setup_ownership.record_closure(
-                                wardian_core::db::registered_dispatch::DispatchClosure::ProcessClosed,
-                            );
-                        },
-                    )
-                } else {
-                    crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
-                        &mut command,
-                        check,
-                    )
-                }
+                crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime_with_reaper(
+                    &mut command,
+                    check,
+                    || started = true,
+                    &mut setup_reaper,
+                )
             }
             #[cfg(not(windows))]
             {
@@ -766,22 +799,37 @@ impl CodexSharedOwner {
                     .map_err(|error| error.to_string())
             }
         });
+        // After attempted creation, the detached startup worker owns the child
+        // or its setup reaper. Stop and ownership changes can now acquire the
+        // lifecycle gate while exact closure remains fenced by the attempt.
+        drop(client_permit);
+        drop(registered_gate);
         let spawned = match spawned {
             Ok(child) => child,
             Err(error) => {
+                #[cfg(windows)]
+                if let Some(reaper) = setup_reaper {
+                    if reaper.await.is_err() {
+                        crate::manager::log_debug(
+                            "[WARDIAN] Codex suspended-child retirement was not confirmed",
+                        );
+                        std::future::pending::<()>().await;
+                    }
+                }
                 restore_launch_overlay(&mut launch_config)?;
                 if let Some(registered) = &registered {
-                    if !started {
-                        registered
-                            .ownership
-                            .record_closure(
-                                wardian_core::db::registered_dispatch::DispatchClosure::NoChild,
-                            )
-                            .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
-                    }
-                    return Err(CodexSharedError::uncertain(format!(
-                        "Codex owner spawn outcome is unconfirmed: {error}"
-                    )));
+                    use wardian_core::db::registered_dispatch::DispatchClosure;
+                    // A started Windows child is returned here only after its
+                    // suspended launch failed. The exact reaper joined above.
+                    let closure = if started {
+                        DispatchClosure::ProcessClosed
+                    } else {
+                        DispatchClosure::NoChild
+                    };
+                    registered
+                        .ownership
+                        .record_closure(closure)
+                        .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
                 }
                 return Err(CodexSharedError::unsupported(format!(
                     "Codex owner did not start: {error}"
@@ -796,9 +844,6 @@ impl CodexSharedOwner {
         let child_pid = child
             .id()
             .expect("newly spawned Codex owner must have a process identifier");
-        // The detached startup owner now has the exact process and lease.
-        drop(client_permit);
-        drop(registered_gate);
         let stderr = child
             .stderr
             .take()
@@ -812,15 +857,16 @@ impl CodexSharedOwner {
         let start = async {
             // A private socket must appear while our daemon is alive. No controller
             // RPC is retried, and a proxy handshake failure is final.
-            // Fix the ordinary deadline before sampling. Only verified cold
-            // index progress can qualify this owner for the bounded grace period.
+            // A queued operation owns its original deadline. Checkpoint reads
+            // can describe this wait, but cannot shorten or extend it.
             let socket_deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
             let resources = startup_resources::StartupResourceObserver::start(&child);
             #[cfg(windows)]
-            let (socket_wait, backfill_advances) = startup_backfill::BackfillProbe::new(backfill_home)
+            let (socket_wait, backfill) = startup_backfill::BackfillProbe::new(backfill_home)
                 .wait_for_socket(
                     &socket,
                     socket_deadline,
+                    queued_deadline,
                     async { let _ = (&mut cancelled).await; },
                     || observe_child_liveness(&mut child),
                 )
@@ -829,6 +875,7 @@ impl CodexSharedOwner {
             let socket_wait = observe_socket_wait(
                 &socket,
                 socket_deadline,
+                queued_deadline,
                 async { let _ = (&mut cancelled).await; },
                 || observe_child_liveness(&mut child),
                 |_| false,
@@ -839,7 +886,10 @@ impl CodexSharedOwner {
             #[cfg(windows)]
             {
                 timings.socket_wait_job = json!(job.startup_accounting());
-                timings.socket_wait_backfill_advances = backfill_advances;
+                timings.socket_wait_backfill = backfill;
+            }
+            if queued_deadline.is_some() && socket_wait.outcome == SocketWaitOutcome::TimedOut {
+                return Err(CodexSharedError::startup_interrupted("deadline_expired"));
             }
             socket_wait.outcome.into_result()?;
             let mut proxy_command = Command::new(&program);
@@ -943,7 +993,9 @@ impl CodexSharedOwner {
             tokio::select! {
                 biased;
                 _ = &mut cancelled => Err(CodexSharedError::unsupported("Codex initialization cancelled; no task submitted")),
-                result = initialize => result,
+                result = tokio::time::timeout_at(initialization_deadline, initialize) => {
+                    result.map_err(|_| CodexSharedError::unsupported("Codex post-bind initialization timed out"))?
+                },
             }
         }.await;
         if start.is_ok() {
@@ -988,43 +1040,37 @@ impl CodexSharedOwner {
                 if let Some(client) = connected {
                     client.close().await;
                 }
-                if let Some(registered) = registered {
-                    loop {
-                        #[cfg(windows)]
-                        let closed = job.stop_and_join_tokio(&mut child).await;
-                        #[cfg(unix)]
-                        let closed = crate::utils::process::join_owned_process_group(
-                            &mut child,
-                            child_pid,
-                            tokio::time::Instant::now() + Duration::from_secs(1),
-                        )
-                        .await;
-                        #[cfg(not(any(windows, unix)))]
-                        let closed: Result<(), String> =
-                            Err("Registered closure is unavailable".into());
-                        if closed.is_ok() {
-                            break;
-                        }
+                #[cfg(windows)]
+                join_starting_job(&job, &mut child).await;
+                #[cfg(unix)]
+                if registered.is_some() {
+                    while let Err(error) = crate::utils::process::join_owned_process_group(
+                        &mut child,
+                        child_pid,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                    )
+                    .await
+                    {
+                        crate::manager::log_debug(&format!(
+                            "[WARDIAN] Codex startup process group retirement pending: {error}"
+                        ));
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
+                } else {
+                    unsafe {
+                        libc::kill(-(child_pid as i32), libc::SIGKILL);
+                    }
+                    terminate_starting_child(&mut child).await;
+                }
+                #[cfg(not(any(windows, unix)))]
+                terminate_starting_child(&mut child).await;
+                if let Some(registered) = registered {
                     registered
                         .ownership
                         .record_closure(
                             wardian_core::db::registered_dispatch::DispatchClosure::ProcessClosed,
                         )
                         .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
-                    #[cfg(windows)]
-                    drop(job);
-                } else {
-                    #[cfg(windows)]
-                    drop(job);
-                    #[cfg(unix)]
-                    {
-                        unsafe {
-                            libc::kill(-(child_pid as i32), libc::SIGKILL);
-                        }
-                    }
-                    terminate_starting_child(&mut child).await;
                 }
                 timings.record_stderr_diagnostic(stderr_capture.finish_startup().await);
                 restore_launch_overlay(&mut launch_config)?;
@@ -1225,6 +1271,7 @@ fn restore_launch_overlay(
 pub(super) async fn observe_socket_wait<C, F>(
     socket: &std::path::Path,
     deadline: tokio::time::Instant,
+    queued_deadline: Option<tokio::time::Instant>,
     cancelled: C,
     mut child_liveness: F,
     observe_backfill: impl FnMut(tokio::time::Instant) -> bool,
@@ -1238,7 +1285,7 @@ where
     let mut outcome = tokio::select! {
         biased;
         _ = &mut cancelled => SocketWaitOutcome::Cancelled,
-        outcome = wait_for_socket(|| socket_presence(socket), deadline, &mut child_liveness, observe_backfill) => outcome,
+        outcome = wait_for_socket(|| socket_presence(socket), deadline, queued_deadline, &mut child_liveness, observe_backfill) => outcome,
     };
     // A cancellation or exit can arrive during a synchronous socket lookup.
     let child_liveness = child_liveness();
@@ -1263,10 +1310,11 @@ where
 async fn wait_for_socket(
     mut lookup: impl FnMut() -> SocketPresence,
     deadline: tokio::time::Instant,
+    queued_deadline: Option<tokio::time::Instant>,
     mut child_liveness: impl FnMut() -> ChildLiveness,
     mut observe_backfill: impl FnMut(tokio::time::Instant) -> bool,
 ) -> SocketWaitOutcome {
-    let hard_deadline = deadline + MAX_BACKFILL_EXTENSION;
+    let hard_deadline = queued_deadline.unwrap_or(deadline + MAX_BACKFILL_EXTENSION);
     loop {
         if let Some(failure) = child_liveness().failure() {
             return failure;
@@ -1279,18 +1327,18 @@ async fn wait_for_socket(
         if observed_at >= hard_deadline {
             return SocketWaitOutcome::TimedOut;
         }
-        if present && observed_at < deadline {
+        if present && (queued_deadline.is_some() || observed_at < deadline) {
             return SocketWaitOutcome::Ready;
         }
         let progressing = observe_backfill(observed_at);
         let now = tokio::time::Instant::now();
-        if now >= hard_deadline || (now >= deadline && !progressing) {
+        if now >= hard_deadline || (queued_deadline.is_none() && now >= deadline && !progressing) {
             return SocketWaitOutcome::TimedOut;
         }
         if present {
             return SocketWaitOutcome::Ready;
         }
-        let next_deadline = if now < deadline {
+        let next_deadline = if queued_deadline.is_none() && now < deadline {
             deadline
         } else {
             hard_deadline
@@ -1314,6 +1362,7 @@ async fn socket_lookup_cannot_admit_readiness_after_hard_deadline() {
             SocketPresence::Present
         },
         hard_deadline - MAX_BACKFILL_EXTENSION,
+        None,
         || ChildLiveness::Alive,
         |_| true,
     )
@@ -1338,8 +1387,21 @@ fn observe_child_liveness(child: &mut Child) -> ChildLiveness {
     }
 }
 
+/// Keep the original child and Job together until the kernel confirms that
+/// the whole tree is empty. The broker retains the startup slot while retrying.
+#[cfg(windows)]
+async fn join_starting_job(job: &crate::utils::process::RuntimeProcessJob, child: &mut Child) {
+    while let Err(error) = job.stop_and_join_tokio(child).await {
+        crate::manager::log_debug(&format!(
+            "[WARDIAN] Codex startup tree retirement pending: {error}"
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Initialization is a non-cancelled owner task holding the generation gate.
 /// Never release that gate after a best-effort kill without observing exit.
+#[cfg(not(windows))]
 async fn terminate_starting_child(child: &mut Child) {
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {

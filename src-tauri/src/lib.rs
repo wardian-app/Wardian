@@ -1139,11 +1139,13 @@ pub fn run() {
                         }
                     }
                 }
-                // With no saved roster there is nothing to restore. A roster that
-                // exists but could not be read or parsed stays unvouched: its
-                // agents may still exist, so their absence proves nothing.
-                // Idempotent after the pass-1 mark above.
-                if saved_roster_was_absent {
+                let empty_roster_initialized = match wardian_home.as_deref() {
+                    Some(home) if saved_roster_was_absent => {
+                        commands::agent_roster::initialize_empty_roster(home).await
+                    }
+                    _ => false,
+                };
+                if empty_roster_initialized {
                     commands::agent_roster::mark_agent_roster_restored(&app_handle);
                 }
                 for recovered in recovered_replacements {
@@ -1175,7 +1177,7 @@ pub fn run() {
                 }
                 if commands::agent_roster::automation_startup_ready(
                     roster_restore_persisted,
-                    saved_roster_was_absent,
+                    empty_roster_initialized,
                 ) {
                     crate::automation::schedule::start_scheduler(app_handle.clone()).await;
                     crate::automation::listener::start(app_handle.clone()).await;

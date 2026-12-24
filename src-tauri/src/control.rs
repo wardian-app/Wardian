@@ -4,6 +4,7 @@ mod archive_adoption;
 mod archive_vacancy;
 mod hold_release;
 mod operator;
+pub(crate) mod owner_roster_proof;
 mod pi_startup;
 use pi_startup::pi_output_has_startup_ready_prompt;
 
@@ -21,6 +22,7 @@ mod chat_prompt;
 mod codex_background;
 mod headless_delivery;
 mod message_delivery;
+mod native_delivery;
 use crate::remote::operations::inbox_list_control as list_inbox_control;
 use crate::state::conversation_archive::{
     effective_conversation_logging, ConversationArchiveContext,
@@ -34,8 +36,16 @@ pub(crate) use chat_prompt::{
     check_chat_attachment_target, deliver_prompt_to_agent_with_chat_receipt,
     deliver_remote_client_message,
 };
+pub(crate) use codex_background::stop_queued_codex_before_pause;
 use headless_delivery::deliver_headless_message;
 use message_delivery::deliver_message_to_target_with_delivery_options;
+#[cfg(test)]
+use message_delivery::{
+    decide_delivery_route, should_route_native_without_live_surface, DeliveryRoute,
+};
+use native_delivery::{
+    deliver_native_message, dispatch_admitted_native_message, native_delivery_failure_detail,
+};
 use std::{
     fmt,
     path::PathBuf,
@@ -230,14 +240,6 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
             token,
             resource,
         } => agent_messaging::handle_controller(app, request, token, resource).await,
-        ControlRequest::RemoteClientPairingOffer { client_origin } => ok_json(
-            &crate::commands::remote::create_remote_client_pairing_offer(
-                app.clone(),
-                client_origin,
-            )
-            .await
-            .map_err(ControlError::request_failed)?,
-        ),
         ControlRequest::AgentMessaging { request, origin } => {
             agent_messaging::handle(app, request, origin).await
         }
@@ -425,6 +427,8 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
             ok_json(&OkResponse::new())
         }
         request @ (ControlRequest::AgentRename { .. }
+        | ControlRequest::OwnerRosterProof { .. }
+        | ControlRequest::RemoteClientPairingOffer { .. }
         | ControlRequest::AgentReleaseHold { .. }
         | ControlRequest::AgentAdoptArchive { .. }
         | ControlRequest::AgentArchiveVacancy { .. }
@@ -1576,112 +1580,6 @@ fn native_delivery_capabilities_response(
     }
 }
 
-fn should_route_native_without_live_surface(
-    provider: &str,
-    input_mode: MessageInputMode,
-    queue_policy: QueuePolicy,
-    live_surface_available: bool,
-) -> bool {
-    !live_surface_available
-        && input_mode == MessageInputMode::Message
-        && matches!(queue_policy, QueuePolicy::QueueIfBusy)
-        // These routes can use only a lifecycle-prepared owner. A retained
-        // Claude or Antigravity stream would create another provider process.
-        && matches!(provider, "codex" | "opencode" | "pi")
-}
-
-fn provider_idle_status_allows_live_delivery(
-    info: &DeliveryTargetInfo,
-    queue_policy: QueuePolicy,
-) -> bool {
-    matches!(queue_policy, QueuePolicy::LiveOnly)
-        && info.provider == "claude"
-        && info.status == "idle"
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeliveryRoute {
-    Live,
-    Native,
-    Headless,
-    Reject { failure: &'static str },
-}
-
-fn decide_delivery_route(
-    admission: crate::delivery::admission::AgentAdmission,
-    input_mode: MessageInputMode,
-    queue_policy: QueuePolicy,
-    approval_action: Option<&ApprovalAction>,
-) -> DeliveryRoute {
-    use crate::delivery::admission::AgentAdmission;
-
-    if matches!(
-        admission,
-        AgentAdmission::Leased | AgentAdmission::LeaseUnavailable
-    ) {
-        return DeliveryRoute::Reject {
-            failure: admission.failure_code(),
-        };
-    }
-    if input_mode == MessageInputMode::ApprovalAction {
-        return if approval_action.is_some() && admission == AgentAdmission::ApprovalRequired {
-            DeliveryRoute::Live
-        } else {
-            DeliveryRoute::Reject {
-                failure: "not_input_ready",
-            }
-        };
-    }
-    if matches!(queue_policy, QueuePolicy::MailboxOnly) {
-        return DeliveryRoute::Reject {
-            failure: "mailbox_only",
-        };
-    }
-
-    match admission {
-        AgentAdmission::Ready => DeliveryRoute::Live,
-        AgentAdmission::Busy => match queue_policy {
-            QueuePolicy::QueueIfBusy => DeliveryRoute::Reject {
-                failure: "target_processing",
-            },
-            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                failure: "not_input_ready",
-            },
-            QueuePolicy::MailboxOnly => unreachable!("handled above"),
-        },
-        AgentAdmission::ApprovalRequired => {
-            if matches!(queue_policy, QueuePolicy::QueueIfBusy)
-                && input_mode == MessageInputMode::Message
-            {
-                DeliveryRoute::Reject {
-                    failure: "target_action_required",
-                }
-            } else {
-                DeliveryRoute::Reject {
-                    failure: "not_input_ready",
-                }
-            }
-        }
-        AgentAdmission::Dormant => match queue_policy {
-            QueuePolicy::QueueIfBusy if input_mode == MessageInputMode::Message => {
-                DeliveryRoute::Headless
-            }
-            QueuePolicy::QueueIfBusy | QueuePolicy::MailboxOnly => DeliveryRoute::Reject {
-                failure: "queued_not_live",
-            },
-            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                failure: "target_not_live",
-            },
-        },
-        AgentAdmission::Failed
-        | AgentAdmission::Leased
-        | AgentAdmission::LeaseUnavailable
-        | AgentAdmission::NotReady => DeliveryRoute::Reject {
-            failure: admission.failure_code(),
-        },
-    }
-}
-
 fn status_uses_headless_delivery(status: &str) -> bool {
     crate::delivery::admission::AgentAdmission::decide(status, false, false)
         == crate::delivery::admission::AgentAdmission::Dormant
@@ -1747,6 +1645,7 @@ where
 }
 
 enum HeadlessMessageDelivery {
+    Queued(Box<DeliveryDetail>),
     Completed(Box<DeliveryDetail>),
     Rejected(Box<DeliveryTargetInfo>, &'static str),
 }
@@ -3401,6 +3300,9 @@ fn native_broker_control_error(
             "invalid_delivery_transition"
         }
         wardian_core::native_transport::NativeDeliveryErrorCode::NotFound => "not_found",
+        wardian_core::native_transport::NativeDeliveryErrorCode::CancelledBeforeSubmit => {
+            "cancelled_before_submit"
+        }
     };
     ControlError::coded(code, error.message).with_details(serde_json::json!({
         "provider_boundary_crossed": error.provider_boundary_crossed,

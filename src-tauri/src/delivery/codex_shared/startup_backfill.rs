@@ -102,6 +102,7 @@ struct Progress {
     high_water: Option<String>,
     comparable_at: Option<Instant>,
     last_advance: Option<Instant>,
+    last_observed_advance: Option<Instant>,
     advances: u32,
 }
 
@@ -140,6 +141,7 @@ impl Progress {
             self.comparable_at = Some(sampled_at);
             if comparable && ordering == Some(Ordering::Greater) {
                 self.last_advance = Some(sampled_at);
+                self.last_observed_advance = Some(sampled_at);
                 self.advances = self.advances.saturating_add(1);
             }
         }
@@ -163,6 +165,8 @@ pub(super) struct BackfillProbe {
     pending: Option<JoinHandle<Option<Checkpoint>>>,
     sampled_at: Option<Instant>,
     progress: Progress,
+    slow_reads: u32,
+    pending_was_slow: bool,
 }
 
 impl BackfillProbe {
@@ -177,13 +181,15 @@ impl BackfillProbe {
         mut self,
         socket: &Path,
         deadline: Instant,
+        queued_deadline: Option<Instant>,
         cancelled: impl Future<Output = ()>,
         mut child_liveness: impl FnMut() -> ChildLiveness,
-    ) -> (SocketWaitDiagnostic, u32) {
+    ) -> (SocketWaitDiagnostic, serde_json::Value) {
         tokio::pin!(cancelled);
         let mut diagnostic = observe_socket_wait(
             socket,
             deadline,
+            queued_deadline,
             &mut cancelled,
             &mut child_liveness,
             |now| self.poll(now),
@@ -193,6 +199,11 @@ impl BackfillProbe {
         // on its own, so terminal startup can reap the child and let Stop finish.
         if let Some(pending) = &self.pending {
             pending.abort();
+        }
+        if queued_deadline.is_some() {
+            // The read owns its preparation fence until it exits. Neither its
+            // completion nor a recent checkpoint is required for the proxy.
+            return (diagnostic, self.diagnostic());
         }
         let hard_deadline = deadline + MAX_BACKFILL_EXTENSION;
         while diagnostic.outcome == SocketWaitOutcome::Ready {
@@ -223,7 +234,16 @@ impl BackfillProbe {
                 ) => {}
             }
         }
-        (diagnostic, self.progress.advances)
+        (diagnostic, self.diagnostic())
+    }
+
+    fn diagnostic(&self) -> serde_json::Value {
+        serde_json::json!({
+            "advances": self.progress.advances,
+            "last_advance_age_ms": self.progress.last_observed_advance.map(|at| Instant::now().saturating_duration_since(at).as_millis()),
+            "slow_reads": self.slow_reads,
+            "read_in_flight": self.pending.is_some(),
+        })
     }
 
     fn poll(&mut self, now: Instant) -> bool {
@@ -244,10 +264,15 @@ impl BackfillProbe {
             .is_none_or(|at| now.saturating_duration_since(at) >= POLL_INTERVAL)
         {
             if self.pending.is_some() {
+                if !self.pending_was_slow {
+                    self.slow_reads = self.slow_reads.saturating_add(1);
+                    self.pending_was_slow = true;
+                }
                 self.progress.invalidate_timing();
                 return false;
             }
             self.sampled_at = Some(now);
+            self.pending_was_slow = false;
             self.pending = home.start_read(read_checkpoint);
             if self.pending.is_none() {
                 self.progress.invalidate_timing();
@@ -445,15 +470,19 @@ mod tests {
                     .wait_for_socket(
                         &socket,
                         deadline,
+                        None,
                         async {
                             let _ = cancelled.await;
                         },
                         || super::super::observe_child_liveness(&mut child),
                     )
                     .await;
-                drop(job);
-                super::super::terminate_starting_child(&mut child).await;
+                super::super::join_starting_job(&job, &mut child).await;
                 assert!(child.try_wait().unwrap().is_some());
+                assert_eq!(
+                    serde_json::json!(job.startup_accounting())["active_processes"],
+                    0
+                );
                 diagnostic
             };
             let stop = async {
@@ -499,7 +528,13 @@ mod tests {
         use tokio::sync::oneshot;
         use SocketWaitOutcome::{Cancelled, ChildExited, Ready, TimedOut};
 
-        for expected in [Ready, Cancelled, ChildExited, TimedOut] {
+        for (expected, queued) in [
+            (Ready, false),
+            (Cancelled, false),
+            (ChildExited, false),
+            (TimedOut, false),
+            (Ready, true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let home = directory.path();
             let socket = home.join("control.sock");
@@ -529,18 +564,29 @@ mod tests {
                     last_advance: Some(now),
                     ..Progress::default()
                 },
+                ..BackfillProbe::default()
             };
             let alive = Cell::new(ChildLiveness::Alive);
             let (cancel, cancelled) = oneshot::channel::<()>();
             let startup = probe.wait_for_socket(
                 &socket,
                 deadline,
+                queued.then_some(now + Duration::from_secs(300)),
                 async {
                     let _ = cancelled.await;
                 },
                 || alive.get(),
             );
             tokio::pin!(startup);
+            if queued {
+                let ready = std::future::poll_fn(|cx| Poll::Ready(startup.as_mut().poll(cx))).await;
+                assert!(
+                    matches!(ready, Poll::Ready((diagnostic, evidence)) if diagnostic.outcome == Ready && evidence["read_in_flight"] == true)
+                );
+                assert!(acquire_preparation(home, "agent").is_err());
+                release.send(()).unwrap();
+                continue;
+            }
             assert!(
                 std::future::poll_fn(|cx| Poll::Ready(startup.as_mut().poll(cx)))
                     .await
@@ -601,10 +647,13 @@ mod tests {
                 };
                 let home = tempfile::tempdir().unwrap();
                 let socket = home.path().join("control.sock");
-                let startup =
-                    probe.wait_for_socket(&socket, Instant::now(), std::future::pending(), || {
-                        ChildLiveness::Alive
-                    });
+                let startup = probe.wait_for_socket(
+                    &socket,
+                    Instant::now(),
+                    None,
+                    std::future::pending(),
+                    || ChildLiveness::Alive,
+                );
                 tokio::pin!(startup);
                 let selected =
                     std::future::poll_fn(|cx| Poll::Ready(startup.as_mut().poll(cx))).await;
@@ -765,6 +814,7 @@ mod tests {
                 observe_socket_wait(
                     &socket,
                     deadline,
+                    None,
                     std::future::pending(),
                     || ChildLiveness::Alive,
                     |now| {

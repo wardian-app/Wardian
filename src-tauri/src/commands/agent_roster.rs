@@ -43,6 +43,18 @@ pub(crate) fn mark_agent_roster_restored(app: &AppHandle) {
     }
 }
 
+pub(crate) async fn initialize_empty_roster(home: &std::path::Path) -> bool {
+    match crate::manager::roster_io::initialize_empty_saved_roster(home.to_path_buf()).await {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            crate::manager::log_debug(&format!(
+                "[WARDIAN] Failed to initialize empty agent roster: {error}"
+            ));
+            false
+        }
+    }
+}
+
 /// Whether the Wardian home is known and has no saved roster to restore.
 ///
 /// Only a confirmed absence lets startup vouch for the roster without
@@ -61,9 +73,9 @@ pub(crate) fn saved_roster_absent(wardian_home: Option<&std::path::Path>) -> boo
 
 pub(crate) fn automation_startup_ready(
     roster_restore_persisted: bool,
-    saved_roster_was_absent: bool,
+    empty_roster_initialized: bool,
 ) -> bool {
-    roster_restore_persisted || saved_roster_was_absent
+    roster_restore_persisted || empty_roster_initialized
 }
 
 fn roster_restored(state: &AppState) -> bool {

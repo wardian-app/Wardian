@@ -2,12 +2,17 @@
 //!
 //! The caller owns the workspace execution guard. This module keeps the
 //! conversation lease until the exact shared owner exits, on every outcome.
-use super::message_delivery::{deliver_native_message, native_delivery_failure_detail};
 use super::*;
-use crate::delivery::native_broker::{NativeBrokerError, NativeSessionSpec};
+use crate::delivery::native_broker::{
+    CodexBackgroundPreparation, CodexBackgroundStart, NativeBrokerError, NativeSessionSpec,
+};
 use crate::delivery::registered_process::{CodexDispatchCleanup, RegisteredProcessStart};
+use tokio::time::Instant;
+use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
 use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
-use wardian_core::native_transport::{NativeDeliveryErrorCode, NativeDeliveryPhase};
+use wardian_core::native_transport::{
+    NativeDeliveryErrorCode, NativeDeliveryPhase, NativeDeliveryRecord,
+};
 
 fn failure(message: impl Into<String>, crossed: bool) -> NativeBrokerError {
     NativeBrokerError {
@@ -36,44 +41,96 @@ fn renew(owner: &ConversationLeaseOwner) -> Result<(), NativeBrokerError> {
     }
 }
 
-pub(super) async fn deliver(
+/// Stop a local background owner bound to the exact pause-blocking acquisition.
+/// A lease belonging to a different runtime stays under ordinary admission.
+pub(crate) async fn stop_queued_codex_before_pause(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<Option<crate::delivery::native_broker::CodexStopAdmission>, String> {
+    // Registration happens under this short gate on both background routes.
+    // Drop it before waiting for cleanup or taking the publication gate.
+    let lifecycle = state.lock_agent_lifecycle(agent_id).await;
+    let info = delivery_target_info(state, agent_id)
+        .await
+        .map_err(|error| error.message)?;
+    if info.provider != "codex" || !info.config.is_off {
+        return Ok(None);
+    }
+    let leases = wardian_core::conversation_lease::load_leases_checked()?;
+    let conflict = wardian_core::conversation_lease::find_active_conflict(
+        &leases,
+        agent_id,
+        info.resume_session.as_deref().unwrap_or_default(),
+        &chrono::Utc::now().to_rfc3339(),
+    );
+    let Some(lease) = conflict.filter(|lease| {
+        lease.owner_kind == "message_delivery"
+            && lease.agent_id == agent_id
+            && lease.provider == "codex"
+    }) else {
+        return Ok(None);
+    };
+    let broker = &state.native_delivery;
+    let Some(generation) = state
+        .interactions
+        .current_provider_input_generation(agent_id)
+        .await
+    else {
+        return Ok(None);
+    };
+    let acquisition = lease.owner();
+    let Some(start) = broker.exact_codex_background_start(agent_id, &acquisition) else {
+        return Ok(None);
+    };
+    if start.generation != generation {
+        return Ok(None);
+    }
+    let fence = broker.fence_codex_start_for_pause(agent_id)?;
+    drop(lifecycle);
+    broker
+        .signal_codex_background_stop(agent_id, &start)
+        .await?;
+    broker
+        .dispose_codex_generation(agent_id, generation)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !wardian_core::conversation_lease::load_leases_checked()?
+                .iter()
+                .any(|lease| lease.owner() == acquisition)
+            {
+                return Ok::<(), String>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        "Codex delivery cleanup is pending; pause could not acquire its lifecycle lease".to_owned()
+    })??;
+    Ok(Some(fence))
+}
+
+pub(super) async fn admit(
     state: &AppState,
     request: HeadlessMessageDeliveryRequest<'_>,
     mut lease: PersistedConversationLeaseGuard,
-    generation: u64,
+    local: Arc<CodexBackgroundStart>,
+    execution: HeadlessExecutionGuard,
 ) -> HeadlessMessageDelivery {
     let info = request.info;
-    let owner = lease.owner().clone();
-    lease.retain_on_drop();
-    let registered = RegisteredProcessStart::prepare(
-        state,
-        info.config_identity.clone(),
-        &info.config,
-        &owner,
-        uuid::Uuid::new_v4().to_string(),
-        request.interaction_id,
-    )
-    .await
-    .map(|started| started.with_client_authority(request.client_send_authority.clone()));
-    let mut cleanup = registered.as_ref().ok().map(|registered| {
-        CodexDispatchCleanup::new(
-            state.native_delivery.clone(),
-            info.uuid.clone(),
-            generation,
-            registered.ownership.clone(),
-        )
-    });
-    let lost = std::sync::atomic::AtomicBool::new(false);
-    let run = async {
+    let generation = local.generation;
+    let options = request.orchestration.cloned().unwrap_or_default();
+    let admission = async {
         if request.input_mode != MessageInputMode::Message {
             return Err(failure(
                 "Off Codex native delivery requires message input",
                 false,
             ));
         }
-        if request
-            .orchestration
-            .and_then(|options| options.expected_generation)
+        if options
+            .expected_generation
             .is_some_and(|expected| expected != generation)
         {
             return Err(NativeBrokerError {
@@ -82,97 +139,293 @@ pub(super) async fn deliver(
                 provider_boundary_crossed: false,
             });
         }
-        let spec = NativeSessionSpec {
-            target_agent_id: info.uuid.clone(),
-            provider: "codex".into(),
-            generation,
-            workspace: info.cwd.clone(),
-            config: info.config.clone(),
-        };
-        state
+        let (deadline, effective_deadline_at) =
+            startup_deadline(options.deadline_at.as_deref(), request.timeout)?;
+        let _publication = local.publication.lock().await;
+        if local.is_cancelled() {
+            return Err(failure("Codex background startup was stopped", false));
+        }
+        let (record, first) = state
             .native_delivery
-            .prepare_codex_background(
-                spec,
-                &owner,
-                state,
-                registered
-                    .as_ref()
-                    .map_err(|error| failure(error.message(), !error.failed_before_submit()))?
-                    .clone(),
-            )
-            .await
-            .map_err(|error| failure(error.message, error.provider_boundary_crossed))?;
-        if lost.load(std::sync::atomic::Ordering::Acquire) {
+            .admit_codex_start(crate::delivery::native_broker::NativeDeliveryAdmission {
+                interaction_id: request.interaction_id.to_owned(),
+                message_id: request.interaction_id.to_owned(),
+                target_agent_id: info.uuid.clone(),
+                sender_agent_id: request
+                    .origin
+                    .map(|MessageOrigin::WardianAgent { session_id, .. }| session_id.clone()),
+                provider: "codex".into(),
+                generation,
+                operation: options.operation,
+                caller_idempotency_key: options.idempotency_key,
+                parent_interaction_id: request.parent_interaction_id.map(str::to_owned),
+                deadline_at: Some(effective_deadline_at),
+                body: request.prompt.to_owned(),
+            })
+            .await?;
+        if !first {
             return Err(failure(
-                "Lease lost during native startup; no message submitted",
+                "This Codex delivery has already been admitted. Inspect the original delivery.",
                 false,
             ));
         }
-        agent_messaging::push_native_information(state, &info.uuid)
-            .await
-            .map_err(|error| failure(error.message, false))?;
-        if lost.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(failure(
-                "Lease lost before native admission; no message submitted",
-                false,
-            ));
-        }
-        let mut detail = deliver_native_message(
-            state,
-            info,
-            request.interaction_id,
-            request.prompt,
-            request.input_mode,
-            request.queue_policy,
-            request.origin,
-            request.orchestration,
-            request.parent_interaction_id,
-            request.client_send_authority.clone(),
-        )
-        .await?;
-        let deadline = tokio::time::Instant::now() + request.timeout;
-        loop {
-            let record = state.native_delivery.get(request.interaction_id)?;
-            if record.phase == NativeDeliveryPhase::Completed {
-                detail.delivery_state = "provider_applied".into();
-                detail.delivery_phase = Some("completed".into());
-                detail.observed_state = Some("matching_provider_completion".into());
-                detail.reason = Some("Shared Codex background turn completed".into());
-                return Ok((detail, record.detail.unwrap_or_default()));
-            }
-            if record.phase.is_terminal() {
-                return Err(failure(
-                    format!("Native background delivery ended with {:?}", record.phase),
-                    true,
-                ));
-            }
-            if lost.load(std::sync::atomic::Ordering::Acquire)
-                || tokio::time::Instant::now() >= deadline
-            {
-                return Err(failure("Native background completion was not confirmed before lease loss or timeout; message was not replayed", true));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        Ok((record, deadline))
+    }
+    .await;
+    let (record, deadline) = match admission {
+        Ok(admission) => admission,
+        Err(error) => {
+            return HeadlessMessageDelivery::Completed(Box::new(native_delivery_failure_detail(
+                info,
+                request.interaction_id,
+                request.input_mode,
+                request.queue_policy,
+                &error,
+            )))
         }
     };
-    let result = {
-        tokio::pin!(run);
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            tokio::select! {
-                result = &mut run => break result,
-                _ = heartbeat.tick() => {
-                    if renew(&owner).is_err() {
-                        lost.store(true, std::sync::atomic::Ordering::Release);
-                        // Signal startup cancellation and join the owned child
-                        // before releasing the conversation lease.
-                        let _ = state.native_delivery.dispose_codex_generation(&info.uuid, generation).await;
+    let queued = HeadlessMessageDelivery::Queued(Box::new(DeliveryDetail {
+        uuid: info.uuid.clone(),
+        name: info.name.clone(),
+        provider: info.provider.clone(),
+        runtime_state: "native_provider_session".into(),
+        delivery_state: "queued".into(),
+        input_mode: request.input_mode,
+        queue_policy: request.queue_policy,
+        message_id: Some(record.envelope.interaction_id.clone()),
+        delivery_phase: Some("queued".into()),
+        observed_state: Some("native_owner_starting".into()),
+        reason: Some("Queued for Codex initialization".into()),
+        profile: Some("codex".into()),
+        error: None,
+    }));
+    // A dropped worker cannot prove that the captured provider tree exited.
+    lease.retain_on_drop();
+    let job = BackgroundDelivery {
+        info: info.clone(),
+        record,
+        deadline,
+        timeout: request.timeout,
+        input_mode: request.input_mode,
+        queue_policy: request.queue_policy,
+        client_send_authority: request.client_send_authority,
+        lease,
+        local,
+        _execution: execution,
+    };
+    let Some(app) = request.app.cloned() else {
+        // Embedded callers without a desktop runtime are explicit observers.
+        return job.run(None, state).await;
+    };
+    let wait_for_receipt = job.client_send_authority.is_some();
+    let observer =
+        tauri::async_runtime::spawn(
+            async move { job.run(Some(&app), &app.state::<AppState>()).await },
+        );
+    if wait_for_receipt {
+        // Dropping this join handle only detaches the observer. It cannot
+        // withdraw the operation or release the lease ahead of owner exit.
+        return observer.await.unwrap_or_else(|_| {
+            HeadlessMessageDelivery::Completed(Box::new(native_delivery_failure_detail(
+                info,
+                request.interaction_id,
+                request.input_mode,
+                request.queue_policy,
+                &failure(
+                    "Lost the Codex delivery observer; inspect the original delivery",
+                    true,
+                ),
+            )))
+        });
+    }
+    queued
+}
+
+fn startup_deadline(
+    deadline_at: Option<&str>,
+    timeout: Duration,
+) -> Result<(Instant, String), NativeBrokerError> {
+    let started = Instant::now();
+    let wall_now = chrono::Utc::now();
+    let mut deadline = wall_now + chrono::Duration::from_std(timeout).map_err(|_| expired())?;
+    if let Some(deadline_at) = deadline_at {
+        let requested = chrono::DateTime::parse_from_rfc3339(deadline_at).map_err(|_| expired())?;
+        deadline = deadline.min(requested.with_timezone(&chrono::Utc));
+    }
+    let remaining = deadline
+        .signed_duration_since(wall_now)
+        .to_std()
+        .map_err(|_| expired())?;
+    if remaining.is_zero() {
+        return Err(expired());
+    }
+    Ok((started + remaining, deadline.to_rfc3339()))
+}
+
+fn expired() -> NativeBrokerError {
+    NativeBrokerError {
+        code: NativeDeliveryErrorCode::DeadlineExpired,
+        message: "Codex delivery expired before provider submission".into(),
+        provider_boundary_crossed: false,
+    }
+}
+
+fn stopped() -> NativeBrokerError {
+    NativeBrokerError {
+        code: NativeDeliveryErrorCode::CancelledBeforeSubmit,
+        message: "Codex startup was stopped before provider submission".into(),
+        provider_boundary_crossed: false,
+    }
+}
+
+struct BackgroundDelivery {
+    info: DeliveryTargetInfo,
+    record: NativeDeliveryRecord,
+    deadline: Instant,
+    timeout: Duration,
+    input_mode: MessageInputMode,
+    queue_policy: QueuePolicy,
+    client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    lease: PersistedConversationLeaseGuard,
+    local: Arc<CodexBackgroundStart>,
+    _execution: HeadlessExecutionGuard,
+}
+
+impl BackgroundDelivery {
+    async fn run(self, app: Option<&AppHandle>, state: &AppState) -> HeadlessMessageDelivery {
+        let info = &self.info;
+        let id = &self.record.envelope.interaction_id;
+        let generation = self.record.envelope.generation;
+        let mut lease = self.lease;
+        let owner = lease.owner().clone();
+        let registered = RegisteredProcessStart::prepare(
+            state,
+            info.config_identity.clone(),
+            &info.config,
+            &owner,
+            uuid::Uuid::new_v4().to_string(),
+            id,
+        )
+        .await
+        .map(|start| start.with_client_authority(self.client_send_authority.clone()));
+        let mut cleanup = registered.as_ref().ok().map(|start| {
+            CodexDispatchCleanup::new(
+                state.native_delivery.clone(),
+                info.uuid.clone(),
+                generation,
+                start.ownership.clone(),
+            )
+        });
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        let check_pending = || {
+            if Instant::now() >= self.deadline {
+                return Err(expired());
+            }
+            if self.local.is_cancelled() {
+                return Err(stopped());
+            }
+            if state.native_delivery.get(id)?.phase != NativeDeliveryPhase::Queued {
+                return Err(failure("Codex startup delivery is no longer queued", false));
+            }
+            Ok(())
+        };
+        let run = async {
+            check_pending()?;
+            let spec = NativeSessionSpec {
+                target_agent_id: info.uuid.clone(),
+                provider: "codex".into(),
+                generation,
+                workspace: info.cwd.clone(),
+                config: info.config.clone(),
+            };
+            state
+                .native_delivery
+                .prepare_codex_background(
+                    spec,
+                    &owner,
+                    state,
+                    CodexBackgroundPreparation {
+                        deadline: self.deadline,
+                        delivery_id: Some(id),
+                        local: self.local.clone(),
+                        registered: registered
+                            .as_ref()
+                            .map_err(|error| {
+                                failure(error.message(), !error.failed_before_submit())
+                            })?
+                            .clone(),
+                    },
+                )
+                .await
+                .map_err(crate::delivery::native_broker::codex_shared_error)?;
+            if lost.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(failure(
+                    "Lease lost during native startup; no message submitted",
+                    false,
+                ));
+            }
+            check_pending()?;
+            agent_messaging::push_native_information(state, &info.uuid)
+                .await
+                .map_err(|error| failure(error.message, false))?;
+            if lost.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(failure(
+                    "Lease lost before native admission; no message submitted",
+                    false,
+                ));
+            }
+            check_pending()?;
+            let mut detail = dispatch_admitted_native_message(
+                state,
+                info,
+                self.input_mode,
+                self.queue_policy,
+                self.record.clone(),
+                self.client_send_authority.clone(),
+            )
+            .await?;
+            let deadline = Instant::now() + self.timeout;
+            loop {
+                let record = state.native_delivery.get(id)?;
+                if record.phase == NativeDeliveryPhase::Completed {
+                    detail.delivery_state = "provider_applied".into();
+                    detail.delivery_phase = Some("completed".into());
+                    detail.observed_state = Some("matching_provider_completion".into());
+                    detail.reason = Some("Shared Codex background turn completed".into());
+                    return Ok((detail, record.detail.unwrap_or_default()));
+                }
+                if record.phase.is_terminal() {
+                    return Err(failure(
+                        format!("Native background delivery ended with {:?}", record.phase),
+                        true,
+                    ));
+                }
+                if lost.load(std::sync::atomic::Ordering::Acquire)
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    return Err(failure("Native background completion was not confirmed before lease loss or timeout; message was not replayed", true));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let result = {
+            tokio::pin!(run);
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    _ = heartbeat.tick() => {
+                        if renew(&owner).is_err() {
+                            lost.store(true, std::sync::atomic::Ordering::Release);
+                            // Signal startup cancellation and join the owned child
+                            // before releasing the conversation lease.
+                            let _ = state.native_delivery.dispose_codex_generation(&info.uuid, generation).await;
+                        }
                     }
                 }
             }
-        }
-    };
-    // No lease release or competing process until owner exit is confirmed.
-    if let Some(cleanup) = &mut cleanup {
+        };
+        // No lease release or competing process until owner exit is confirmed.
         loop {
             match state
                 .native_delivery
@@ -189,44 +442,126 @@ pub(super) async fn deliver(
                 }
             }
         }
-        cleanup.joined();
-    }
-    let mut detail = match result {
-        Ok((detail, answer)) => {
-            record_headless_message_response(state, info, request.interaction_id, &answer).await;
-            detail
+        if let Some(cleanup) = &mut cleanup {
+            cleanup.joined();
         }
-        Err(error) => native_delivery_failure_detail(
-            info,
-            request.interaction_id,
-            request.input_mode,
-            request.queue_policy,
-            &error,
-        ),
-    };
-    persist_interaction_delivery_attempt(
-        state,
-        request.interaction_id,
-        &info.uuid,
-        DeliveryTransportKind::NativeProvider,
-        &detail,
-    )
-    .await;
-    record_delivery_attempt(state, &detail).await;
-    drop(registered);
-    if let Err(error) = lease.release() {
-        detail.reason = Some(format!(
-            "Native owner exited; conversation lease cleanup pending: {error}"
-        ));
-    } else {
-        record_headless_status_observation(request.app, state, info).await;
+        let mut detail = match result {
+            Ok((detail, answer)) => {
+                record_headless_message_response(state, info, id, &answer).await;
+                detail
+            }
+            Err(error) => {
+                if !error.provider_boundary_crossed {
+                    let phase = match error.code {
+                        NativeDeliveryErrorCode::CancelledBeforeSubmit => {
+                            NativeDeliveryPhase::Cancelled
+                        }
+                        NativeDeliveryErrorCode::DeadlineExpired => NativeDeliveryPhase::Expired,
+                        _ => NativeDeliveryPhase::FailedBeforeSubmit,
+                    };
+                    if let Err(error) = state
+                        .native_delivery
+                        .settle_codex_start(id, phase, error.message.clone())
+                        .await
+                    {
+                        manager::log_debug(&format!(
+                            "[WARDIAN] cannot record Codex startup exit: {error}"
+                        ));
+                    }
+                    let _ = state
+                        .interactions
+                        .update_message_status_durable(id, InteractionStatus::Failed)
+                        .await;
+                }
+                native_delivery_failure_detail(info, id, self.input_mode, self.queue_policy, &error)
+            }
+        };
+        persist_interaction_delivery_attempt(
+            state,
+            id,
+            &info.uuid,
+            DeliveryTransportKind::NativeProvider,
+            &detail,
+        )
+        .await;
+        record_delivery_attempt(state, &detail).await;
+        drop(registered);
+        if let Err(error) = lease.release() {
+            detail.reason = Some(format!(
+                "Native owner exited; conversation lease cleanup pending: {error}"
+            ));
+        } else {
+            record_headless_status_observation(app, state, info).await;
+        }
+        HeadlessMessageDelivery::Completed(Box::new(detail))
     }
-    HeadlessMessageDelivery::Completed(Box::new(detail))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pause_joins_either_exact_background_acquisition_even_before_a_native_row() {
+        let fixture = super::super::test_support::TestWardianHome::new_async().await;
+        let state = Arc::new(AppState::new());
+        let id = "11111111-1111-4111-8111-111111111122";
+        let agent = super::super::tests::test_agent(id, "ColdCodex", "Test");
+        {
+            let mut config = agent.config.lock().unwrap();
+            config.provider = "codex".into();
+            config.is_off = true;
+            config.folder = fixture.path().to_string_lossy().into_owned();
+        }
+        *agent.current_status.lock().unwrap() = "Off".into();
+        state.agents.lock().await.insert(id.into(), agent);
+        let info = delivery_target_info(&state, id).await.unwrap();
+        for owner_id in ["direct-before-admission", "agent_messaging_fixture"] {
+            let generation = state
+                .interactions
+                .start_provider_input_generation(id, ProviderInputReadiness::Booting, None)
+                .await
+                .generation;
+            let lease = match acquire_headless_message_lease(&info, owner_id) {
+                Ok(lease) => lease,
+                Err(error) => panic!("failed to claim fixture lease: {error:?}"),
+            };
+            let mut lease = PersistedConversationLeaseGuard::new(&lease);
+            let start = state
+                .native_delivery
+                .register_queued_codex_delivery(id, generation, lease.owner())
+                .unwrap();
+            assert!(state.native_delivery.get(owner_id).is_err());
+            let (seen, signalled) = tokio::sync::oneshot::channel();
+            let (release, closure) = tokio::sync::oneshot::channel();
+            let worker = tokio::spawn(async move {
+                while !start.is_cancelled() {
+                    tokio::task::yield_now().await;
+                }
+                seen.send(()).unwrap();
+                closure.await.unwrap();
+                lease.release().unwrap();
+            });
+            let stop_state = state.clone();
+            let pause =
+                tokio::spawn(async move { stop_queued_codex_before_pause(&stop_state, id).await });
+            let reached = tokio::time::timeout(Duration::from_secs(2), signalled).await;
+            let finished_before_exit = pause.is_finished();
+            let retained = wardian_core::conversation_lease::load_leases_checked()
+                .unwrap()
+                .iter()
+                .any(|lease| lease.owner_id == owner_id);
+            let _ = release.send(());
+            if reached.is_err() {
+                worker.abort();
+                pause.abort();
+            }
+            assert!(matches!(reached, Ok(Ok(()))));
+            worker.await.unwrap();
+            assert!(pause.await.unwrap().unwrap().is_some());
+            assert!(retained && !finished_before_exit);
+        }
+    }
 
     #[tokio::test]
     async fn ordinary_off_send_prepares_native_owner_and_never_falls_back_on_startup_failure() {
@@ -285,9 +620,27 @@ mod tests {
             .codex_binding(id, generation)
             .await
             .is_err());
-        assert!(state
-            .native_delivery
-            .get(detail["message_id"].as_str().unwrap())
-            .is_err());
+        let interaction_id = detail["message_id"].as_str().unwrap();
+        assert_eq!(
+            state.native_delivery.get(interaction_id).unwrap().phase,
+            NativeDeliveryPhase::FailedBeforeSubmit
+        );
+        let dispatch = wardian_core::db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT mode, effect, closure, released FROM registered_dispatch_attempts
+                 WHERE interaction_id = ?1 AND agent_id = ?2",
+                [interaction_id, id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+        assert_eq!(dispatch, ("standalone".into(), "fenced".into(), None, true));
     }
 }

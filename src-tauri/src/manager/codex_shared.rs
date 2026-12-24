@@ -49,6 +49,8 @@ pub(crate) async fn publish_background_identity(
     spec: &crate::delivery::native_broker::NativeSessionSpec,
     native_id: &str,
     started_fresh: bool,
+    publication_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     let lifecycle = state.lock_agent_lifecycle(&spec.target_agent_id).await;
     if state
@@ -97,7 +99,16 @@ pub(crate) async fn publish_background_identity(
         .flatten();
     super::roster_io::run_roster_io(barrier, move || {
         let _lifecycle = lifecycle;
-        super::try_save_state_snapshot_for_home(&home, &snapshot)?;
+        let mut publication = None;
+        super::try_save_state_snapshot_captured_for_home(
+            &home,
+            None,
+            || Ok(snapshot),
+            || {
+                publication = publication_gate.map(|gate| gate.blocking_lock_owned());
+                before_commit()
+            },
+        )?;
         #[cfg(test)]
         if let Some(probe) = publication_probe {
             let _ = probe.started.send(());
@@ -105,6 +116,7 @@ pub(crate) async fn publish_background_identity(
             probe.release.recv().map_err(|error| error.to_string())?;
         }
         *config.lock().map_err(|_| "agent config lock unavailable")? = updated;
+        drop(publication);
         Ok(())
     })
     .await

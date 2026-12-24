@@ -43,6 +43,7 @@ struct AgentWatchRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ControlOperation {
     AgentList,
+    OwnerRosterProof,
     AgentDoctor,
     AgentDelete,
     AgentRename,
@@ -197,6 +198,24 @@ pub fn list_agents() -> io::Result<Vec<AgentIdentity>> {
     let response: AgentListResponse =
         serde_json::from_value(value).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(response.agents)
+}
+
+pub fn owner_roster_proof(requested_agent_ids: Vec<String>) -> io::Result<serde_json::Value> {
+    let token = std::env::var("WARDIAN_CONTROLLER_TOKEN").map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WARDIAN_CONTROLLER_TOKEN is required",
+        )
+    })?;
+    let runtime = build_runtime()?;
+    timeout_block(
+        &runtime,
+        ControlOperation::OwnerRosterProof,
+        send_request(ControlRequest::OwnerRosterProof {
+            token: wardian_core::control::ControllerSecret::new(token),
+            requested_agent_ids,
+        }),
+    )
 }
 
 /// Ask the app to issue one offer; never retry or persist the returned secret.
@@ -962,7 +981,9 @@ fn timeout_block(
 fn operation_timeout(operation: &ControlOperation) -> Duration {
     match operation {
         ControlOperation::AgentList | ControlOperation::AgentSpawnGet => CONTROL_TIMEOUT,
-        ControlOperation::AgentDoctor => CONTROL_DIAGNOSTIC_TIMEOUT,
+        ControlOperation::AgentDoctor | ControlOperation::OwnerRosterProof => {
+            CONTROL_DIAGNOSTIC_TIMEOUT
+        }
         ControlOperation::ConversationList
         | ControlOperation::ConversationShow
         | ControlOperation::ArtifactShow

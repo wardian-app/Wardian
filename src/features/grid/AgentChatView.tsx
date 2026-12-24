@@ -6,7 +6,8 @@ import { FileText, Hand, Image as ImageIcon, Loader2, Plus, SendHorizontal, Squa
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, DragEvent, KeyboardEvent, SetStateAction } from "react";
 import type { AgentChatEvent, AgentConfig, AgentModelSelectionUpdateResult, AgentTelemetry } from "../../types";
-import { observedModelFor, observedModelText } from "../../utils/observedModel";
+import { ModelReadout } from "../../components/ModelReadout";
+import { observedModelDetails, observedModelFor } from "../../utils/observedModel";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { reasoningEffortForConfig } from "../agents/configUtils";
 import { ProviderModelSelector, type ModelSelection } from "../agents/ProviderModelSelector";
@@ -1052,9 +1053,12 @@ function ChatModelSelection({
   return (
     <div className="min-w-0 shrink-0">
       {observed && (
-        <p className="max-w-52 truncate text-[10px] text-muted-neutral" title={observedModelText(observed)}>
-          {observedModelText(observed)}
-        </p>
+        <ModelReadout
+          className="max-w-52 text-[10px] text-muted-neutral"
+          summaryClassName="truncate"
+          name={observed.model}
+          detail={observedModelDetails(observed, agent?.model || "Provider default")}
+        />
       )}
       <ProviderModelSelector
         compact
