@@ -1,5 +1,5 @@
 //! Messaging authorization, ownership, correlation, and queue progression tests.
-use super::super::test_support::TestWardianHome;
+use super::super::test_support::{next_pending_task_id, TestWardianHome};
 use super::*;
 use crate::control::tests::install_test_terminal_runtime;
 use std::sync::{
@@ -1393,11 +1393,7 @@ async fn request_context_dispatches_pending_opencode_worker() {
             .map(|record| record.phase),
         Some(NativeDeliveryPhase::ProviderAccepted)
     );
-    assert!(
-        store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(next_pending_task_id("receiver").unwrap().is_none());
 
     assert_eq!(owner(&admitted.record.id), "provider_accepted");
     let debug_log = std::fs::read_to_string(home.path().join("wardian_debug.log"))
@@ -1554,11 +1550,7 @@ async fn attached_opencode_terminal_native_phase_does_not_replay_or_release_task
     assert_eq!(stored_status(&failed_task.record.id), "awaiting_reply");
     assert_eq!(stored_status(&uncertain_task.record.id), "awaiting_reply");
     assert_eq!(stored_status(&dispatching_task.record.id), "awaiting_reply");
-    assert!(
-        store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(next_pending_task_id("receiver").unwrap().is_none());
     assert_eq!(post_count.load(Ordering::SeqCst), 0);
     assert_eq!(
         wardian_core::db::native_delivery(&dispatching_task.record.id)
@@ -1832,11 +1824,11 @@ async fn off_info_stays_off_task_receipt_is_async_and_receiver_reply_is_correlat
             .status,
         "off"
     );
-    assert!(
-        store::with_db(|conn| store::claim_next_task(conn, "receiver", 0))
-            .unwrap()
-            .is_none()
-    );
+    assert!(store::with_db(
+        |conn| store::claim_next_task_matching(conn, "receiver", 0, |_, _| true)
+    )
+    .unwrap()
+    .is_none());
     // An admission must return even while the receiver's lifecycle is owned.
     // Awaiting execution here would block on this guard and fail the timeout.
     let lifecycle = state.lock_agent_lifecycle("receiver").await;
@@ -1875,11 +1867,11 @@ async fn off_info_stays_off_task_receipt_is_async_and_receiver_reply_is_correlat
     assert_eq!(received.messages[0].message.as_bytes(), literal.as_bytes());
     assert_eq!(received.messages[1].interaction_id, request_id);
     assert_eq!(owner(&request_id), "receiver_available");
-    assert!(
-        store::with_db(|conn| store::claim_next_task(conn, "receiver", 0))
-            .unwrap()
-            .is_none()
-    );
+    assert!(store::with_db(
+        |conn| store::claim_next_task_matching(conn, "receiver", 0, |_, _| true)
+    )
+    .unwrap()
+    .is_none());
     assert_eq!(receive(&state, "receiver").await, received);
     let reply_request = || Request::Reply {
         request_id: request_id.clone(),
@@ -2463,6 +2455,164 @@ struct MockScriptGuard {
     release: std::path::PathBuf,
 }
 
+#[tokio::test]
+async fn interrupted_automation_expires_only_unclaimed_live_work() {
+    let home = TestWardianHome::new_async().await;
+    let runs = home.path().join("runs");
+    let run_root = runs.join("workflow").join("interrupted");
+    let mut run = wardian_core::engine::RunState::new("interrupted", "workflow");
+    run.status = wardian_core::engine::RunStatus::Running;
+    wardian_core::engine::store::write_checkpoint(&run_root, &run).unwrap();
+    let state = AppState::new();
+    agent(&state, "receiver", "Receiver").await;
+    let first = state
+        .interactions
+        .admit_host_automation_task("interrupted", "first", "receiver", "first prompt", || {})
+        .await
+        .unwrap()
+        .record;
+    let pending = state
+        .interactions
+        .admit_host_automation_task("interrupted", "second", "receiver", "second prompt", || {})
+        .await
+        .unwrap()
+        .record;
+    // A stopped/retained recipient takes the real background worker path. Its
+    // live automation prompts cannot acquire a headless owner there.
+    dispatch_pending_queue(None, &state, "receiver")
+        .await
+        .unwrap();
+    assert_eq!(owner(&first.id), "pending");
+    assert_eq!(owner(&pending.id), "pending");
+    let claim = state
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.id, first.id);
+    state
+        .interactions
+        .finish_agent_task(&claim, "uncertain")
+        .await
+        .unwrap();
+    drop(state);
+
+    // A failed cleanup must leave the checkpoint retryable independently of
+    // its terminal state. The new worker has no permission to re-claim the row.
+    store::with_db(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fixture_reject_expiry BEFORE UPDATE ON agent_message_delivery
+            WHEN NEW.owner='failed' BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        crate::automation::runs::fail_interrupted_runs(&runs),
+        vec![("workflow".into(), "interrupted".into())]
+    );
+    let restarted = AppState::new();
+    assert_eq!(owner(&first.id), "uncertain");
+    assert_eq!(owner(&pending.id), "pending");
+    assert!(restarted
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(receive(&restarted, "receiver").await.messages.is_empty());
+    store::with_db(|conn| {
+        conn.execute_batch("DROP TRIGGER fixture_reject_expiry")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(crate::automation::runs::fail_interrupted_runs(&runs).is_empty());
+    assert_eq!(owner(&pending.id), "failed");
+    assert!(restarted
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .is_none());
+    restarted
+        .interactions
+        .reply_agent_message("receiver", &first.id, ReplyStatus::Done, "reconciled")
+        .await
+        .unwrap();
+    assert!(restarted
+        .interactions
+        .structured_reply(&pending.id)
+        .await
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_automation_cancellation_and_generation_fence_the_durable_claim() {
+    use crate::delivery::admission::AutomationTaskFence;
+    let home = TestWardianHome::new_async().await;
+    let state = AppState::new();
+    let cancellation = home.path().join("cancel.marker");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let fenced = state
+        .interactions
+        .admit_host_automation_task_for_run(
+            "synthetic",
+            "cancelled",
+            "receiver",
+            "work",
+            AutomationTaskFence::new(0, deadline, Some(cancellation.clone())),
+            || {},
+        )
+        .await
+        .unwrap();
+    std::fs::write(&cancellation, "cancelled").unwrap();
+    assert!(state
+        .interactions
+        .claim_agent_task("receiver", 0)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(owner(&fenced.record.id), "pending");
+
+    let pinned = state
+        .interactions
+        .admit_host_automation_task_for_run(
+            "synthetic",
+            "before-clear",
+            "receiver",
+            "work",
+            AutomationTaskFence::new(0, deadline, None),
+            || {},
+        )
+        .await
+        .unwrap();
+    let peer = state
+        .interactions
+        .admit_agent_message(store::Admission {
+            sender: "sender",
+            recipient: "receiver",
+            message: "peer work",
+            idempotency_key: None,
+            task: true,
+            generation: 0,
+        })
+        .await
+        .unwrap();
+    let new_runtime = state
+        .interactions
+        .start_provider_input_generation("receiver", ProviderInputReadiness::Ready, None)
+        .await;
+    let claim = state
+        .interactions
+        .claim_agent_task("receiver", new_runtime.generation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.id, peer.record.id);
+    assert_eq!(owner(&pinned.record.id), "pending");
+}
+
 impl Drop for MockScriptGuard {
     fn drop(&mut self) {
         // Release this test's child barrier even if an assertion panics.
@@ -2538,11 +2688,7 @@ async fn concurrent_off_tasks_progress_after_lease_release_without_idle_event() 
         "started\nstarted\n"
     );
     assert!(!active_conversation_lease_for_delivery(&info));
-    assert!(
-        store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(next_pending_task_id("receiver").unwrap().is_none());
     let rows: Vec<(String, String)> = store::with_db(|conn| {
         let mut statement = conn.prepare("SELECT d.owner,i.status FROM agent_message_delivery d JOIN interactions i ON i.id=d.interaction_id WHERE d.operation='followup_task'")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -2954,11 +3100,7 @@ async fn retired_records_survive_restore_and_idle_without_pty_or_v2_replay() {
             "legacy restore/idle must never write PTY"
         );
         assert!(receive(&restored, "receiver").await.messages.is_empty());
-        assert!(
-            store::with_db(|conn| store::next_pending_task_id(conn, "receiver"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(next_pending_task_id("receiver").unwrap().is_none());
         assert_eq!(wardian_core::db::list_mailbox_messages().unwrap(), rows);
         assert_eq!(
             wardian_core::db::list_interaction_records().unwrap(),
@@ -2974,7 +3116,7 @@ async fn retired_records_survive_restore_and_idle_without_pty_or_v2_replay() {
 }
 
 #[tokio::test]
-async fn host_automation_uses_canonical_manual_claim_and_authorized_correlated_reply() {
+async fn host_automation_reserves_live_claim_and_authorizes_correlated_reply() {
     let _home = TestWardianHome::new_async().await;
     let state = AppState::new();
     agent(&state, "receiver", "Receiver").await;
@@ -2997,22 +3139,31 @@ async fn host_automation_uses_canonical_manual_claim_and_authorized_correlated_r
         2,
         "host is not a fake agent"
     );
-    let page = receive(&state, "receiver").await;
-    assert_eq!(page.messages.len(), 1);
-    assert_eq!(page.messages[0].interaction_id, task.record.id);
-    assert_eq!(
-        page.messages[0].host_automation.as_ref().unwrap().run_id,
-        "run-1288"
+    assert!(
+        receive(&state, "receiver").await.messages.is_empty(),
+        "legacy mailbox access cannot claim live automation work"
     );
+    let claim = state
+        .interactions
+        .claim_agent_task_for_route("receiver", 0, true)
+        .await
+        .unwrap()
+        .expect("the live worker owns the exact host task");
+    assert_eq!(claim.record.id, task.record.id);
     assert!(
         state
             .interactions
-            .claim_agent_task("receiver", 0)
+            .claim_agent_task_for_route("receiver", 0, true)
             .await
             .unwrap()
             .is_none(),
-        "manual receive owns the exact canonical task"
+        "a second live worker cannot claim the same task"
     );
+    state
+        .interactions
+        .finish_agent_task(&claim, "provider_visible")
+        .await
+        .unwrap();
     let request = || Request::Reply {
         request_id: task.record.id.clone(),
         status: ReplyStatus::Done,

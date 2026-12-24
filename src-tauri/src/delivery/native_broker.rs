@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use wardian_core::models::AgentConfig;
 use wardian_core::native_transport::{
@@ -27,7 +27,7 @@ use crate::providers::{CodexProvider, PiProvider, ProviderFactory};
 
 mod codex;
 pub(crate) use codex::shared_error as codex_shared_error;
-pub(crate) use codex::CapturedCodexStop;
+pub(crate) use codex::{CapturedCodexStop, CodexBackgroundPreparation};
 
 #[cfg(test)]
 pub(crate) use codex::shared_error as codex_shared_error_for_test;
@@ -257,6 +257,17 @@ pub struct NativeSessionSpec {
     pub config: AgentConfig,
 }
 
+/// A canonical message for an attached OpenCode owner generation.
+pub(crate) struct OpenCodeFollowup<'a> {
+    pub target_agent_id: &'a str,
+    pub generation: u64,
+    pub message_id: &'a str,
+    pub context: &'a str,
+    pub config: &'a AgentConfig,
+    pub workspace: &'a std::path::Path,
+    pub authority: Option<&'a super::admission::ProviderWriteAuthority>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeDispatchReceipt {
     pub record: NativeDeliveryRecord,
@@ -358,14 +369,86 @@ struct ActiveCorrection {
     receipt: Option<oneshot::Sender<Result<NativeDispatchReceipt, NativeBrokerError>>>,
 }
 
-struct NativeRuntime {
+/// Owns the spawned process independently of protocol bootstrap and turn receipts.
+struct NativeProcess {
+    #[cfg(windows)]
+    child: crate::utils::process::OwnedBootstrapChild,
+    #[cfg(not(windows))]
     child: Child,
+    // The lease revokes the provider's memory capability on runtime shutdown.
+    _memory_capability: Option<wardian_core::memory::MemoryCapabilityLease>,
+}
+
+impl NativeProcess {
+    fn spawn(
+        mut command: Command,
+        memory_capability: Option<wardian_core::memory::MemoryCapabilityLease>,
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        let child = crate::utils::process::OwnedBootstrapChild::spawn(&mut command, || {})?;
+        #[cfg(not(windows))]
+        let child = command.spawn().map_err(|error| error.to_string())?;
+        Ok(Self {
+            child,
+            _memory_capability: memory_capability,
+        })
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        #[cfg(windows)]
+        {
+            self.child.child_mut()
+        }
+        #[cfg(not(windows))]
+        {
+            &mut self.child
+        }
+    }
+
+    fn take_stdio(&mut self) -> Option<(ChildStdin, ChildStdout, ChildStderr)> {
+        let child = self.child_mut();
+        Some((
+            child.stdin.take()?,
+            child.stdout.take()?,
+            child.stderr.take()?,
+        ))
+    }
+
+    async fn stop_and_join(&mut self) {
+        loop {
+            #[cfg(windows)]
+            {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                if self.child.terminate_and_reap(deadline).await.is_ok() {
+                    self.child.release_after_verified_exit();
+                    return;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                let _ = self.child.start_kill();
+                if matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(1), self.child.wait())
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}
+
+struct NativeRuntime {
+    process: NativeProcess,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     binding: NativeSessionBinding,
-    // The lease revokes the provider's memory capability on runtime shutdown.
-    _memory_capability: Option<wardian_core::memory::MemoryCapabilityLease>,
 }
 
 type CodexCreationRevisionMap =
@@ -798,6 +881,7 @@ impl NativeDeliveryBroker {
                 )
                 .await;
         }
+        let interaction_id = record.envelope.interaction_id.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
         handle
             .tx
@@ -815,10 +899,13 @@ impl NativeDeliveryBroker {
                 )
             })?;
         reply_rx.await.map_err(|_| {
+            let failed_before_submit = self
+                .get(&interaction_id)
+                .is_ok_and(|record| record.phase == NativeDeliveryPhase::FailedBeforeSubmit);
             error(
                 NativeDeliveryErrorCode::TransportUnavailable,
                 "native session actor stopped without a delivery receipt",
-                false,
+                !failed_before_submit,
             )
         })?
     }
@@ -907,7 +994,10 @@ impl NativeDeliveryBroker {
                 dispatching.envelope.generation,
                 registration.runtime_generation,
                 &prompt,
-                client_send_authority,
+                client_send_authority
+                    .cloned()
+                    .map(super::admission::ProviderWriteAuthority::Remote)
+                    .as_ref(),
             )
             .await
         {
@@ -1122,7 +1212,7 @@ impl NativeDeliveryBroker {
     }
 
     /// Close a native record that never crossed the provider boundary because
-    /// its caller delivered the same message through a headless process.
+    /// its caller can attempt delivery through a headless process.
     /// Without this, `wardian delivery show` reports the abandoned native
     /// record as queued forever. Records already past dispatch keep their phase.
     pub async fn retire_for_headless_fallback(
@@ -1131,10 +1221,7 @@ impl NativeDeliveryBroker {
         native_failure: &str,
     ) -> Result<NativeDeliveryRecord, NativeBrokerError> {
         let record = self.get(interaction_id)?;
-        if !matches!(
-            record.phase,
-            NativeDeliveryPhase::Queued | NativeDeliveryPhase::Dispatching
-        ) {
+        if record.phase != NativeDeliveryPhase::Queued {
             return Ok(record);
         }
         self.advance(
@@ -1145,7 +1232,7 @@ impl NativeDeliveryBroker {
             None,
             Some(format!(
                 "native transport unavailable before submission ({native_failure}); \
-                 delivered through a headless provider process instead"
+                 native attempt retired before fallback to a headless provider process"
             )),
             "headless_fallback",
         )
@@ -1507,15 +1594,19 @@ impl NativeDeliveryBroker {
         }
     }
 
-    pub async fn opencode_http_followup(
+    pub(crate) async fn opencode_http_followup(
         &self,
-        target_agent_id: &str,
-        generation: u64,
-        message_id: &str,
-        context: &str,
-        config: &AgentConfig,
-        workspace: &std::path::Path,
+        request: OpenCodeFollowup<'_>,
     ) -> Result<String, NativeBrokerError> {
+        let OpenCodeFollowup {
+            target_agent_id,
+            generation,
+            message_id,
+            context,
+            config,
+            workspace,
+            authority,
+        } = request;
         let context: Value = serde_json::from_str(context).map_err(|parse_error| {
             error(
                 NativeDeliveryErrorCode::UnsupportedOperation,
@@ -1693,10 +1784,11 @@ impl NativeDeliveryBroker {
         );
         match registration
             .owner
-            .submit_once(
+            .submit_once_with_authority(
                 dispatching.envelope.generation,
                 registration.runtime_generation,
                 &prompt,
+                authority,
             )
             .await
         {
@@ -1860,12 +1952,13 @@ impl NativeDeliveryBroker {
             .is_some_and(|entry| entry.generation == generation)
     }
 
-    pub async fn pi_followup(
+    pub(crate) async fn pi_followup(
         &self,
         target_agent_id: &str,
         generation: u64,
         message_id: &str,
         context: &str,
+        authority: Option<&super::admission::ProviderWriteAuthority>,
     ) -> Result<super::pi_bridge::PiBridgeReceipt, NativeBrokerError> {
         let context: Value = serde_json::from_str(context).map_err(|parse_error| {
             error(
@@ -1972,7 +2065,7 @@ impl NativeDeliveryBroker {
         };
         registration
             .owner
-            .deliver(envelope)
+            .deliver_with_authority(envelope, authority)
             .await
             .map_err(|failure| {
                 error(
@@ -2048,7 +2141,13 @@ impl NativeDeliveryBroker {
             .await?;
         match registration
             .owner
-            .deliver_with_authority(dispatching.envelope.clone(), client_send_authority)
+            .deliver_with_authority(
+                dispatching.envelope.clone(),
+                client_send_authority
+                    .cloned()
+                    .map(super::admission::ProviderWriteAuthority::Remote)
+                    .as_ref(),
+            )
             .await
         {
             Ok(receipt) => {
@@ -2861,19 +2960,7 @@ async fn run_session_actor(
 /// child handle until exit is observed, including EOF/write-failure recovery.
 async fn stop_native_runtime(runtime: &mut Option<NativeRuntime>) {
     if let Some(opened) = runtime.as_mut() {
-        loop {
-            if matches!(opened.child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            let _ = opened.child.start_kill();
-            if matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(1), opened.child.wait()).await,
-                Ok(Ok(_))
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
+        opened.process.stop_and_join().await;
     }
     runtime.take();
 }
@@ -3061,30 +3148,24 @@ async fn start_runtime(
     let prior = wardian_core::db::latest_native_session_binding(&spec.target_agent_id)
         .map_err(db_error)?
         .filter(|binding| binding.provider == spec.provider);
-    let (mut command, memory_capability) = native_command(spec, protocol, prior.as_ref())?;
-    let mut child = command.spawn().map_err(|err| {
+    let (command, memory_capability) = native_command(spec, protocol, prior.as_ref())?;
+    let mut process = NativeProcess::spawn(command, memory_capability).map_err(|err| {
         error(
             NativeDeliveryErrorCode::TransportUnavailable,
             format!("failed to start {} native transport: {err}", spec.provider),
             false,
         )
     })?;
-    let stdin = child.stdin.take().ok_or_else(|| {
-        error(
+    let Some((stdin, stdout, mut stderr)) = process.take_stdio() else {
+        process.stop_and_join().await;
+        return Err(error(
             NativeDeliveryErrorCode::TransportUnavailable,
-            "native provider process did not expose stdin",
+            "native provider process did not expose its configured pipes",
             false,
-        )
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        error(
-            NativeDeliveryErrorCode::TransportUnavailable,
-            "native provider process did not expose stdout",
-            false,
-        )
-    })?;
+        ));
+    };
     let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_BYTES)));
-    if let Some(mut stderr) = child.stderr.take() {
+    {
         let stderr_tail = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
             let mut buffer = [0_u8; 1024];
@@ -3105,7 +3186,7 @@ async fn start_runtime(
         .and_then(|binding| binding.provider_session_id.clone())
         .or_else(|| configured_provider_session_id(protocol, &spec.config));
     let mut runtime = NativeRuntime {
-        child,
+        process,
         stdin,
         lines: BufReader::new(stdout).lines(),
         stderr_tail,
@@ -3118,8 +3199,19 @@ async fn start_runtime(
             capabilities: capabilities.clone(),
             observed_at: now(),
         },
-        _memory_capability: memory_capability,
     };
+    if let Err(failure) = bootstrap_native_runtime(&mut runtime, spec, protocol).await {
+        runtime.process.stop_and_join().await;
+        return Err(failure);
+    }
+    Ok(runtime)
+}
+
+async fn bootstrap_native_runtime(
+    runtime: &mut NativeRuntime,
+    spec: &NativeSessionSpec,
+    protocol: NativeProviderProtocol,
+) -> Result<(), NativeBrokerError> {
     for request in protocol.bootstrap_requests(
         &spec.target_agent_id,
         &spec.workspace.to_string_lossy(),
@@ -3128,7 +3220,7 @@ async fn start_runtime(
         let is_opencode_load = protocol == NativeProviderProtocol::OpenCodeAcp
             && request.get("method").and_then(|value| value.as_str()) == Some("session/load");
         if let Err(failure) =
-            apply_bootstrap_request(&mut runtime, protocol, &spec.provider, &request).await
+            apply_bootstrap_request(runtime, protocol, &spec.provider, &request).await
         {
             if !is_opencode_load {
                 return Err(failure);
@@ -3140,7 +3232,7 @@ async fn start_runtime(
                 "params": {"cwd": spec.workspace.to_string_lossy(), "mcpServers": []}
             });
             runtime.binding.provider_session_id = None;
-            apply_bootstrap_request(&mut runtime, protocol, &spec.provider, &replacement).await?;
+            apply_bootstrap_request(runtime, protocol, &spec.provider, &replacement).await?;
         }
     }
     // OpenCode's ACP command takes no model or agent flags, so the operator's
@@ -3161,7 +3253,7 @@ async fn start_runtime(
                 "method": "session/set_model",
                 "params": {"sessionId": session_id, "modelId": model}
             });
-            apply_bootstrap_request(&mut runtime, protocol, &spec.provider, &request).await?;
+            apply_bootstrap_request(runtime, protocol, &spec.provider, &request).await?;
         }
         if let Some(agent) = spec
             .config
@@ -3195,12 +3287,12 @@ async fn start_runtime(
                         false,
                     )
                 })?;
-            apply_bootstrap_request(&mut runtime, protocol, &spec.provider, &request).await?;
+            apply_bootstrap_request(runtime, protocol, &spec.provider, &request).await?;
         }
     }
     runtime.binding.observed_at = now();
     wardian_core::db::upsert_native_session_binding(&runtime.binding).map_err(db_error)?;
-    Ok(runtime)
+    Ok(())
 }
 
 async fn apply_bootstrap_request(
@@ -3289,7 +3381,8 @@ async fn bootstrap_failure_detail(
     tokio::task::yield_now().await;
     let request_name = bootstrap_stage(request);
     let status = runtime
-        .child
+        .process
+        .child_mut()
         .try_wait()
         .ok()
         .flatten()
@@ -4441,7 +4534,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn native_runtime_retains_memory_lease_until_runtime_drop() {
+    async fn native_runtime_retains_memory_lease_through_owned_shutdown() {
         let _lock = crate::utils::wardian_test_env_lock_async().await;
         let temp = tempfile::tempdir().expect("native memory tempdir");
         wardian_core::db::init_db_at_path(&temp.path().join("state.db"))
@@ -4457,6 +4550,12 @@ mod tests {
         std::fs::write(
             &script,
             r#"const readline = require('node:readline');
+if (process.platform === 'win32') {
+  const helper = require('node:child_process').spawn(
+    process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio: 'ignore'}
+  );
+  require('node:fs').writeFileSync('helper.pid', String(helper.pid));
+}
 const input = readline.createInterface({ input: process.stdin });
 input.on('line', (line) => {
   const request = JSON.parse(line);
@@ -4487,6 +4586,7 @@ input.on('line', (line) => {
             .await
             .expect("start native runtime");
         let token = runtime
+            .process
             ._memory_capability
             .as_ref()
             .expect("enabled native runtime capability")
@@ -4497,7 +4597,33 @@ input.on('line', (line) => {
             .validate_capability("agent-native-test", &token)
             .unwrap());
 
-        drop(runtime);
+        #[cfg(windows)]
+        let helper = {
+            use std::os::windows::io::FromRawHandle;
+            let pid = std::fs::read_to_string(temp.path().join("helper.pid"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let handle = unsafe {
+                winapi::um::processthreadsapi::OpenProcess(winapi::um::winnt::SYNCHRONIZE, 0, pid)
+            };
+            assert!(
+                !handle.is_null(),
+                "open the synthetic descendant while it is alive"
+            );
+            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle.cast()) }
+        };
+        let mut runtime = Some(runtime);
+        stop_native_runtime(&mut runtime).await;
+        assert!(runtime.is_none());
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let status = unsafe {
+                winapi::um::synchapi::WaitForSingleObject(helper.as_raw_handle().cast(), 0)
+            };
+            assert_eq!(status, winapi::um::winbase::WAIT_OBJECT_0);
+        }
         assert!(!store
             .validate_capability("agent-native-test", &token)
             .unwrap());
@@ -4949,6 +5075,66 @@ input.on('line', (line) => {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn lost_native_actor_receipt_cannot_authorize_replay() {
+        let home = crate::control::test_support::TestWardianHome::new_async().await;
+        let broker = Arc::new(NativeDeliveryBroker::new());
+        let record = broker
+            .admit(test_admission(
+                "lost-receipt",
+                "lost-key",
+                "synthetic prompt",
+            ))
+            .await
+            .unwrap();
+        let agent = record.envelope.target_agent_id.clone();
+        let (tx, mut rx) = mpsc::channel(1);
+        broker.sessions.lock().await.insert(
+            agent.clone(),
+            NativeSessionHandle {
+                generation: 1,
+                provider: "claude".into(),
+                capabilities: NativeProviderProtocol::ClaudeStreamJson.capabilities("fixture"),
+                tx,
+                shared_codex: None,
+                codex_tui_runtime_generation: None,
+                stopped: None,
+            },
+        );
+        let spec = NativeSessionSpec {
+            target_agent_id: agent,
+            provider: "claude".into(),
+            generation: 1,
+            workspace: home.path().to_path_buf(),
+            config: AgentConfig::default(),
+        };
+        let actor = async {
+            let Some(SessionCommand::Submit {
+                mut record, reply, ..
+            }) = rx.recv().await
+            else {
+                panic!("native actor never received the submission");
+            };
+            record.phase = NativeDeliveryPhase::Dispatching;
+            wardian_core::db::upsert_native_delivery(&record).unwrap();
+            drop(reply);
+        };
+        let (result, ()) = tokio::join!(
+            broker.dispatch_with_client_authority(spec, record, None),
+            actor
+        );
+        let failure = result.expect_err("actor lost its receipt");
+        assert!(failure.provider_boundary_crossed);
+        assert_eq!(
+            broker
+                .retire_for_headless_fallback("lost-receipt", "receipt lost")
+                .await
+                .unwrap()
+                .phase,
+            NativeDeliveryPhase::Dispatching
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn headless_fallback_closes_only_a_record_that_never_crossed_the_provider() {
         let _home = crate::control::test_support::TestWardianHome::new_async().await;
         let broker = NativeDeliveryBroker::new();
@@ -4978,16 +5164,22 @@ input.on('line', (line) => {
             ))
             .await
             .expect("admit crossed delivery");
-        crossed.phase = NativeDeliveryPhase::SubmittedUnconfirmed;
-        wardian_core::db::upsert_native_delivery(&crossed).expect("persist crossed phase");
-        assert_eq!(
-            broker
-                .retire_for_headless_fallback("fallback-crossed", "late")
-                .await
-                .expect("leave crossed record")
-                .phase,
-            NativeDeliveryPhase::SubmittedUnconfirmed
-        );
+        for phase in [
+            NativeDeliveryPhase::Dispatching,
+            NativeDeliveryPhase::SubmittedUnconfirmed,
+        ] {
+            crossed.phase = phase;
+            wardian_core::db::upsert_native_delivery(&crossed)
+                .expect("persist possible submission");
+            assert_eq!(
+                broker
+                    .retire_for_headless_fallback("fallback-crossed", "late")
+                    .await
+                    .unwrap()
+                    .phase,
+                phase
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

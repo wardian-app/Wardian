@@ -3799,28 +3799,25 @@ async fn spawn_agent_inner(
 
     std::thread::spawn(move || {
         while let Some(input) = rx.blocking_recv() {
-            let bytes = input.bytes;
+            use crate::state::terminal_session::NativeTerminalWriteError;
+            let bytes = input.bytes.as_slice();
             if provider_name_for_input == "opencode" {
                 log_debug(&format!(
                     "[Wardian] OpenCode PTY input for session {}: {}",
                     sid_for_input,
-                    debug_preview_bytes(&bytes, 128)
+                    debug_preview_bytes(bytes, 128)
                 ));
             }
-            log_terminal_trace_bytes(&sid_for_input, &provider_name_for_input, "IN", &bytes);
-            let mut write = || {
-                writer
-                    .write_all(&bytes)
-                    .and_then(|_| writer.flush())
-                    .map_err(|error| error.to_string())
-            };
+            log_terminal_trace_bytes(&sid_for_input, &provider_name_for_input, "IN", bytes);
+            let mut write =
+                || input.write_with(|bytes| writer.write_all(bytes).and_then(|_| writer.flush()));
             let write_result = if let Some(interrupt_fence) = &antigravity_interrupt_fence {
                 interrupt_fence
                     .write_input(
                         writer_app.state::<AppState>().inner(),
                         &sid_for_input,
                         &writer_status,
-                        &bytes,
+                        bytes,
                         write,
                     )
                     .map(|observation| {
@@ -3842,8 +3839,15 @@ async fn spawn_agent_inner(
                 Ok(()) => {
                     let _ = input.completion.send(Ok(()));
                 }
-                Err(error) => {
-                    let _ = input.completion.send(Err(error.clone()));
+                Err(NativeTerminalWriteError::AutomationTaskClosed) => {
+                    let _ = input
+                        .completion
+                        .send(Err(NativeTerminalWriteError::AutomationTaskClosed));
+                }
+                Err(NativeTerminalWriteError::Io(error)) => {
+                    let _ = input
+                        .completion
+                        .send(Err(NativeTerminalWriteError::Io(error.clone())));
                     log_terminal_trace_note(
                         &sid_for_input,
                         &provider_name_for_input,

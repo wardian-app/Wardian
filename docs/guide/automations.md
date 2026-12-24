@@ -91,6 +91,21 @@ The live/default path requires the app because active-agent routing, PTY input,
 automation shell/script execution, and automation task reply tracking are app-owned.
 The `mock` executor exists only for automation-engine fixture tests.
 
+Manual runs, schedules, and webhooks use the same agent assignment rules. A
+current conversation assignment uses the registered agent's saved provider
+and conversation. If the registration is missing or the provider has failed,
+the workflow reports the problem. An explicitly configured temporary provider
+gets its own conversation.
+
+For a busy live agent, **Wait** waits for ready input before admitting the
+task. **Queue** records the task immediately and lets the agent's delivery
+worker claim it at a safe turn. Both follow the node deadline and require a
+reply correlated to that task to complete the node. A queued task stays tied
+to the conversation and runtime selected by the run. Resetting the agent's
+conversation cancels that opportunity to submit. If the run ends first,
+Wardian withdraws a task that still has no claim. If a provider may already
+have received it, Wardian preserves the claim for inspection and late replies.
+
 ## Monitoring Automation Activity
 
 Automations opens in **Monitor** by default. Choose **Edit** when you want to

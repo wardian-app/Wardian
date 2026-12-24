@@ -84,7 +84,30 @@ fn automated_input_rejected_before_write(error: &TerminalBrokerError) -> bool {
 /// PTY writer. A successful enqueue is not treated as a successful PTY write.
 pub struct NativeTerminalWriteRequest {
     pub bytes: Vec<u8>,
-    pub completion: oneshot::Sender<Result<(), String>>,
+    pub completion: oneshot::Sender<Result<(), NativeTerminalWriteError>>,
+    automation_fence: Option<crate::delivery::admission::AutomationTaskFence>,
+}
+
+#[derive(Debug)]
+pub enum NativeTerminalWriteError {
+    AutomationTaskClosed,
+    Io(String),
+}
+
+impl NativeTerminalWriteRequest {
+    pub(crate) fn write_with(
+        &self,
+        write: impl FnOnce(&[u8]) -> std::io::Result<()>,
+    ) -> Result<(), NativeTerminalWriteError> {
+        if self
+            .automation_fence
+            .as_ref()
+            .is_some_and(|fence| !fence.is_open())
+        {
+            return Err(NativeTerminalWriteError::AutomationTaskClosed);
+        }
+        write(&self.bytes).map_err(|error| NativeTerminalWriteError::Io(error.to_string()))
+    }
 }
 
 #[derive(Clone)]
@@ -1309,11 +1332,12 @@ impl TerminalSessionBroker {
 
     /// Sends task-composer input only to the runtime generation that supplied
     /// the delivery boundary, while honoring the debug input-only pause.
-    pub async fn send_composer_input(
+    pub(crate) async fn send_composer_input_fenced(
         &self,
         session_id: &str,
         runtime_generation: u64,
         bytes: Vec<u8>,
+        task_fence: Option<crate::delivery::admission::AutomationTaskFence>,
     ) -> Result<(), TerminalBrokerError> {
         let owned_session = session_id.to_string();
         self.request(session_id, move |reply| {
@@ -1321,6 +1345,7 @@ impl TerminalSessionBroker {
                 session_id: owned_session,
                 runtime_generation,
                 bytes,
+                task_fence,
                 reply,
             }
         })
@@ -1979,6 +2004,7 @@ enum TerminalSessionMessage {
         session_id: String,
         runtime_generation: u64,
         bytes: Vec<u8>,
+        task_fence: Option<crate::delivery::admission::AutomationTaskFence>,
         reply: BrokerReply<()>,
     },
     AutomatedInput {
@@ -2322,11 +2348,17 @@ impl TerminalSessionActor {
                 session_id,
                 runtime_generation,
                 bytes,
+                task_fence,
                 reply,
             } => {
-                let result = self
-                    .send_composer_input(&session_id, runtime_generation, bytes)
-                    .await;
+                let result = if task_fence.as_ref().is_some_and(|fence| !fence.is_open()) {
+                    Err(TerminalBrokerError::InvalidRequest(
+                        "automation_task_closed",
+                    ))
+                } else {
+                    self.send_composer_input(&session_id, runtime_generation, bytes, task_fence)
+                        .await
+                };
                 let _ = reply.send(result);
             }
             TerminalSessionMessage::AutomatedInput {
@@ -3133,10 +3165,12 @@ impl TerminalSessionActor {
         session_id: &str,
         runtime_generation: u64,
         bytes: Vec<u8>,
+        task_fence: Option<crate::delivery::admission::AutomationTaskFence>,
     ) -> Result<(), TerminalBrokerError> {
         self.validate_composer_input(session_id, runtime_generation)?;
         if !bytes.is_empty() {
-            self.send_runtime_input(bytes).await?;
+            self.send_runtime_input_with_lease(bytes, None, task_fence)
+                .await?;
         }
         Ok(())
     }
@@ -3150,7 +3184,7 @@ impl TerminalSessionActor {
     ) -> Result<(), TerminalBrokerError> {
         self.validate_composer_input(session_id, runtime_generation)?;
         if !bytes.is_empty() {
-            self.send_runtime_input_with_lease(bytes, Some(lease))
+            self.send_runtime_input_with_lease(bytes, Some(lease), None)
                 .await?;
         }
         Ok(())
@@ -3181,13 +3215,14 @@ impl TerminalSessionActor {
     }
 
     async fn send_runtime_input(&mut self, bytes: Vec<u8>) -> Result<(), TerminalBrokerError> {
-        self.send_runtime_input_with_lease(bytes, None).await
+        self.send_runtime_input_with_lease(bytes, None, None).await
     }
 
     async fn send_runtime_input_with_lease(
         &mut self,
         bytes: Vec<u8>,
         lease: Option<&mut wardian_core::conversation_lease::PersistedConversationLeaseGuard>,
+        automation_fence: Option<crate::delivery::admission::AutomationTaskFence>,
     ) -> Result<(), TerminalBrokerError> {
         if !bytes.is_empty() {
             self.input_sequence = self.input_sequence.saturating_add(1);
@@ -3200,6 +3235,11 @@ impl TerminalSessionActor {
             .clone();
         match input_tx {
             TerminalRuntimeInput::Legacy(input_tx) => {
+                if automation_fence.is_some() {
+                    return Err(TerminalBrokerError::InvalidRequest(
+                        "automation_input_requires_acknowledged_writer",
+                    ));
+                }
                 tokio::time::timeout(RUNTIME_INPUT_SEND_TIMEOUT, input_tx.send(bytes))
                     .await
                     .map_err(|_| TerminalBrokerError::RuntimeIo("input_timeout".to_string()))?
@@ -3220,6 +3260,7 @@ impl TerminalSessionActor {
                     input_tx.send(NativeTerminalWriteRequest {
                         bytes,
                         completion: completion_tx,
+                        automation_fence,
                     }),
                 )
                 .await
@@ -3234,7 +3275,14 @@ impl TerminalSessionActor {
                     .await
                     .map_err(|_| TerminalBrokerError::RuntimeIo("input_write_timeout".to_string()))?
                     .map_err(|_| TerminalBrokerError::RuntimeIo("input_writer_closed".to_string()))?
-                    .map_err(TerminalBrokerError::RuntimeIo)
+                    .map_err(|error| match error {
+                        NativeTerminalWriteError::AutomationTaskClosed => {
+                            TerminalBrokerError::InvalidRequest("automation_task_closed")
+                        }
+                        NativeTerminalWriteError::Io(message) => {
+                            TerminalBrokerError::RuntimeIo(message)
+                        }
+                    })
             }
         }
     }

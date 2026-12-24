@@ -12,6 +12,7 @@ use std::{
 };
 
 static LEASE_FILE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+const REGISTERED_DISPATCH_MODE: &str = "registered_dispatch";
 
 /// Process-local coordination avoids redundant attempts to acquire the OS lock
 /// in one runtime. The lock file itself is authoritative across Wardian
@@ -176,6 +177,7 @@ fn validate_lease(lease: &ConversationLease, index: usize) -> Result<(), String>
             | "background_fresh"
             | "lifecycle_transition"
             | "uncertain_previous_provider"
+            | REGISTERED_DISPATCH_MODE
     ) {
         return Err(format!("conversation lease {index} has unknown mode"));
     }
@@ -237,7 +239,7 @@ pub fn find_active_execution_conflict<'a>(
 pub fn is_headless_execution_lease(lease: &ConversationLease) -> bool {
     matches!(
         lease.mode.as_str(),
-        "background_resume" | "background_fresh"
+        "background_resume" | "background_fresh" | REGISTERED_DISPATCH_MODE
     )
 }
 
@@ -252,7 +254,8 @@ fn lease_conflicts(
     if lease.mode == "uncertain_previous_provider" {
         return !resume_session.trim().is_empty() && lease.resume_session == resume_session;
     }
-    parse_rfc3339_utc(&lease.expires_at).is_some_and(|expires_at| expires_at > now)
+    (lease.mode == REGISTERED_DISPATCH_MODE
+        || parse_rfc3339_utc(&lease.expires_at).is_some_and(|expires_at| expires_at > now))
         && (lease.agent_id == agent_id
             || (!resume_session.trim().is_empty() && lease.resume_session == resume_session))
 }
@@ -322,7 +325,11 @@ pub fn add_or_replace_owner(leases: &mut Vec<ConversationLease>, lease: Conversa
 }
 
 pub fn release_owner(leases: &mut Vec<ConversationLease>, owner_kind: &str, owner_id: &str) {
-    leases.retain(|lease| lease.owner_kind != owner_kind || lease.owner_id != owner_id);
+    leases.retain(|lease| {
+        lease.mode == REGISTERED_DISPATCH_MODE
+            || lease.owner_kind != owner_kind
+            || lease.owner_id != owner_id
+    });
 }
 
 fn release_lease_owner(leases: &mut Vec<ConversationLease>, owner: &ConversationLeaseOwner) {
@@ -551,6 +558,9 @@ fn try_acquire_lease_inner(
     expected_transition: Option<&ConversationLease>,
     mut process_is_gone: impl FnMut(u32) -> bool,
 ) -> Result<ConversationLeaseAcquireOutcome, String> {
+    if lease.mode == REGISTERED_DISPATCH_MODE {
+        return Err("registered dispatch leases require exact prepared ownership".into());
+    }
     if lease.acquisition_id.trim().is_empty() {
         return Err("conversation lease acquisition id is required".to_string());
     }
@@ -637,7 +647,11 @@ fn prune_expired_lease_records(
 ) -> usize {
     let original_len = leases.len();
     leases.retain(|lease| {
-        if lease.mode == "uncertain_previous_provider" || local_clear_started_at(lease).is_some() {
+        if matches!(
+            lease.mode.as_str(),
+            "uncertain_previous_provider" | REGISTERED_DISPATCH_MODE
+        ) || local_clear_started_at(lease).is_some()
+        {
             return true;
         }
         parse_rfc3339_utc(&lease.expires_at).is_none_or(|expires_at| expires_at > now)
@@ -671,14 +685,66 @@ pub fn release_owner_persisted(owner_kind: &str, owner_id: &str) -> Result<(), S
 /// cleanup helper, this cannot remove a newer lease that reused the same owner
 /// id after the earlier attempt expired.
 pub fn release_lease_owner_persisted(owner: &ConversationLeaseOwner) -> Result<(), String> {
+    release_exact_lease(owner, false)
+}
+
+pub(crate) fn release_registered_dispatch_lease(
+    owner: &ConversationLeaseOwner,
+) -> Result<(), String> {
+    release_exact_lease(owner, true)
+}
+
+fn release_exact_lease(
+    owner: &ConversationLeaseOwner,
+    verified_dispatch_closure: bool,
+) -> Result<(), String> {
     let _process_guard = LEASE_FILE_LOCK
         .lock()
         .map_err(|_| "conversation lease lock poisoned".to_string())?;
     let _file_guard = acquire_lease_file_lock()?;
     let mut leases = load_leases_checked()?;
+    if !verified_dispatch_closure
+        && leases.iter().any(|lease| {
+            lease_matches_owner(lease, owner) && lease.mode == REGISTERED_DISPATCH_MODE
+        })
+    {
+        return Err("registered dispatch ownership awaits exact closure".into());
+    }
     release_lease_owner(&mut leases, owner);
     save_leases(&leases)
         .map_err(|error| format!("failed to save conversation lease release: {error}"))
+}
+
+/// Keep the exact execution acquisition exclusive if its heartbeat lapses.
+/// The standalone attempt must durably fence later effects before releasing it.
+pub(crate) fn pin_registered_dispatch_lease(
+    expected: &ConversationLease,
+    now_rfc3339: &str,
+) -> Result<(), String> {
+    let now =
+        parse_rfc3339_utc(now_rfc3339).ok_or_else(|| "invalid dispatch lease clock".to_string())?;
+    let _process_guard = LEASE_FILE_LOCK
+        .lock()
+        .map_err(|_| "conversation lease lock poisoned".to_string())?;
+    let _file_guard = acquire_lease_file_lock()?;
+    let mut leases = load_leases_checked()?;
+    let lease = leases
+        .iter_mut()
+        .find(|lease| {
+            lease_matches_owner(lease, &expected.owner())
+                && lease.agent_id == expected.agent_id
+                && lease.provider == expected.provider
+                && lease.resume_session == expected.resume_session
+                && lease.owner_node_id == expected.owner_node_id
+                && matches!(
+                    lease.mode.as_str(),
+                    "background_resume" | "background_fresh"
+                )
+                && parse_rfc3339_utc(&lease.expires_at).is_some_and(|expires| expires > now)
+        })
+        .ok_or_else(|| "exact registered conversation lease is unavailable".to_string())?;
+    lease.mode = REGISTERED_DISPATCH_MODE.to_string();
+    save_leases(&leases).map_err(|error| format!("failed to pin dispatch lease: {error}"))
 }
 
 /// Renews exactly one acquisition attempt without ever reviving an expired
@@ -984,6 +1050,56 @@ mod tests {
         let leases = vec![lease("agent-1", "resume-1")];
         let conflict = find_active_conflict(&leases, "agent-1", "resume-1", "2026-06-01T00:11:00Z");
         assert!(conflict.is_none());
+    }
+
+    #[test]
+    fn registered_dispatch_recovery_releases_only_a_fenced_or_closed_attempt() {
+        use crate::db::registered_dispatch::{
+            recover_standalone_dispatches, DispatchClosure, StandaloneDispatch,
+        };
+
+        let _guard = crate::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = WardianHomeEnv::set(dir.path());
+        crate::db::init_db_at_path(&dir.path().join("state.db")).unwrap();
+        let now = "2026-06-01T00:05:00Z";
+        let later = "2026-06-01T00:11:00Z";
+        let first = lease("target", "saved-conversation");
+        acquire_lease(first.clone(), now).unwrap();
+        let prepared =
+            StandaloneDispatch::prepare("pre-spawn".into(), "request", first.clone()).unwrap();
+        recover_standalone_dispatches().unwrap();
+        assert!(prepared.begin_effect(now).is_err());
+
+        let mut second = first.clone();
+        second.acquisition_id = "second-acquisition".into();
+        acquire_lease(second.clone(), now).unwrap();
+        let admitted =
+            StandaloneDispatch::prepare("at-spawn".into(), "request", second.clone()).unwrap();
+        assert!(admitted.begin_effect(now).unwrap());
+        assert!(
+            admitted.begin_effect(now).is_err(),
+            "the same attempt cannot start twice"
+        );
+        assert!(release_lease_owner_persisted(&second.owner()).is_err());
+        prune_expired_leases_persisted(later).unwrap();
+        recover_standalone_dispatches().unwrap();
+        let leases = load_leases_checked().unwrap();
+        assert!(find_active_conflict(&leases, "target", "", later).is_some());
+        assert!(
+            find_active_conflict(&leases, "replacement", "saved-conversation", later).is_some()
+        );
+        assert!(
+            !renew_lease_owner_persisted(&second.owner(), later, "2026-06-01T00:20:00Z",).unwrap()
+        );
+
+        admitted
+            .record_closure(DispatchClosure::ProcessClosed)
+            .unwrap();
+        assert!(!load_leases_checked().unwrap().is_empty());
+        // Model interruption before releasing the acquisition.
+        recover_standalone_dispatches().unwrap();
+        assert!(load_leases_checked().unwrap().is_empty());
     }
 
     #[test]

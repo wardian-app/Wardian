@@ -27,7 +27,17 @@ pub(super) async fn submit_codex_task(
         .prepare_agent_codex_task_root(claim, &owner.wardian_agent_id, &owner.provider_session_id)
         .await
         .map_err(|error| CodexSharedError::unsupported(error.to_string()))?;
-    client.followup(&claim.record.id, context).await
+    let fence = interactions
+        .automation_task_fence(claim)
+        .await
+        .map_err(|error| CodexSharedError::unsupported(error.to_string()))?;
+    if let Some(fence) = fence.as_ref() {
+        client
+            .followup_with_automation_fence(&claim.record.id, context, fence)
+            .await
+    } else {
+        client.followup(&claim.record.id, context).await
+    }
 }
 
 pub(super) async fn bind_codex_task(

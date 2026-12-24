@@ -1,6 +1,112 @@
 //! Delivery routing with stable remote-client intent and authority fences.
 
 use super::*;
+use crate::delivery::admission::AgentAdmission;
+use wardian_core::native_transport::{NativeDeliveryErrorCode, NativeDeliveryPhase};
+
+pub(super) fn should_route_native_without_live_surface(
+    provider: &str,
+    input_mode: MessageInputMode,
+    queue_policy: QueuePolicy,
+    live_surface_available: bool,
+) -> bool {
+    !live_surface_available
+        && input_mode == MessageInputMode::Message
+        && matches!(queue_policy, QueuePolicy::QueueIfBusy)
+        // These routes can use only a lifecycle-prepared owner. A retained
+        // Claude or Antigravity stream would create another provider process.
+        && matches!(provider, "codex" | "opencode" | "pi")
+}
+
+fn provider_idle_status_allows_live_delivery(
+    info: &DeliveryTargetInfo,
+    queue_policy: QueuePolicy,
+) -> bool {
+    matches!(queue_policy, QueuePolicy::LiveOnly)
+        && info.provider == "claude"
+        && info.status == "idle"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliveryRoute {
+    Live,
+    Native,
+    Headless,
+    Reject { failure: &'static str },
+}
+
+pub(super) fn decide_delivery_route(
+    admission: AgentAdmission,
+    input_mode: MessageInputMode,
+    queue_policy: QueuePolicy,
+    approval_action: Option<&ApprovalAction>,
+) -> DeliveryRoute {
+    if matches!(
+        admission,
+        AgentAdmission::Leased | AgentAdmission::LeaseUnavailable
+    ) {
+        return DeliveryRoute::Reject {
+            failure: admission.failure_code(),
+        };
+    }
+    if input_mode == MessageInputMode::ApprovalAction {
+        return if approval_action.is_some() && admission == AgentAdmission::ApprovalRequired {
+            DeliveryRoute::Live
+        } else {
+            DeliveryRoute::Reject {
+                failure: "not_input_ready",
+            }
+        };
+    }
+    if matches!(queue_policy, QueuePolicy::MailboxOnly) {
+        return DeliveryRoute::Reject {
+            failure: "mailbox_only",
+        };
+    }
+
+    match admission {
+        AgentAdmission::Ready => DeliveryRoute::Live,
+        AgentAdmission::Busy => match queue_policy {
+            QueuePolicy::QueueIfBusy => DeliveryRoute::Reject {
+                failure: "target_processing",
+            },
+            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
+                failure: "not_input_ready",
+            },
+            QueuePolicy::MailboxOnly => unreachable!("handled above"),
+        },
+        AgentAdmission::ApprovalRequired => {
+            if matches!(queue_policy, QueuePolicy::QueueIfBusy)
+                && input_mode == MessageInputMode::Message
+            {
+                DeliveryRoute::Reject {
+                    failure: "target_action_required",
+                }
+            } else {
+                DeliveryRoute::Reject {
+                    failure: "not_input_ready",
+                }
+            }
+        }
+        AgentAdmission::Dormant => match queue_policy {
+            QueuePolicy::QueueIfBusy if input_mode == MessageInputMode::Message => {
+                DeliveryRoute::Headless
+            }
+            QueuePolicy::QueueIfBusy | QueuePolicy::MailboxOnly => DeliveryRoute::Reject {
+                failure: "queued_not_live",
+            },
+            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
+                failure: "target_not_live",
+            },
+        },
+        AgentAdmission::Failed
+        | AgentAdmission::Leased
+        | AgentAdmission::LeaseUnavailable
+        | AgentAdmission::NotReady => DeliveryRoute::Reject {
+            failure: admission.failure_code(),
+        },
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DeliveryContext {
@@ -53,7 +159,19 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
             Some(guard) => guard,
             None => state.lock_agent_lifecycle(&initial_info.uuid).await,
         };
-        let info = delivery_target_info(state, &initial_info.uuid).await?;
+        let info = match delivery_target_info(state, &initial_info.uuid).await {
+            Ok(info) => info,
+            Err(error) => {
+                failures.push(format!("{}: {}", initial_info.uuid, error.message));
+                delivery.push(rejected_delivery_detail(
+                    initial_info,
+                    "target_replaced",
+                    input_mode,
+                    queue_policy,
+                ));
+                continue;
+            }
+        };
         if !same_delivery_target_incarnation(&initial_info, &info) {
             failures.push(format!("{}: target_replaced", initial_info.uuid));
             delivery.push(rejected_delivery_detail(
@@ -74,50 +192,35 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
         .await;
         let sender_session_id =
             origin.map(|MessageOrigin::WardianAgent { session_id, .. }| session_id.clone());
-        let live_surface_available = state
-            .terminal_sessions
-            .broker_state(&info.uuid)
-            .await
-            .is_ok();
-        let route = if input_mode == MessageInputMode::ApprovalAction
-            || matches!(queue_policy, QueuePolicy::MailboxOnly)
-        {
-            decide_delivery_route(&info.status, input_mode, queue_policy, approval_action)
-        } else if should_route_native_without_live_surface(
-            &info.provider,
-            input_mode,
-            queue_policy,
-            live_surface_available,
-        ) {
-            DeliveryRoute::Headless
-        } else if !status_uses_headless_delivery(&info.status)
-            && provider_input_has_known_not_ready_state(state, &info.uuid).await
+        let input_blocked = info.status == "idle"
             && !provider_idle_status_allows_live_delivery(&info, queue_policy)
+            && provider_input_has_known_not_ready_state(state, &info.uuid).await;
+        let admission = delivery_target_admission(&info, input_blocked);
+        let mut route = decide_delivery_route(admission, input_mode, queue_policy, approval_action);
+        if admission == AgentAdmission::NotReady
+            && input_blocked
+            && input_mode != MessageInputMode::ApprovalAction
+            && queue_policy == QueuePolicy::QueueIfBusy
         {
-            match queue_policy {
-                QueuePolicy::QueueIfBusy => DeliveryRoute::Reject {
-                    failure: "provider_input_not_ready",
-                },
-                QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                    failure: "not_input_ready",
-                },
-                QueuePolicy::MailboxOnly => unreachable!("handled above"),
-            }
-        } else if active_conversation_lease_for_delivery(&info) {
-            match queue_policy {
-                QueuePolicy::QueueIfBusy => DeliveryRoute::Reject {
-                    failure: "conversation_leased",
-                },
-                QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                    failure: "conversation_leased",
-                },
-                QueuePolicy::MailboxOnly => unreachable!("handled above"),
-            }
-        } else {
-            decide_delivery_route(&info.status, input_mode, queue_policy, approval_action)
-        };
-        let existing_native_interaction_id = if matches!(route, DeliveryRoute::Headless)
-            && input_mode == MessageInputMode::Message
+            route = DeliveryRoute::Reject {
+                failure: "provider_input_not_ready",
+            };
+        }
+        if route == DeliveryRoute::Live
+            && should_route_native_without_live_surface(
+                &info.provider,
+                input_mode,
+                queue_policy,
+                state
+                    .terminal_sessions
+                    .broker_state(&info.uuid)
+                    .await
+                    .is_ok(),
+            )
+        {
+            route = DeliveryRoute::Native;
+        }
+        let existing_native = if input_mode == MessageInputMode::Message
             && crate::delivery::native_session::NativeProviderProtocol::for_provider(&info.provider)
                 .is_some()
         {
@@ -135,15 +238,34 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                         key,
                     )
                     .map_err(|error| ControlError::request_failed(error.to_string()))
-                    .map(|record| record.map(|record| record.envelope.interaction_id))
                 })
                 .transpose()?
                 .flatten()
         } else {
             None
         };
-        let interaction_id = if let Some(interaction_id) = existing_native_interaction_id {
-            interaction_id
+        if existing_native.as_ref().is_some_and(|record| {
+            record.provider != info.provider
+                || record.envelope.body != outbound_message
+                || record.envelope.parent_interaction_id.as_deref() != parent_interaction_id
+                || record.envelope.deadline_at.as_deref()
+                    != orchestration.and_then(|options| options.deadline_at.as_deref())
+                || orchestration
+                    .and_then(|options| options.expected_generation)
+                    .is_some_and(|generation| generation != record.envelope.generation)
+        }) {
+            failures.push(format!("{}: idempotency_conflict", info.uuid));
+            retry_safe = false;
+            delivery.push(rejected_delivery_detail(
+                info,
+                "idempotency_conflict",
+                input_mode,
+                queue_policy,
+            ));
+            continue;
+        }
+        let interaction_id = if let Some(record) = existing_native.as_ref() {
+            record.envelope.interaction_id.clone()
         } else if let Some(interaction_id) = stable_interaction_id {
             state
                 .interactions
@@ -175,15 +297,65 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
         if let Some(app) = app {
             let _ = app.emit("pair-activity-changed", ());
         }
+        if existing_native.is_some() || stable_interaction_id.is_some() {
+            let prior =
+                wardian_core::db::prior_headless_process_attempt(&interaction_id, &info.uuid)
+                    .map_err(|error| ControlError::request_failed(error.to_string()))?;
+            if let Some(attempt) = prior {
+                let state = match attempt.delivery_state.as_str() {
+                    "provider_applied" | "failed" | "cancelled" => attempt.delivery_state.clone(),
+                    _ => "submitted_unconfirmed".into(),
+                };
+                if state == "provider_applied" {
+                    delivered += 1;
+                } else {
+                    retry_safe = false;
+                    failures.push(format!(
+                        "{}: earlier headless submission retained",
+                        info.uuid
+                    ));
+                }
+                delivery.push(DeliveryDetail {
+                    uuid: info.uuid,
+                    name: info.name,
+                    provider: info.provider.clone(),
+                    runtime_state: attempt.runtime_state,
+                    delivery_state: state,
+                    input_mode,
+                    queue_policy,
+                    message_id: Some(interaction_id),
+                    delivery_phase: attempt.delivery_phase,
+                    observed_state: attempt.observed_state,
+                    reason: Some("Earlier headless process receipt retained".into()),
+                    profile: Some(
+                        crate::utils::delivery_profile::delivery_profile(&info.provider).provider,
+                    ),
+                    error: attempt.error,
+                });
+                continue;
+            }
+        }
+        if existing_native.is_some() && route == DeliveryRoute::Live {
+            // The canonical key already names a native attempt. Switching to
+            // the surface would create a second provider submission under it.
+            failures.push(format!("{}: prior_native_delivery", info.uuid));
+            retry_safe = false;
+            let mut detail =
+                rejected_delivery_detail(info, "prior_native_delivery", input_mode, queue_policy);
+            detail.message_id = Some(interaction_id);
+            delivery.push(detail);
+            continue;
+        }
         match route {
             DeliveryRoute::Reject { failure } => {
                 failures.push(format!("{}: {failure}", info.uuid));
-                let detail = rejected_delivery_detail(info, failure, input_mode, queue_policy);
+                let mut detail = rejected_delivery_detail(info, failure, input_mode, queue_policy);
+                detail.message_id = Some(interaction_id.clone());
                 persist_interaction_delivery_attempt(
                     state,
                     &interaction_id,
                     &detail.uuid,
-                    DeliveryTransportKind::LiveSurface,
+                    DeliveryTransportKind::LocalControl,
                     &detail,
                 )
                 .await;
@@ -251,15 +423,16 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                     }
                 }
             }
-            DeliveryRoute::Headless => {
-                if input_mode == MessageInputMode::Message
-                    && info.provider != "codex"
-                    && crate::delivery::native_session::NativeProviderProtocol::for_provider(
-                        &info.provider,
-                    )
-                    .is_some()
+            DeliveryRoute::Native | DeliveryRoute::Headless => {
+                if route == DeliveryRoute::Native
+                    || (input_mode == MessageInputMode::Message
+                        && info.provider != "codex"
+                        && crate::delivery::native_session::NativeProviderProtocol::for_provider(
+                            &info.provider,
+                        )
+                        .is_some())
                 {
-                    match deliver_native_message(
+                    let failure = match deliver_native_message(
                         state,
                         &info,
                         &interaction_id,
@@ -279,84 +452,83 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                             delivery.push(detail);
                             continue;
                         }
-                        Err(failure) if failure.provider_boundary_crossed => {
-                            failures.push(format!("{}: {}", info.uuid, failure.message));
-                            let detail = native_delivery_failure_detail(
-                                &info,
-                                &interaction_id,
-                                input_mode,
-                                queue_policy,
-                                &failure,
-                            );
-                            persist_interaction_delivery_attempt(
-                                state,
-                                &interaction_id,
-                                &info.uuid,
-                                DeliveryTransportKind::NativeProvider,
-                                &detail,
-                            )
-                            .await;
-                            record_delivery_attempt(state, &detail).await;
-                            delivery.push(detail);
-                            continue;
-                        }
-                        Err(failure) => {
-                            if client_send_authority.is_some() {
-                                let failure_code =
-                                    crate::remote::client_messages::authority_failure_code_in_message(
-                                        &failure.message,
-                                    );
-                                let failure = crate::delivery::native_broker::NativeBrokerError {
-                                    code: if failure_code == Some("deadline_expired") {
-                                        wardian_core::native_transport::NativeDeliveryErrorCode::DeadlineExpired
-                                    } else {
-                                        wardian_core::native_transport::NativeDeliveryErrorCode::TransportUnavailable
-                                    },
-                                    message: failure_code
-                                        .unwrap_or(
-                                            "Native transport failed before provider submission",
-                                        )
-                                        .to_string(),
-                                    provider_boundary_crossed: false,
-                                };
-                                let detail = native_delivery_failure_detail(
-                                    &info,
-                                    &interaction_id,
-                                    input_mode,
-                                    queue_policy,
-                                    &failure,
-                                );
-                                persist_interaction_delivery_attempt(
-                                    state,
-                                    &interaction_id,
-                                    &info.uuid,
-                                    DeliveryTransportKind::NativeProvider,
-                                    &detail,
-                                )
-                                .await;
-                                record_delivery_attempt(state, &detail).await;
-                                delivery.push(detail);
-                                continue;
-                            }
-                            // Native negotiation/startup failed before the
-                            // provider message boundary. The explicit reduced
-                            // headless fallback remains safe here; close the
-                            // abandoned native record so it does not read as queued.
-                            if let Err(error) = state
-                                .native_delivery
-                                .retire_for_headless_fallback(&interaction_id, &failure.message)
-                                .await
+                        Err(failure) => failure,
+                    };
+                    let failure = if !failure.provider_boundary_crossed
+                        && route == DeliveryRoute::Headless
+                        && client_send_authority.is_none()
+                    {
+                        // A dormant target can use the same provider's process
+                        // transport after a proven pre-submit native refusal.
+                        match state
+                            .native_delivery
+                            .retire_for_headless_fallback(&interaction_id, &failure.message)
+                            .await
+                        {
+                            Ok(record)
+                                if record.phase == NativeDeliveryPhase::FailedBeforeSubmit =>
                             {
-                                if error.code
-                                    != wardian_core::native_transport::NativeDeliveryErrorCode::NotFound
-                                {
-                                    crate::utils::logging::log_debug(&format!(
-                                        "[Wardian] native record {interaction_id} stayed open before headless fallback: {}",
-                                        error.message
-                                    ));
-                                }
+                                None
                             }
+                            Ok(record) => Some(crate::delivery::native_broker::NativeBrokerError {
+                                code: NativeDeliveryErrorCode::TransportUnavailable,
+                                message: format!(
+                                    "Native delivery retained phase {:?}",
+                                    record.phase
+                                ),
+                                provider_boundary_crossed: true,
+                            }),
+                            Err(error) if error.code == NativeDeliveryErrorCode::NotFound => None,
+                            Err(error) => Some(crate::delivery::native_broker::NativeBrokerError {
+                                code: error.code,
+                                message: format!(
+                                    "Native delivery could not be retired: {}",
+                                    error.message
+                                ),
+                                provider_boundary_crossed: true,
+                            }),
                         }
+                    } else if client_send_authority.is_some() && !failure.provider_boundary_crossed
+                    {
+                        let code =
+                            crate::remote::client_messages::authority_failure_code_in_message(
+                                &failure.message,
+                            );
+                        Some(crate::delivery::native_broker::NativeBrokerError {
+                            code: if code == Some("deadline_expired") {
+                                NativeDeliveryErrorCode::DeadlineExpired
+                            } else {
+                                NativeDeliveryErrorCode::TransportUnavailable
+                            },
+                            message: code
+                                .unwrap_or("Native transport failed before provider submission")
+                                .into(),
+                            provider_boundary_crossed: false,
+                        })
+                    } else {
+                        Some(failure)
+                    };
+                    if let Some(failure) = failure {
+                        retry_safe &= !failure.provider_boundary_crossed;
+                        failures.push(format!("{}: {}", info.uuid, failure.message));
+                        let detail = native_delivery_failure_detail(
+                            &info,
+                            &interaction_id,
+                            input_mode,
+                            queue_policy,
+                            &failure,
+                        );
+                        persist_interaction_delivery_attempt(
+                            state,
+                            &interaction_id,
+                            &info.uuid,
+                            DeliveryTransportKind::NativeProvider,
+                            &detail,
+                        )
+                        .await;
+                        record_delivery_attempt(state, &detail).await;
+                        delivery.push(detail);
+                        continue;
                     }
                 }
                 match deliver_headless_message(
@@ -403,6 +575,8 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                         if detail.delivery_state == "provider_applied" {
                             delivered += 1;
                         } else {
+                            retry_safe &=
+                                detail.delivery_phase.as_deref() == Some("failed_before_submit");
                             failures.push(format!(
                                 "{}: {}",
                                 detail.uuid,
@@ -415,14 +589,25 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
                         }
                         delivery.push(*detail);
                     }
-                    HeadlessMessageDelivery::Busy(current_info) => {
-                        failures.push(format!("{}: conversation_leased", current_info.uuid));
-                        delivery.push(rejected_delivery_detail(
+                    HeadlessMessageDelivery::Rejected(current_info, reason) => {
+                        failures.push(format!("{}: {reason}", current_info.uuid));
+                        let mut detail = rejected_delivery_detail(
                             *current_info,
-                            "conversation_leased",
+                            reason,
                             input_mode,
                             queue_policy,
-                        ));
+                        );
+                        detail.message_id = Some(interaction_id.clone());
+                        persist_interaction_delivery_attempt(
+                            state,
+                            &interaction_id,
+                            &detail.uuid,
+                            DeliveryTransportKind::LocalControl,
+                            &detail,
+                        )
+                        .await;
+                        record_delivery_attempt(state, &detail).await;
+                        delivery.push(detail);
                     }
                 }
             }
@@ -442,7 +627,7 @@ pub(super) async fn deliver_message_to_target_with_delivery_options(
             session_ids.len(),
             failures.join("; ")
         ))
-        .with_details(delivery_error_details(&delivery, retry_safe)));
+        .with_details(delivery_error_details(&delivery, false)));
     }
     Ok(delivery)
 }

@@ -39,7 +39,13 @@ pub(crate) use chat_prompt::{
 pub(crate) use codex_background::stop_queued_codex_before_pause;
 use headless_delivery::deliver_headless_message;
 use message_delivery::deliver_message_to_target_with_delivery_options;
-use native_delivery::{deliver_native_message, dispatch_admitted_native_message};
+#[cfg(test)]
+use message_delivery::{
+    decide_delivery_route, should_route_native_without_live_surface, DeliveryRoute,
+};
+use native_delivery::{
+    deliver_native_message, dispatch_admitted_native_message, native_delivery_failure_detail,
+};
 use std::{
     fmt,
     path::PathBuf,
@@ -1574,156 +1580,9 @@ fn native_delivery_capabilities_response(
     }
 }
 
-fn native_delivery_failure_detail(
-    info: &DeliveryTargetInfo,
-    interaction_id: &str,
-    input_mode: MessageInputMode,
-    queue_policy: QueuePolicy,
-    failure: &crate::delivery::native_broker::NativeBrokerError,
-) -> DeliveryDetail {
-    DeliveryDetail {
-        uuid: info.uuid.clone(),
-        name: info.name.clone(),
-        provider: info.provider.clone(),
-        runtime_state: "native_provider_session".to_string(),
-        delivery_state: if failure.provider_boundary_crossed {
-            "submitted_unconfirmed".to_string()
-        } else {
-            "failed".to_string()
-        },
-        input_mode,
-        queue_policy,
-        message_id: Some(interaction_id.to_string()),
-        delivery_phase: Some(if failure.provider_boundary_crossed {
-            "submitted_unconfirmed".to_string()
-        } else {
-            "failed_before_submit".to_string()
-        }),
-        observed_state: None,
-        reason: Some(if failure.provider_boundary_crossed {
-            "provider boundary may have been crossed; automatic retry and fallback are disabled"
-                .to_string()
-        } else {
-            "native transport failed before provider submission".to_string()
-        }),
-        profile: Some(info.provider.clone()),
-        error: Some(DeliveryErrorDetail {
-            code: crate::remote::client_messages::authority_failure_code_in_message(
-                &failure.message,
-            )
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| {
-                serde_json::to_value(&failure.code)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_string))
-                    .unwrap_or_else(|| "native_delivery_failed".to_string())
-            }),
-            message: failure.message.clone(),
-        }),
-    }
-}
-
-fn should_route_native_without_live_surface(
-    provider: &str,
-    input_mode: MessageInputMode,
-    queue_policy: QueuePolicy,
-    live_surface_available: bool,
-) -> bool {
-    !live_surface_available
-        && input_mode == MessageInputMode::Message
-        && matches!(queue_policy, QueuePolicy::QueueIfBusy)
-        && crate::delivery::native_session::NativeProviderProtocol::for_provider(provider).is_some()
-}
-
-fn provider_idle_status_allows_live_delivery(
-    info: &DeliveryTargetInfo,
-    queue_policy: QueuePolicy,
-) -> bool {
-    matches!(queue_policy, QueuePolicy::LiveOnly)
-        && info.provider == "claude"
-        && info.status == "idle"
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeliveryRoute {
-    Live,
-    Headless,
-    Reject { failure: &'static str },
-}
-
-fn decide_delivery_route(
-    status: &str,
-    input_mode: MessageInputMode,
-    queue_policy: QueuePolicy,
-    approval_action: Option<&ApprovalAction>,
-) -> DeliveryRoute {
-    if input_mode == MessageInputMode::ApprovalAction {
-        return if approval_action.is_some() && status == "action_required" {
-            DeliveryRoute::Live
-        } else {
-            DeliveryRoute::Reject {
-                failure: "not_input_ready",
-            }
-        };
-    }
-    if matches!(queue_policy, QueuePolicy::MailboxOnly) {
-        return DeliveryRoute::Reject {
-            failure: "mailbox_only",
-        };
-    }
-
-    match status {
-        "idle" => DeliveryRoute::Live,
-        "processing" => match queue_policy {
-            QueuePolicy::QueueIfBusy => DeliveryRoute::Reject {
-                failure: "target_processing",
-            },
-            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                failure: "not_input_ready",
-            },
-            QueuePolicy::MailboxOnly => unreachable!("handled above"),
-        },
-        "action_required" => {
-            if matches!(queue_policy, QueuePolicy::QueueIfBusy)
-                && input_mode == MessageInputMode::Message
-            {
-                DeliveryRoute::Reject {
-                    failure: "target_action_required",
-                }
-            } else {
-                DeliveryRoute::Reject {
-                    failure: "not_input_ready",
-                }
-            }
-        }
-        "off" | "error" => match queue_policy {
-            QueuePolicy::QueueIfBusy if input_mode == MessageInputMode::Message => {
-                DeliveryRoute::Headless
-            }
-            QueuePolicy::QueueIfBusy | QueuePolicy::MailboxOnly => DeliveryRoute::Reject {
-                failure: "queued_not_live",
-            },
-            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                failure: "target_not_live",
-            },
-        },
-        "headless" => match queue_policy {
-            QueuePolicy::QueueIfBusy => DeliveryRoute::Reject {
-                failure: "conversation_leased",
-            },
-            QueuePolicy::LiveOnly => DeliveryRoute::Reject {
-                failure: "conversation_leased",
-            },
-            QueuePolicy::MailboxOnly => unreachable!("handled above"),
-        },
-        _ => DeliveryRoute::Reject {
-            failure: "not_input_ready",
-        },
-    }
-}
-
 fn status_uses_headless_delivery(status: &str) -> bool {
-    matches!(status, "off" | "error" | "headless")
+    crate::delivery::admission::AgentAdmission::decide(status, false, false)
+        == crate::delivery::admission::AgentAdmission::Dormant
 }
 
 fn approval_action_bytes(provider: &str, action: &ApprovalAction) -> Vec<u8> {
@@ -1788,7 +1647,7 @@ where
 enum HeadlessMessageDelivery {
     Queued(Box<DeliveryDetail>),
     Completed(Box<DeliveryDetail>),
-    Busy(Box<DeliveryTargetInfo>),
+    Rejected(Box<DeliveryTargetInfo>, &'static str),
 }
 
 #[derive(Debug)]
@@ -1855,7 +1714,7 @@ fn headless_message_failure_detail(
         input_mode,
         queue_policy,
         message_id: Some(interaction_id.to_string()),
-        delivery_phase: Some("process_failed".to_string()),
+        delivery_phase: Some("failed_before_submit".to_string()),
         observed_state: None,
         reason: Some("target was not live; headless provider execution failed".to_string()),
         profile: Some(crate::utils::delivery_profile::delivery_profile(&info.provider).provider),
@@ -2194,15 +2053,45 @@ async fn provider_input_has_known_not_ready_state(state: &AppState, session_id: 
         .is_some_and(|input_state| input_state != ProviderInputReadiness::Ready)
 }
 
+/// Observe the same admission inputs used by direct delivery. Execution
+/// callers revalidate under the relevant lifecycle or conversation owner.
+pub(crate) async fn registered_agent_admission(
+    state: &AppState,
+    session_id: &str,
+) -> Result<crate::delivery::admission::AgentAdmission, String> {
+    let info = delivery_target_info(state, session_id)
+        .await
+        .map_err(|error| error.message)?;
+    Ok(delivery_target_admission(
+        &info,
+        provider_input_has_known_not_ready_state(state, session_id).await,
+    ))
+}
+
+fn delivery_target_admission(
+    info: &DeliveryTargetInfo,
+    input_blocked: bool,
+) -> crate::delivery::admission::AgentAdmission {
+    use crate::delivery::admission::AgentAdmission;
+    match checked_conversation_lease_for_delivery(info) {
+        Ok(leased) => AgentAdmission::decide(&info.status, leased, input_blocked),
+        Err(_) => AgentAdmission::LeaseUnavailable,
+    }
+}
+
 fn active_conversation_lease_for_delivery(info: &DeliveryTargetInfo) -> bool {
-    let leases = wardian_core::conversation_lease::load_leases();
-    wardian_core::conversation_lease::find_active_conflict(
+    checked_conversation_lease_for_delivery(info).unwrap_or(true)
+}
+
+fn checked_conversation_lease_for_delivery(info: &DeliveryTargetInfo) -> Result<bool, String> {
+    let leases = wardian_core::conversation_lease::load_leases_checked()?;
+    Ok(wardian_core::conversation_lease::find_active_conflict(
         &leases,
         &info.uuid,
         info.resume_session.as_deref().unwrap_or_default(),
         &chrono::Utc::now().to_rfc3339(),
     )
-    .is_some()
+    .is_some())
 }
 
 async fn provider_input_current_state(
@@ -3050,6 +2939,17 @@ async fn delivery_target_info(
 
 fn same_delivery_target_incarnation(left: &DeliveryTargetInfo, right: &DeliveryTargetInfo) -> bool {
     left.uuid == right.uuid && Arc::ptr_eq(&left.config_identity, &right.config_identity)
+}
+
+/// Match the identity the background route used to acquire its persisted lease.
+fn same_background_delivery_target(left: &DeliveryTargetInfo, right: &DeliveryTargetInfo) -> bool {
+    same_delivery_target_incarnation(left, right)
+        && left.provider == right.provider
+        && left.resume_session == right.resume_session
+        && left.cwd == right.cwd
+        && left.config.model == right.config.model
+        && left.config.provider_config == right.config.provider_config
+        && left.config.custom_args == right.config.custom_args
 }
 
 fn delivery_target_matches_current_agent(
@@ -4612,7 +4512,7 @@ pub(crate) mod tests {
                 ),
             ] {
                 assert_eq!(
-                    decide_delivery_route(&info.status, mode, policy, action),
+                    route_for_status(&info.status, mode, policy, action),
                     expected,
                     "observed status: {drift}, input: {mode:?}, policy: {policy:?}",
                 );
@@ -4634,15 +4534,79 @@ pub(crate) mod tests {
             let info = delivery_target_info(&state, "off-routing").await.unwrap();
             assert!(!status_uses_headless_delivery(&info.status));
             assert_eq!(
-                decide_delivery_route(&info.status, mode, QueuePolicy::LiveOnly, action),
+                route_for_status(&info.status, mode, QueuePolicy::LiveOnly, action),
                 DeliveryRoute::Live,
             );
         }
     }
 
+    fn route_for_status(
+        status: &str,
+        mode: MessageInputMode,
+        policy: QueuePolicy,
+        approval: Option<&ApprovalAction>,
+    ) -> DeliveryRoute {
+        decide_delivery_route(
+            crate::delivery::admission::AgentAdmission::decide(status, false, false),
+            mode,
+            policy,
+            approval,
+        )
+    }
+
+    #[tokio::test]
+    async fn chat_native_routing_respects_a_background_owner_and_provider_failure() {
+        let home = TestWardianHome::new_async().await;
+        let state = AppState::new();
+        let agent = test_agent("agent-1", "Synthetic", "Test");
+        {
+            let mut config = agent.config.lock().unwrap();
+            config.provider = "claude".into();
+            config.folder = home.path().to_string_lossy().into_owned();
+            config.resume_session = Some("existing-conversation".into());
+        }
+        let status = agent.current_status.clone();
+        *status.lock().unwrap() = "Idle".into();
+        state.agents.lock().await.insert("agent-1".into(), agent);
+        let info = delivery_target_info(&state, "agent-1").await.unwrap();
+        let lease = acquire_headless_message_lease(&info, "synthetic-owner").unwrap();
+        let mut guard =
+            wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
+        let error = deliver_prompt_to_agent_with_chat_receipt(
+            None,
+            &state,
+            "agent-1",
+            "hello",
+            MessageInputMode::Message,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("conversation_leased"));
+        guard.release().unwrap();
+
+        *status.lock().unwrap() = "Error".into();
+        let error = deliver_prompt_to_agent_with_chat_receipt(
+            None,
+            &state,
+            "agent-1",
+            "hello",
+            MessageInputMode::Message,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("target_failed"));
+        assert!(wardian_core::conversation_lease::load_leases_checked()
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn human_prompt_rejects_processing_without_queueing() {
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "processing",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
@@ -4658,32 +4622,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn delivery_route_runs_offline_message_headlessly_when_queue_if_busy() {
-        for status in ["off", "error"] {
-            let route = decide_delivery_route(
+    fn only_dormant_agents_admit_headless_messages() {
+        for (status, expected) in [
+            ("off", DeliveryRoute::Headless),
+            (
+                "error",
+                DeliveryRoute::Reject {
+                    failure: "target_failed",
+                },
+            ),
+        ] {
+            let route = route_for_status(
                 status,
                 MessageInputMode::Message,
                 QueuePolicy::QueueIfBusy,
                 None,
             );
 
-            assert_eq!(route, DeliveryRoute::Headless, "status={status}");
+            assert_eq!(route, expected, "status={status}");
         }
     }
 
     #[test]
-    fn restored_native_agent_without_live_surface_reuses_native_transport() {
+    fn native_route_without_live_surface_requires_lifecycle_prepared_owner() {
         assert!(should_route_native_without_live_surface(
+            "codex",
+            MessageInputMode::Message,
+            QueuePolicy::QueueIfBusy,
+            false,
+        ));
+        assert!(!should_route_native_without_live_surface(
+            "codex",
+            MessageInputMode::Message,
+            QueuePolicy::QueueIfBusy,
+            true,
+        ));
+        assert!(!should_route_native_without_live_surface(
             "claude",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
             false,
         ));
         assert!(!should_route_native_without_live_surface(
-            "claude",
+            "antigravity",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
-            true,
+            false,
         ));
         assert!(!should_route_native_without_live_surface(
             "gemini",
@@ -4695,7 +4679,7 @@ pub(crate) mod tests {
 
     #[test]
     fn human_prompt_rejects_an_active_headless_turn() {
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "headless",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
@@ -4728,7 +4712,7 @@ pub(crate) mod tests {
 
     #[test]
     fn human_prompt_rejects_off_provider_command() {
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "off",
             MessageInputMode::Command,
             QueuePolicy::QueueIfBusy,
@@ -4745,7 +4729,7 @@ pub(crate) mod tests {
 
     #[test]
     fn delivery_route_rejects_processing_message_when_live_only() {
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "processing",
             MessageInputMode::Message,
             QueuePolicy::LiveOnly,
@@ -4762,7 +4746,7 @@ pub(crate) mod tests {
 
     #[test]
     fn human_prompt_rejects_action_required_without_queueing() {
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "action_required",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
@@ -4780,7 +4764,7 @@ pub(crate) mod tests {
     #[test]
     fn delivery_route_sends_approval_action_when_action_required() {
         let approval_action = ApprovalAction::Accept;
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "action_required",
             MessageInputMode::ApprovalAction,
             QueuePolicy::QueueIfBusy,
@@ -4792,7 +4776,7 @@ pub(crate) mod tests {
 
     #[test]
     fn delivery_route_rejects_approval_action_without_action_required_status() {
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "idle",
             MessageInputMode::ApprovalAction,
             QueuePolicy::LiveOnly,
@@ -4810,7 +4794,7 @@ pub(crate) mod tests {
     #[test]
     fn delivery_route_rejects_idle_approval_action() {
         let approval_action = ApprovalAction::Accept;
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "idle",
             MessageInputMode::ApprovalAction,
             QueuePolicy::LiveOnly,
@@ -4828,7 +4812,7 @@ pub(crate) mod tests {
     #[test]
     fn delivery_route_rejects_mailbox_only_approval_action_when_not_action_required() {
         let approval_action = ApprovalAction::Accept;
-        let route = decide_delivery_route(
+        let route = route_for_status(
             "processing",
             MessageInputMode::ApprovalAction,
             QueuePolicy::MailboxOnly,

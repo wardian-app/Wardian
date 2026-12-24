@@ -441,7 +441,11 @@ async fn uncertain_automated_writer_receipt_retains_its_conversation_lease() {
     };
     writer_request
         .completion
-        .send(Err("writer receipt is uncertain".to_string()))
+        .send(Err(
+            crate::state::terminal_session::NativeTerminalWriteError::Io(
+                "writer receipt is uncertain".to_string(),
+            ),
+        ))
         .expect("report an uncertain native write result");
 
     let error = send.await.expect_err("uncertain writer result is surfaced");

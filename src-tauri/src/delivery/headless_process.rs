@@ -1,10 +1,20 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 use wardian_core::control::{
-    DeliveryErrorDetail, DeliveryTransportKind, InteractionBodyRef, InteractionRecord,
+    DeliveryErrorDetail, DeliveryTransportKind, InteractionBodyRef,
+    InteractionDeliveryAttemptRecord, InteractionRecord,
 };
 use wardian_core::conversation_lease::ConversationLeaseOwner;
 use wardian_core::models::AgentConfig;
+
+use super::registered_process::{RegisteredProcessOwnership, RegisteredProcessStart};
 
 #[derive(Debug, Clone)]
 pub struct HeadlessProcessPromptRequest {
@@ -28,13 +38,8 @@ pub struct HeadlessProcessPromptResult {
     pub response: String,
     /// Provider-native conversation identity when the provider emitted one.
     pub provider_session_id: Option<String>,
-}
-
-pub async fn run_headless_process_prompt(
-    state: &crate::state::AppState,
-    request: HeadlessProcessPromptRequest,
-) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
-    run_headless_process_prompt_with_authority(state, request, None, None).await
+    // Keep exact ownership through post-process publication by the caller.
+    _ownership: Option<Arc<RegisteredProcessOwnership>>,
 }
 
 pub(crate) async fn run_headless_process_prompt_with_authority(
@@ -42,6 +47,7 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
     request: HeadlessProcessPromptRequest,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
     after_spawn: Option<&(dyn Fn() + Sync)>,
+    registered_identity: Option<Arc<Mutex<AgentConfig>>>,
 ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
     let has_client_send_authority = client_send_authority.is_some();
     let interaction = match request.interaction_id.clone() {
@@ -63,24 +69,101 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
             .map_err(|error| error.to_string())?,
     };
 
-    let value = crate::manager::run_headless_with_client_authority(
-        crate::manager::HeadlessRunOptions {
-            cwd: &request.cwd,
-            prompt: &request.prompt,
-            wardian_session_id: &request.session_id,
-            memory_agent_id: request.memory_agent_id.as_deref(),
-            resume_session: request.resume_session.as_deref(),
-            output_format: "json",
-            provider_name: &request.provider,
-            config_override: request.config_override.as_ref(),
-            timeout: request.timeout,
-            lease_owner: request.lease_owner.clone(),
-            cancellation_marker: request.cancellation_marker.as_deref(),
-            after_spawn,
-        },
-        client_send_authority,
-    )
-    .await;
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut attempt = InteractionDeliveryAttemptRecord {
+        id: format!("att_{}", uuid::Uuid::new_v4().simple()),
+        interaction_id: interaction.id.clone(),
+        target_session_id: request.session_id.clone(),
+        transport: DeliveryTransportKind::HeadlessProcess,
+        generation: 0,
+        runtime_state: "headless_process".into(),
+        delivery_state: "submit_started".into(),
+        delivery_phase: Some("process_launching".into()),
+        observed_state: None,
+        reason: Some(format!("headless run {}", request.node)),
+        error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    if state
+        .interactions
+        .reserve_headless_process_attempt(&attempt)
+        .await
+        .map_err(crate::manager::HeadlessRunError::uncertain)?
+        .is_some()
+    {
+        return Err(crate::manager::HeadlessRunError::uncertain(
+            "Previous headless submission retained for this interaction",
+        ));
+    }
+
+    let started = AtomicBool::new(false);
+    let observe_spawn = || {
+        started.store(true, Ordering::Relaxed);
+        if let Some(after_spawn) = after_spawn {
+            after_spawn();
+        }
+    };
+    let registered = match (
+        registered_identity,
+        request.config_override.as_ref(),
+        request.lease_owner.as_ref(),
+    ) {
+        (Some(identity), Some(config), Some(lease))
+            if request.provider == config.provider
+                && request.memory_agent_id.as_deref() == Some(config.session_id.as_str())
+                && request.cwd
+                    == crate::utils::fs::resolve_cwd(&config.folder, &config.session_id)
+                && request.resume_session.as_deref().is_none_or(|resume| {
+                    request.session_id == config.session_id
+                        && config.resume_session.as_deref() == Some(resume)
+                }) =>
+        {
+            RegisteredProcessStart::prepare(
+                state,
+                identity,
+                config,
+                lease,
+                attempt.id.clone(),
+                &interaction.id,
+            )
+            .await
+            .map(Some)
+        }
+        (None, _, None) => Ok(None),
+        _ => Err(crate::manager::HeadlessRunError::definite(
+            "Registered process start requires exact identity, settings and lease ownership",
+        )),
+    };
+    let ownership = registered.as_ref().ok().and_then(|registered| {
+        registered
+            .as_ref()
+            .map(|registered| registered.ownership.clone())
+    });
+    let value = match registered {
+        Ok(registered) => {
+            crate::manager::run_headless_with_client_authority(
+                crate::manager::HeadlessRunOptions {
+                    cwd: &request.cwd,
+                    prompt: &request.prompt,
+                    wardian_session_id: &request.session_id,
+                    memory_agent_id: request.memory_agent_id.as_deref(),
+                    resume_session: request.resume_session.as_deref(),
+                    output_format: "json",
+                    provider_name: &request.provider,
+                    config_override: request.config_override.as_ref(),
+                    timeout: request.timeout,
+                    lease_owner: request.lease_owner.clone(),
+                    cancellation_marker: request.cancellation_marker.as_deref(),
+                    after_spawn: Some(&observe_spawn),
+                },
+                client_send_authority,
+                registered.as_ref(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
 
     match value {
         Ok(value) => {
@@ -95,33 +178,37 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
                 .or_else(|| value.get("text").and_then(|value| value.as_str()))
                 .map(ToString::to_string)
                 .unwrap_or_else(|| value.to_string());
+            attempt.delivery_state = "provider_applied".into();
+            attempt.delivery_phase = Some("process_completed".into());
+            attempt.observed_state = Some("stdout_parsed".into());
+            attempt.updated_at = chrono::Utc::now().to_rfc3339();
             state
                 .interactions
-                .record_delivery_attempt_durable(
-                    &interaction.id,
-                    &request.session_id,
-                    DeliveryTransportKind::HeadlessProcess,
-                    0,
-                    "headless_process",
-                    "provider_applied",
-                    Some("process_completed".to_string()),
-                    Some("stdout_parsed".to_string()),
-                    Some(format!("headless run {}", request.node)),
-                    None,
-                )
+                .settle_headless_process_attempt(&attempt)
                 .await
                 .map_err(crate::manager::HeadlessRunError::uncertain)?;
             Ok(HeadlessProcessPromptResult {
                 interaction,
                 response,
                 provider_session_id,
+                _ownership: ownership,
             })
         }
         Err(error) => {
+            let error = if started.load(Ordering::Relaxed) {
+                error.with_started_process()
+            } else {
+                error
+            };
             let authority_error_code = (has_client_send_authority
                 && crate::remote::client_messages::is_authority_failure_code(error.message()))
             .then(|| error.message().to_string());
             let (delivery_state, process_state) = match error.kind() {
+                crate::manager::HeadlessRunErrorKind::DefiniteFailure
+                    if error.failed_before_submit() =>
+                {
+                    ("failed", "failed_before_submit")
+                }
                 crate::manager::HeadlessRunErrorKind::DefiniteFailure => {
                     ("failed", "process_failed")
                 }
@@ -132,24 +219,17 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
                     ("cancelled", "process_cancelled")
                 }
             };
+            attempt.delivery_state = delivery_state.into();
+            attempt.delivery_phase = Some(process_state.into());
+            attempt.observed_state = Some(process_state.into());
+            attempt.error = Some(DeliveryErrorDetail {
+                code: authority_error_code.unwrap_or_else(|| "headless_process_failed".into()),
+                message: sanitize_headless_error(error.message(), &request.prompt),
+            });
+            attempt.updated_at = chrono::Utc::now().to_rfc3339();
             state
                 .interactions
-                .record_delivery_attempt_durable(
-                    &interaction.id,
-                    &request.session_id,
-                    DeliveryTransportKind::HeadlessProcess,
-                    0,
-                    "headless_process",
-                    delivery_state,
-                    Some(process_state.to_string()),
-                    Some(process_state.to_string()),
-                    Some(format!("headless run {}", request.node)),
-                    Some(DeliveryErrorDetail {
-                        code: authority_error_code
-                            .unwrap_or_else(|| "headless_process_failed".to_string()),
-                        message: sanitize_headless_error(error.message(), &request.prompt),
-                    }),
-                )
+                .settle_headless_process_attempt(&attempt)
                 .await
                 .map_err(|persist_error| {
                     error.with_context(format!(
@@ -188,6 +268,13 @@ pub(crate) fn sanitize_headless_error(error: &str, prompt: &str) -> String {
 mod tests {
     use super::*;
     use wardian_core::control::{DeliveryTransportKind, InteractionBodyRef};
+
+    async fn run_headless_process_prompt(
+        state: &crate::state::AppState,
+        request: HeadlessProcessPromptRequest,
+    ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+        run_headless_process_prompt_with_authority(state, request, None, None, None).await
+    }
 
     struct TestEnv {
         _lock: tokio::sync::MutexGuard<'static, ()>,
@@ -364,6 +451,7 @@ mod tests {
         .await
         .expect_err("headless failure");
 
+        assert!(!error.failed_before_submit());
         assert!(error.contains("secret prompt"));
         let attempts = wardian_core::db::list_interaction_delivery_attempts(&interaction.id)
             .expect("attempts");
@@ -377,6 +465,201 @@ mod tests {
         assert_eq!(persisted_error.code, "headless_process_failed");
         assert!(!persisted_error.message.contains("secret prompt"));
         assert!(persisted_error.message.contains("[redacted prompt]"));
+    }
+
+    #[tokio::test]
+    async fn headless_preflight_failure_has_a_retry_safe_receipt() {
+        let _env = TestEnv::new_async().await;
+        let workspace = tempfile::tempdir().expect("workspace");
+        let state = crate::state::AppState::new();
+        let interaction = state
+            .interactions
+            .create_message_durable(
+                None,
+                vec!["agent-1".to_string()],
+                InteractionBodyRef::Inline {
+                    body: "synthetic prompt".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let error = run_headless_process_prompt(
+            &state,
+            HeadlessProcessPromptRequest {
+                node: "audit".into(),
+                provider: "unknown-test-provider".into(),
+                cwd: workspace.path().into(),
+                prompt: "synthetic prompt".into(),
+                session_id: "agent-1".into(),
+                memory_agent_id: None,
+                resume_session: None,
+                config_override: None,
+                interaction_id: Some(interaction.id.clone()),
+                timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
+                lease_owner: None,
+                cancellation_marker: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.failed_before_submit());
+        let attempts =
+            wardian_core::db::list_interaction_delivery_attempts(&interaction.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].delivery_phase.as_deref(),
+            Some("failed_before_submit")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_process_receipt_cannot_start_the_same_interaction_twice() {
+        if !node_available() {
+            return;
+        }
+        let _env = TestEnv::new_async().await;
+        std::env::set_var("WARDIAN_MOCK_SCENARIO", "headless_delayed");
+        std::env::set_var("WARDIAN_MOCK_DELAY_MS", "5000");
+        let workspace = tempfile::tempdir().unwrap();
+        // Match the canonical workspace passed by normal delivery, including
+        // Windows paths whose temp directory is spelled through an alias.
+        let cwd = crate::utils::fs::validate_workspace_path(workspace.path()).unwrap();
+        let state = crate::state::AppState::new();
+        let agent = crate::control::tests::test_agent("agent-1", "Owned worker", "Coder");
+        let identity = agent.config.clone();
+        let config = {
+            let mut config = identity.lock().unwrap();
+            config.is_off = true;
+            config.folder = workspace.path().to_string_lossy().into_owned();
+            config.clone()
+        };
+        *agent.current_status.lock().unwrap() = "Off".into();
+        state.agents.lock().await.insert("agent-1".into(), agent);
+        let interaction = state
+            .interactions
+            .create_message_durable(
+                None,
+                vec!["agent-1".into()],
+                InteractionBodyRef::Inline {
+                    body: "synthetic prompt".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let lease = wardian_core::conversation_lease::ConversationLease {
+            agent_id: "agent-1".into(),
+            provider: "mock".into(),
+            resume_session: String::new(),
+            owner_kind: "message_delivery".into(),
+            owner_id: interaction.id.clone(),
+            acquisition_id: uuid::Uuid::new_v4().to_string(),
+            owner_node_id: None,
+            mode: "background_fresh".into(),
+            started_at: now.to_rfc3339(),
+            heartbeat_at: now.to_rfc3339(),
+            expires_at: (now + chrono::Duration::minutes(20)).to_rfc3339(),
+        };
+        wardian_core::conversation_lease::acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
+        let request = HeadlessProcessPromptRequest {
+            node: "fallback".into(),
+            provider: "mock".into(),
+            cwd,
+            prompt: "synthetic prompt".into(),
+            session_id: "agent-1".into(),
+            memory_agent_id: Some("agent-1".into()),
+            resume_session: None,
+            config_override: Some(config),
+            interaction_id: Some(interaction.id.clone()),
+            timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
+            lease_owner: Some(lease.owner()),
+            cancellation_marker: None,
+        };
+        let launched = tokio::sync::Notify::new();
+        let launches = std::sync::atomic::AtomicUsize::new(0);
+        let after_spawn = || {
+            launches.fetch_add(1, Ordering::Relaxed);
+            launched.notify_one();
+        };
+        {
+            let first = run_headless_process_prompt_with_authority(
+                &state,
+                request.clone(),
+                None,
+                Some(&after_spawn),
+                Some(identity.clone()),
+            );
+            tokio::pin!(first);
+            tokio::select! {
+                _ = launched.notified() => {},
+                result = &mut first => panic!("process returned before simulating lost receipt: {result:?}"),
+            }
+            use wardian_core::conversation_lease::{find_active_conflict, load_leases_checked};
+            assert!(find_active_conflict(
+                &load_leases_checked().unwrap(),
+                "agent-1",
+                "",
+                &(now + chrono::Duration::hours(1)).to_rfc3339(),
+            )
+            .is_some());
+        }
+
+        let duplicate = run_headless_process_prompt_with_authority(
+            &state,
+            request,
+            None,
+            Some(&after_spawn),
+            Some(identity),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            duplicate.kind(),
+            crate::manager::HeadlessRunErrorKind::Uncertain
+        );
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+        let attempts =
+            wardian_core::db::list_interaction_delivery_attempts(&interaction.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].delivery_phase.as_deref(),
+            Some("process_launching")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if wardian_core::conversation_lease::load_leases_checked()
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the detached supervisor joined its process and released the exact lease");
+        let evidence = wardian_core::db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT mode, effect, closure FROM registered_dispatch_attempts WHERE id = ?1",
+                [&attempts[0].id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+        assert_eq!(
+            evidence,
+            (
+                "standalone".into(),
+                "possible".into(),
+                "process_closed".into()
+            )
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,24 @@
 //! Codex's shared owner lives in the existing native sessions registry.
 use super::*;
+use crate::delivery::registered_process::RegisteredProcessStart;
+
+/// Exact worker, queued receipt, deadline and durable standalone start authority.
+pub(crate) struct CodexBackgroundPreparation<'a> {
+    pub deadline: tokio::time::Instant,
+    pub delivery_id: Option<&'a str>,
+    pub local: Arc<CodexBackgroundStart>,
+    pub registered: RegisteredProcessStart,
+}
+
+#[derive(Default)]
+enum ColdOwnerAdmission {
+    #[default]
+    Interactive,
+    Registered {
+        queued: QueuedCodexStart,
+        registered: Box<RegisteredProcessStart>,
+    },
+}
 
 #[derive(Clone)]
 struct QueuedCodexStart {
@@ -510,14 +529,16 @@ impl NativeDeliveryBroker {
         spec: NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
-        queued: Option<QueuedCodexStart>,
+        admission: ColdOwnerAdmission,
     ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
         // Capture disposal revisions before the first await or detached spawn.
         let request = self
             .codex_creations
             .register(&spec.target_agent_id, spec.generation)
             .map_err(|rejection| match rejection {
-                CodexCreationRejection::Stopping if queued.is_some() => {
+                CodexCreationRejection::Stopping
+                    if matches!(admission, ColdOwnerAdmission::Registered { .. }) =>
+                {
                     CodexSharedError::startup_interrupted("cancelled_before_submit")
                 }
                 rejection => CodexSharedError::unsupported(rejection.message()),
@@ -535,9 +556,9 @@ impl NativeDeliveryBroker {
                     spec,
                     codex_launch_context,
                     recovery_heartbeat.as_deref(),
-                    queued,
                     reply.closed(),
                     request,
+                    admission,
                 )
                 .await;
             let created = started.as_ref().is_ok_and(|(_, created)| *created);
@@ -555,10 +576,16 @@ impl NativeDeliveryBroker {
         spec: NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
-        queued: Option<QueuedCodexStart>,
         cancelled: impl std::future::Future<Output = ()>,
         request: CodexCreationRequest,
+        admission: ColdOwnerAdmission,
     ) -> Result<(Arc<CodexSharedOwner>, bool), CodexSharedError> {
+        let (queued, registered) = match admission {
+            ColdOwnerAdmission::Interactive => (None, None),
+            ColdOwnerAdmission::Registered { queued, registered } => {
+                (Some(queued), Some(*registered))
+            }
+        };
         #[cfg(test)]
         {
             let barrier = self
@@ -608,6 +635,11 @@ impl NativeDeliveryBroker {
             ));
         }
         if let Some(handle) = sessions.get(&spec.target_agent_id).cloned() {
+            if registered.is_some() {
+                return Err(CodexSharedError::unsupported(
+                    "Standalone dispatch requires its own exact native owner",
+                ));
+            }
             if handle.generation != spec.generation {
                 return Err(CodexSharedError::unsupported(
                     "old owner must exit before starting another generation",
@@ -674,6 +706,7 @@ impl NativeDeliveryBroker {
                 recovery_heartbeat,
                 queued_deadline,
                 cancellation,
+                registered,
             )
             .await
         };
@@ -780,7 +813,12 @@ impl NativeDeliveryBroker {
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
     ) -> Result<CodexTuiAttachment, CodexSharedError> {
         Ok(self
-            .create_shared_codex_with_context(spec, codex_launch_context, recovery_heartbeat, None)
+            .create_shared_codex_with_context(
+                spec,
+                codex_launch_context,
+                recovery_heartbeat,
+                ColdOwnerAdmission::default(),
+            )
             .await?
             .attachment
             .clone())
@@ -1086,10 +1124,14 @@ impl NativeDeliveryBroker {
         spec: NativeSessionSpec,
         lease_owner: &wardian_core::conversation_lease::ConversationLeaseOwner,
         state: &crate::state::AppState,
-        queued_deadline: tokio::time::Instant,
-        delivery_id: Option<&str>,
-        local: Arc<CodexBackgroundStart>,
+        preparation: CodexBackgroundPreparation<'_>,
     ) -> Result<CodexSharedReceipt, CodexSharedError> {
+        let CodexBackgroundPreparation {
+            deadline,
+            delivery_id,
+            local,
+            registered,
+        } = preparation;
         validate_background_lease(&spec, lease_owner)?;
         if local.generation != spec.generation || &local.owner != lease_owner {
             return Err(CodexSharedError::unsupported(
@@ -1102,13 +1144,21 @@ impl NativeDeliveryBroker {
             launch_spec.config.resume_session = None;
         }
         let queued = QueuedCodexStart {
-            deadline: queued_deadline,
+            deadline,
             delivery_id: delivery_id.map(str::to_owned),
             local,
         };
         queued.check(self, &spec)?;
         let owner = self
-            .create_shared_codex_with_context(launch_spec, None, None, Some(queued.clone()))
+            .create_shared_codex_with_context(
+                launch_spec,
+                None,
+                None,
+                ColdOwnerAdmission::Registered {
+                    queued: queued.clone(),
+                    registered: Box::new(registered),
+                },
+            )
             .await?;
         let receipt = owner.client.receipt("owner_ready")?;
         // Recheck the acquisition after potentially long initialization, before
@@ -1949,9 +1999,9 @@ mod tests {
                         },
                         None,
                         None,
-                        None,
                         std::future::pending(),
                         broker.codex_creations.register("late", 1).unwrap(),
+                        ColdOwnerAdmission::default(),
                     )
                     .await
             })

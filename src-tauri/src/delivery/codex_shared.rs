@@ -51,6 +51,7 @@ pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
 enum RequestAuthority<'a> {
+    Automation(&'a super::admission::AutomationTaskFence),
     NativeInput {
         client: Option<&'a crate::remote::client_messages::ClientSendAuthority>,
         deadline_at: Option<&'a str>,
@@ -1027,6 +1028,13 @@ impl CodexSharedClient {
                 _ => None,
             };
             let _background_input = self.background_input_permit(method).await?;
+            if matches!(authority, Some(RequestAuthority::Automation(fence)) if !fence.is_open()) {
+                return Err(CodexSharedError {
+                    code: "automation_task_closed".into(),
+                    message: "Automation task permit closed before the Codex write".into(),
+                    provider_boundary_crossed: false,
+                });
+            }
             if let Some(RequestAuthority::NativeInput {
                 deadline_at: Some(deadline),
                 ..
@@ -1230,7 +1238,16 @@ impl CodexSharedClient {
         message_id: &str,
         context: &str,
     ) -> Result<CodexSharedReceipt, CodexSharedError> {
-        self.admit_task(message_id, context).await
+        self.admit_task(message_id, context, None).await
+    }
+
+    pub(crate) async fn followup_with_automation_fence(
+        &self,
+        message_id: &str,
+        context: &str,
+        fence: &super::admission::AutomationTaskFence,
+    ) -> Result<CodexSharedReceipt, CodexSharedError> {
+        self.admit_task(message_id, context, Some(fence)).await
     }
 
     /// Observe exact terminal status and completed-item final text, including completion before acknowledgement.
@@ -1392,6 +1409,41 @@ mod tests {
                 peer,
             )
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_automation_rechecks_cancellation_after_waiting_for_codex_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("cancel.marker");
+        let fence = crate::delivery::admission::AutomationTaskFence::new(
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            Some(marker.clone()),
+        );
+        let (client, peer) =
+            CodexSharedClient::unbound_input_test_client("automation-agent", 1).await;
+        let mut peer = WebSocketStream::from_raw_socket(
+            peer,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let writer = client.writer.lock().await;
+        let mut pending = std::pin::pin!(client.request_with_fences_and_authority(
+            "turn/start",
+            json!({"threadId":"synthetic-conversation"}),
+            None,
+            None,
+            None,
+            Some(RequestAuthority::Automation(&fence)),
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        std::fs::write(marker, "cancelled").unwrap();
+        drop(writer);
+        let refused = pending.await.unwrap_err();
+        assert_eq!(refused.code, "automation_task_closed");
+        assert!(!refused.provider_boundary_crossed);
+        assert!(futures_util::poll!(peer.next()).is_pending());
     }
 
     #[tokio::test]

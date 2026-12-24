@@ -456,27 +456,12 @@ impl OpenCodeHttpOwner {
     /// Submit exactly one HTTP request for this message ID. A 204 is only an
     /// API acknowledgement; provider turn start and completion require later
     /// SSE/GET reconciliation by the integration layer.
-    pub async fn submit_once(
-        &self,
-        expected_generation: u64,
-        expected_runtime_generation: u64,
-        prompt: &OpenCodePrompt,
-    ) -> Result<OpenCodeHttpReceipt, OpenCodeHttpError> {
-        self.submit_once_with_authority(
-            expected_generation,
-            expected_runtime_generation,
-            prompt,
-            None,
-        )
-        .await
-    }
-
     pub(crate) async fn submit_once_with_authority(
         &self,
         expected_generation: u64,
         expected_runtime_generation: u64,
         prompt: &OpenCodePrompt,
-        client_send_authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+        client_send_authority: Option<&crate::delivery::admission::ProviderWriteAuthority>,
     ) -> Result<OpenCodeHttpReceipt, OpenCodeHttpError> {
         self.ensure_open()?;
         self.ensure_generation(expected_generation, expected_runtime_generation)?;
@@ -882,7 +867,7 @@ mod tests {
         let owner = owner_for_test(port, 7, 11);
 
         let error = owner
-            .submit_once(8, 11, &prompt_for_test())
+            .submit_once_with_authority(8, 11, &prompt_for_test(), None)
             .await
             .expect_err("stale generation");
 
@@ -1086,7 +1071,7 @@ data: {"sessionID":"ses_test"}
         let owner = owner_for_test(port, 7, 11);
 
         let receipt = owner
-            .submit_once(7, 11, &prompt)
+            .submit_once_with_authority(7, 11, &prompt, None)
             .await
             .expect("provider acknowledgement");
         assert_eq!(receipt.provider_message_id, prompt.message_id);
@@ -1100,7 +1085,7 @@ data: {"sessionID":"ses_test"}
         assert_eq!(proof.provider_message_id, prompt.message_id);
 
         let replay = owner
-            .submit_once(7, 11, &prompt)
+            .submit_once_with_authority(7, 11, &prompt, None)
             .await
             .expect_err("same canonical request must not replay");
         assert_eq!(replay.code, OpenCodeHttpErrorCode::ReplayRefused);
@@ -1121,14 +1106,14 @@ data: {"sessionID":"ses_test"}
         let prompt = prompt_for_test();
 
         let first = owner
-            .submit_once(7, 11, &prompt)
+            .submit_once_with_authority(7, 11, &prompt, None)
             .await
             .expect_err("closed owner response is uncertain");
         assert_eq!(first.code, OpenCodeHttpErrorCode::SubmittedUnconfirmed);
         assert!(first.provider_boundary_crossed);
 
         let second = owner
-            .submit_once(7, 11, &prompt)
+            .submit_once_with_authority(7, 11, &prompt, None)
             .await
             .expect_err("uncertain message must not replay");
         assert_eq!(second.code, OpenCodeHttpErrorCode::ReplayRefused);

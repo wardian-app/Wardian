@@ -8,13 +8,16 @@ pub mod runs;
 pub mod schedule;
 pub mod session_close;
 
-use resolve::{AgentBinding, AgentRouteInput, PlannedAgentRoute};
+use crate::delivery::admission::AgentAdmission;
+use resolve::{AgentBinding, PlannedAgentRoute};
+use runner::LiveAdmission;
 use runner::{AgentRunSpec, AgentRunner, InboxAgentDispatch, LiveAgentRunSpec, LiveAgentRunner};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use tauri::Manager;
 use wardian_core::engine::{
     AgentTaskRequest, ChosenPort, DecisionRequest, MemoryCommitRequest, MessageSendRequest,
     NotifyRequest, ScriptRequest, ShellRequest, StepError, StepExecutor, StepOutput,
@@ -197,7 +200,12 @@ impl LiveStepExecutor {
             &self.bindings,
             &self.agent_catalog,
         );
-        if !resolved.is_ephemeral && !resolved.session_id.trim().is_empty() {
+        if !resolved.is_ephemeral {
+            if resolved.session_id.trim().is_empty() {
+                return Err(StepError::new(format!(
+                    "automation node {node} targets an unregistered agent: {agent_ref}"
+                )));
+            }
             let agent = AgentBinding {
                 session_id: resolved.session_id.clone(),
                 provider: resolved.provider.clone(),
@@ -369,15 +377,32 @@ impl LiveStepExecutor {
         busy_policy: wardian_core::models::BusyPolicy,
         prompt: String,
     ) -> Result<String, StepError> {
-        let route = resolve::choose_agent_route(AgentRouteInput {
-            conversation,
-            busy_policy,
-            is_live: agent.is_live,
-            is_input_ready: agent.is_input_ready,
-        });
+        let admission = if let Some(app) = &self.notification_app {
+            crate::control::registered_agent_admission(&app.state(), &agent.session_id)
+                .await
+                .map_err(StepError::new)?
+        } else {
+            let config = agent.config.as_ref().ok_or_else(|| {
+                StepError::new(format!(
+                    "automation role {role} has no registration settings for agent {agent_id}"
+                ))
+            })?;
+            if agent.is_input_ready {
+                AgentAdmission::Ready
+            } else if agent.is_live {
+                AgentAdmission::Busy
+            } else if config.is_off {
+                AgentAdmission::Dormant
+            } else {
+                AgentAdmission::NotReady
+            }
+        };
+        let route = resolve::choose_agent_route(conversation, busy_policy, admission);
 
         match route {
-            PlannedAgentRoute::OpenSession => {
+            PlannedAgentRoute::OpenSession
+            | PlannedAgentRoute::WaitForAgent
+            | PlannedAgentRoute::QueueForAgent => {
                 let live_runner = self.live_runner.as_ref().ok_or_else(|| {
                     StepError::new(format!(
                         "automation role {role} resolved to live agent {agent_id}, but live routing is unavailable"
@@ -393,7 +418,16 @@ impl LiveStepExecutor {
                         session_id: agent.session_id.clone(),
                         prompt,
                         timeout: std::time::Duration::from_secs(600),
-                        inbox_agent: self.inbox_agent_dispatch(&agent.session_id, agent.config.as_ref(), role),
+                        admission: match route {
+                            PlannedAgentRoute::WaitForAgent => LiveAdmission::Wait,
+                            PlannedAgentRoute::QueueForAgent => LiveAdmission::Queue,
+                            _ => LiveAdmission::Ready,
+                        },
+                        inbox_agent: self.inbox_agent_dispatch(
+                            &agent.session_id,
+                            agent.config.as_ref(),
+                            role,
+                        ),
                     })
                     .await
                     .map_err(StepError::new)
@@ -410,11 +444,9 @@ impl LiveStepExecutor {
                 ));
                 self.run_background_fresh(node, agent, prompt).await
             }
-            PlannedAgentRoute::WaitForAgent => Err(StepError::new(format!(
-                "automation role {role} is assigned to busy agent {agent_id}; wait policy is not implemented yet"
-            ))),
-            PlannedAgentRoute::QueueForAgent => Err(StepError::new(format!(
-                "automation role {role} is assigned to busy agent {agent_id}; queue policy is not implemented yet"
+            PlannedAgentRoute::Rejected(reason) => Err(StepError::new(format!(
+                "automation role {role} cannot run on {agent_id}: {}",
+                reason.failure_code()
             ))),
             PlannedAgentRoute::SkippedBusy => Err(StepError::skipped(format!(
                 "automation role {role} skipped because agent {agent_id} is busy"
@@ -451,6 +483,7 @@ impl LiveStepExecutor {
         .map_err(StepError::new)?;
         let mut lease_guard =
             wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
+        lease_guard.retain_on_drop();
 
         let result = self
             .runner
@@ -504,6 +537,7 @@ impl LiveStepExecutor {
         .map_err(StepError::new)?;
         let mut lease_guard =
             wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
+        lease_guard.retain_on_drop();
 
         let result = self
             .runner
@@ -1262,7 +1296,7 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: true,
                 is_input_ready: true,
-                config: None,
+                config: Some(gemini_binding_config(false, Some("provider-session"))),
             },
         );
 
@@ -1311,7 +1345,7 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, Some("provider-session"))),
             },
         );
 
@@ -1337,6 +1371,54 @@ mod tests {
         assert_eq!(out.0["ok"], true);
         assert_eq!(headless.calls(), vec!["plan".to_string()]);
         assert_eq!(live.calls(), Vec::<String>::new());
+    }
+
+    fn gemini_binding_config(is_off: bool, resume_session: Option<&str>) -> AgentConfig {
+        AgentConfig {
+            session_id: "agent-123".into(),
+            provider: "gemini".into(),
+            folder: "/agent-workspace".into(),
+            is_off,
+            resume_session: resume_session.map(ToOwned::to_owned),
+            ..AgentConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_agent_registration_settings_rejects_background_fallback() {
+        let _home = TestWardianHome::new_async().await;
+        let headless = Arc::new(FakeAgentRunner::new().with_response("plan", "{\"ok\":true}"));
+        let binding = AgentBinding {
+            session_id: "agent-123".into(),
+            provider: "gemini".into(),
+            cwd: PathBuf::from("/agent-workspace"),
+            resume_session: Some("provider-session".into()),
+            is_live: false,
+            is_input_ready: false,
+            config: None,
+        };
+        let exec = LiveStepExecutor::new_with_live_runner(
+            headless.clone(),
+            None,
+            PathBuf::from("/run-workspace"),
+            "codex".into(),
+            HashMap::from([("Coder".into(), binding.session_id.clone())]),
+            HashMap::from([(binding.session_id.clone(), binding)]),
+        );
+
+        let error = exec
+            .run_agent_task(AgentTaskRequest {
+                node: "plan".into(),
+                agent: "role:Coder".into(),
+                prompt: "return json".into(),
+                output_schema: None,
+            })
+            .await
+            .expect_err("a saved provider conversation requires a registration snapshot");
+
+        assert!(error.to_string().contains("no registration settings"));
+        assert!(headless.calls().is_empty());
+        assert!(wardian_core::conversation_lease::load_leases().is_empty());
     }
 
     #[tokio::test]
@@ -1597,7 +1679,7 @@ mod tests {
                 resume_session: Some("provider-session".to_string()),
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, Some("provider-session"))),
             },
         );
 
@@ -1649,7 +1731,7 @@ mod tests {
                 resume_session: None,
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, None)),
             },
         );
 
@@ -1693,7 +1775,7 @@ mod tests {
                 resume_session: None,
                 is_live: false,
                 is_input_ready: false,
-                config: None,
+                config: Some(gemini_binding_config(true, None)),
             },
         );
 

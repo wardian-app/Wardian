@@ -79,7 +79,7 @@ pub(crate) async fn try_deliver(
     config: &AgentConfig,
     interaction_id: &str,
     generation: u64,
-    authority: Option<&crate::remote::client_messages::ClientSendAuthority>,
+    authority: Option<&super::admission::ProviderWriteAuthority>,
 ) -> Result<Result<LiveSurfacePromptResult, LiveSurfaceDeliveryError>, FallbackReason> {
     let as_user = is_composer_delivery("claude", request);
     // Ownership precedes readiness. A stale heartbeat must never reroute a

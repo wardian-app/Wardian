@@ -41,6 +41,7 @@ impl CodexSharedClient {
         &self,
         message_id: &str,
         context: &str,
+        automation_fence: Option<&crate::delivery::admission::AutomationTaskFence>,
     ) -> Result<CodexSharedReceipt, CodexSharedError> {
         let frame: AgentMessageContext = serde_json::from_str(context).map_err(|_| {
             CodexSharedError::unsupported("native task requires canonical JSON AgentMessageContext")
@@ -86,6 +87,13 @@ impl CodexSharedClient {
         };
         let mut receipt = self.receipt("provider_accepted")?;
         let activity = self.observation.borrow().activity();
+        if automation_fence.is_some() && matches!(activity, CodexTurnActivity::Processing(_)) {
+            return Err(CodexSharedError {
+                code: "task_activity_deferred".into(),
+                message: "Live automation waits for an idle Codex turn".into(),
+                provider_boundary_crossed: false,
+            });
+        }
         let (method, params, expected_turn) = match &activity {
             CodexTurnActivity::Processing(turn_id) if !turn_id.is_empty() => {
                 if informational_message {
@@ -142,11 +150,13 @@ impl CodexSharedClient {
             armed: true,
         });
         let result = match self
-            .request_with_activity(
+            .request_with_fences_and_authority(
                 method,
                 params,
                 Some(Duration::from_secs(30)),
                 Some(&activity),
+                None,
+                automation_fence.map(super::RequestAuthority::Automation),
             )
             .await
         {

@@ -94,18 +94,24 @@ async fn queued_publication_refusal_survives_a_retryable_job_join_failure() {
 
 #[tokio::test]
 async fn queued_start_reports_cancellation_when_pause_holds_admission_before_signal() {
-    let broker = Arc::new(NativeDeliveryBroker::new());
-    let spec = spec(7);
+    let fixture = LeaseFixture::new().await;
+    let state = crate::state::AppState::new();
+    let broker = state.native_delivery.clone();
+    let mut spec = spec(7);
+    spec.config.resume_session = Some("owned".into());
+    let acquisition = fixture.acquire();
+    let registered = RegisteredProcessStart::prepare(
+        &state,
+        Arc::new(StdMutex::new(spec.config.clone())),
+        &spec.config,
+        &acquisition,
+        "paused-standalone".into(),
+        "queued-delivery",
+    )
+    .await
+    .unwrap();
     let local = broker
-        .register_queued_codex_delivery(
-            &spec.target_agent_id,
-            spec.generation,
-            &wardian_core::conversation_lease::ConversationLeaseOwner {
-                owner_kind: "message_delivery".into(),
-                owner_id: "fixture".into(),
-                acquisition_id: "exact".into(),
-            },
-        )
+        .register_queued_codex_delivery(&spec.target_agent_id, spec.generation, &acquisition)
         .unwrap();
     let _paused = broker
         .fence_codex_start_for_pause(&spec.target_agent_id)
@@ -120,13 +126,30 @@ async fn queued_start_reports_cancellation_when_pause_holds_admission_before_sig
     };
     assert!(queued.check(&broker, &spec).is_ok());
     let error = broker
-        .create_shared_codex_with_context(spec, None, None, Some(queued))
+        .create_shared_codex_with_context(
+            spec,
+            None,
+            None,
+            ColdOwnerAdmission::Registered {
+                queued,
+                registered: Box::new(registered),
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(
         shared_error(error).code,
         NativeDeliveryErrorCode::CancelledBeforeSubmit
     );
+    let effect = wardian_core::db::get_db_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT effect FROM registered_dispatch_attempts WHERE id = 'paused-standalone'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?)
+    })
+    .unwrap();
+    assert_eq!(effect, "fenced");
 }
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -248,7 +271,12 @@ async fn agent_disposal_cancels_detached_creation_before_slot_registration() {
             let broker = broker.clone();
             tokio::spawn(async move {
                 broker
-                    .create_shared_codex_with_context(spec(7), None, None, None)
+                    .create_shared_codex_with_context(
+                        spec(7),
+                        None,
+                        None,
+                        ColdOwnerAdmission::default(),
+                    )
                     .await
             })
         };
@@ -287,7 +315,12 @@ async fn exact_generation_disposal_preserves_newer_detached_creation() {
             let broker = broker.clone();
             tokio::spawn(async move {
                 broker
-                    .create_shared_codex_with_context(spec(7), None, None, None)
+                    .create_shared_codex_with_context(
+                        spec(7),
+                        None,
+                        None,
+                        ColdOwnerAdmission::default(),
+                    )
                     .await
             })
         };
@@ -295,7 +328,12 @@ async fn exact_generation_disposal_preserves_newer_detached_creation() {
             let broker = broker.clone();
             tokio::spawn(async move {
                 broker
-                    .create_shared_codex_with_context(spec(8), None, None, None)
+                    .create_shared_codex_with_context(
+                        spec(8),
+                        None,
+                        None,
+                        ColdOwnerAdmission::default(),
+                    )
                     .await
             })
         };

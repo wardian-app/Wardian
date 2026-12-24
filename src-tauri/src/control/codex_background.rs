@@ -3,7 +3,10 @@
 //! The caller owns the workspace execution guard. This module keeps the
 //! conversation lease until the exact shared owner exits, on every outcome.
 use super::*;
-use crate::delivery::native_broker::{CodexBackgroundStart, NativeBrokerError, NativeSessionSpec};
+use crate::delivery::native_broker::{
+    CodexBackgroundPreparation, CodexBackgroundStart, NativeBrokerError, NativeSessionSpec,
+};
+use crate::delivery::registered_process::{CodexDispatchCleanup, RegisteredProcessStart};
 use tokio::time::Instant;
 use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
 use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
@@ -295,6 +298,24 @@ impl BackgroundDelivery {
         let generation = self.record.envelope.generation;
         let mut lease = self.lease;
         let owner = lease.owner().clone();
+        let registered = RegisteredProcessStart::prepare(
+            state,
+            info.config_identity.clone(),
+            &info.config,
+            &owner,
+            uuid::Uuid::new_v4().to_string(),
+            id,
+        )
+        .await
+        .map(|start| start.with_client_authority(self.client_send_authority.clone()));
+        let mut cleanup = registered.as_ref().ok().map(|start| {
+            CodexDispatchCleanup::new(
+                state.native_delivery.clone(),
+                info.uuid.clone(),
+                generation,
+                start.ownership.clone(),
+            )
+        });
         let lost = std::sync::atomic::AtomicBool::new(false);
         let check_pending = || {
             if Instant::now() >= self.deadline {
@@ -323,9 +344,17 @@ impl BackgroundDelivery {
                     spec,
                     &owner,
                     state,
-                    self.deadline,
-                    Some(id),
-                    self.local.clone(),
+                    CodexBackgroundPreparation {
+                        deadline: self.deadline,
+                        delivery_id: Some(id),
+                        local: self.local.clone(),
+                        registered: registered
+                            .as_ref()
+                            .map_err(|error| {
+                                failure(error.message(), !error.failed_before_submit())
+                            })?
+                            .clone(),
+                    },
                 )
                 .await
                 .map_err(crate::delivery::native_broker::codex_shared_error)?;
@@ -413,6 +442,9 @@ impl BackgroundDelivery {
                 }
             }
         }
+        if let Some(cleanup) = &mut cleanup {
+            cleanup.joined();
+        }
         let mut detail = match result {
             Ok((detail, answer)) => {
                 record_headless_message_response(state, info, id, &answer).await;
@@ -453,6 +485,7 @@ impl BackgroundDelivery {
         )
         .await;
         record_delivery_attempt(state, &detail).await;
+        drop(registered);
         if let Err(error) = lease.release() {
             detail.reason = Some(format!(
                 "Native owner exited; conversation lease cleanup pending: {error}"
@@ -587,13 +620,27 @@ mod tests {
             .codex_binding(id, generation)
             .await
             .is_err());
+        let interaction_id = detail["message_id"].as_str().unwrap();
         assert_eq!(
-            state
-                .native_delivery
-                .get(detail["message_id"].as_str().unwrap())
-                .unwrap()
-                .phase,
+            state.native_delivery.get(interaction_id).unwrap().phase,
             NativeDeliveryPhase::FailedBeforeSubmit
         );
+        let dispatch = wardian_core::db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT mode, effect, closure, released FROM registered_dispatch_attempts
+                 WHERE interaction_id = ?1 AND agent_id = ?2",
+                [interaction_id, id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+        assert_eq!(dispatch, ("standalone".into(), "fenced".into(), None, true));
     }
 }

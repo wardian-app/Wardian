@@ -335,9 +335,10 @@ async fn unsupported_reviewer_is_rejected_before_owner_home_preparation() {
         workspace: fixture.workspace.clone(),
         config,
     };
-    let error = super::CodexSharedOwner::start(&spec, None, None, None, std::future::pending())
-        .await
-        .unwrap_err();
+    let error =
+        super::CodexSharedOwner::start(&spec, None, None, None, std::future::pending(), None)
+            .await
+            .unwrap_err();
     assert_eq!(error.code, "unsupported");
     assert!(error.message.contains("reviewer"));
     assert!(!error.provider_boundary_crossed);

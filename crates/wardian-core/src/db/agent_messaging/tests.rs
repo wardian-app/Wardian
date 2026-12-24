@@ -1,5 +1,15 @@
 use super::*;
 
+pub(crate) fn claim_next_task(
+    conn: &Connection,
+    recipient: &str,
+    generation: u64,
+) -> Result<Option<TaskClaim>> {
+    claim_next_task_matching(conn, recipient, generation, |_, admitted| {
+        admitted == generation
+    })
+}
+
 fn has_unacknowledged_messages(conn: &Connection, recipient: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(

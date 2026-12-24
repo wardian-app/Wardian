@@ -74,6 +74,10 @@ initialization and thread binding precede provider input.
 The native delivery ledger records the interaction as queued before the owned
 desktop worker begins startup. The worker owns the execution guard and the
 conversation lease through retirement, including after a caller disconnects.
+Before spawning, the worker binds a standalone attempt to the same acquisition.
+That attempt records possible process creation and verified closure separately
+from native queue admission and provider submission. A suspension setup failure
+keeps the child and Job under the worker's ownership until the exact join.
 Only one queued record can enter dispatch for its generation. Explicit receipt
 observers can keep waiting for provider evidence. Stop, withdrawal, expiry, and
 failure before submission settle the same operation. On Windows, the captured

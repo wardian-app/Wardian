@@ -39,7 +39,7 @@ async fn fixture() -> (AppState, String, u64) {
         panic!("task response")
     };
     store::with_db(|conn| {
-        let claim = store::claim_next_task(conn, OWNER, generation)?.unwrap();
+        let claim = store::claim_next_task_matching(conn, OWNER, generation, |_, _| true)?.unwrap();
         store::bind_task_turn(conn, &claim, "codex", ROOT, "root-turn", "start")
     })
     .unwrap();

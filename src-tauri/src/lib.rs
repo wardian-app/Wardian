@@ -670,6 +670,11 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             manager::init_agent_classes(&app_handle);
+            if let Err(error) = wardian_core::db::registered_dispatch::recover_standalone_dispatches() {
+                crate::utils::logging::log_debug(&format!(
+                    "[delivery] Registered dispatch recovery remains pending: {error}"
+                ));
+            }
             control::spawn_control_server(app_handle.clone(), control_endpoint_claim);
             remote::gateway::spawn_remote_gateway(app_handle.clone());
 

@@ -6,11 +6,6 @@ pub fn owns_claim(conn: &Connection, claim: &TaskClaim) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_message_delivery WHERE interaction_id=?1 AND claim_token=?2 AND generation=?3 AND owner='dispatching')", params![claim.record.id, claim.token, claim.generation], |row| row.get(0))?)
 }
 
-/// Queue progress marker; body access and ownership still occur at claim time.
-pub fn next_pending_task_id(conn: &Connection, recipient: &str) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT d.interaction_id FROM agent_message_delivery d JOIN agent_message_availability a ON a.interaction_id=d.interaction_id JOIN interactions i ON i.id=d.interaction_id WHERE d.recipient=?1 AND d.owner='pending' AND d.operation='followup_task' AND i.status='awaiting_reply' ORDER BY a.sequence LIMIT 1", [recipient], |row| row.get(0)).optional()?)
-}
-
 /// Snapshot the finite information set to drain when an explicit task starts.
 /// Later arrivals have their own push opportunity and cannot starve that task.
 pub fn information_highwater(conn: &Connection, recipient: &str) -> Result<i64> {

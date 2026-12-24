@@ -1,3 +1,4 @@
+use crate::delivery::admission::AgentAdmission;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use wardian_core::models::automation::{AgentConversationMode, BusyPolicy};
@@ -32,7 +33,7 @@ pub struct ResolvedAgent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlannedAgentRoute {
+pub(crate) enum PlannedAgentRoute {
     OpenSession,
     BackgroundResume,
     BackgroundFresh,
@@ -40,24 +41,24 @@ pub enum PlannedAgentRoute {
     QueueForAgent,
     SkippedBusy,
     FailedBusy,
+    Rejected(AgentAdmission),
 }
 
-#[derive(Debug, Clone)]
-pub struct AgentRouteInput {
-    pub conversation: AgentConversationMode,
-    pub busy_policy: BusyPolicy,
-    pub is_live: bool,
-    pub is_input_ready: bool,
-}
-
-pub fn choose_agent_route(input: AgentRouteInput) -> PlannedAgentRoute {
-    match input.conversation {
-        AgentConversationMode::FreshBackground => PlannedAgentRoute::BackgroundFresh,
-        AgentConversationMode::Current if input.is_live && input.is_input_ready => {
-            PlannedAgentRoute::OpenSession
+pub(crate) fn choose_agent_route(
+    conversation: AgentConversationMode,
+    busy_policy: BusyPolicy,
+    admission: AgentAdmission,
+) -> PlannedAgentRoute {
+    use AgentAdmission::*;
+    match (conversation, admission) {
+        (_, Failed | LeaseUnavailable) => PlannedAgentRoute::Rejected(admission),
+        (AgentConversationMode::FreshBackground, Ready | Busy | Dormant) => {
+            PlannedAgentRoute::BackgroundFresh
         }
-        AgentConversationMode::Current if !input.is_live => PlannedAgentRoute::BackgroundResume,
-        AgentConversationMode::Current => match input.busy_policy {
+        (AgentConversationMode::FreshBackground, _) => PlannedAgentRoute::Rejected(admission),
+        (AgentConversationMode::Current, Ready) => PlannedAgentRoute::OpenSession,
+        (AgentConversationMode::Current, Dormant) => PlannedAgentRoute::BackgroundResume,
+        (AgentConversationMode::Current, _) => match busy_policy {
             BusyPolicy::Wait => PlannedAgentRoute::WaitForAgent,
             BusyPolicy::Queue => PlannedAgentRoute::QueueForAgent,
             BusyPolicy::Skip => PlannedAgentRoute::SkippedBusy,
@@ -91,12 +92,11 @@ pub fn resolve_agent_with_catalog(
                 session_id: String::new(),
                 resume_session: None,
                 config: None,
-                is_ephemeral,
+                is_ephemeral: true,
                 is_live: false,
                 is_input_ready: false,
             };
         }
-
         if let Some(agent) = agents.get(binding) {
             return ResolvedAgent {
                 provider: agent.provider.clone(),
@@ -109,6 +109,17 @@ pub fn resolve_agent_with_catalog(
                 is_input_ready: agent.is_input_ready,
             };
         }
+        // An explicit binding is authoritative, even if the target vanished.
+        return ResolvedAgent {
+            provider: String::new(),
+            cwd: workspace.to_path_buf(),
+            session_id: String::new(),
+            resume_session: None,
+            config: None,
+            is_ephemeral: false,
+            is_live: false,
+            is_input_ready: false,
+        };
     }
 
     if let Some(agent) = agents.get(agent_ref) {
@@ -300,34 +311,31 @@ mod tests {
 
     #[test]
     fn busy_live_current_conversation_does_not_use_background_resume() {
-        let route = choose_agent_route(AgentRouteInput {
-            conversation: AgentConversationMode::Current,
-            busy_policy: BusyPolicy::Skip,
-            is_live: true,
-            is_input_ready: false,
-        });
+        let route = choose_agent_route(
+            AgentConversationMode::Current,
+            BusyPolicy::Skip,
+            AgentAdmission::Busy,
+        );
         assert_eq!(route, PlannedAgentRoute::SkippedBusy);
     }
 
     #[test]
     fn offline_current_conversation_uses_background_resume() {
-        let route = choose_agent_route(AgentRouteInput {
-            conversation: AgentConversationMode::Current,
-            busy_policy: BusyPolicy::Wait,
-            is_live: false,
-            is_input_ready: false,
-        });
+        let route = choose_agent_route(
+            AgentConversationMode::Current,
+            BusyPolicy::Wait,
+            AgentAdmission::Dormant,
+        );
         assert_eq!(route, PlannedAgentRoute::BackgroundResume);
     }
 
     #[test]
     fn fresh_background_uses_profile_without_resume() {
-        let route = choose_agent_route(AgentRouteInput {
-            conversation: AgentConversationMode::FreshBackground,
-            busy_policy: BusyPolicy::Wait,
-            is_live: true,
-            is_input_ready: false,
-        });
+        let route = choose_agent_route(
+            AgentConversationMode::FreshBackground,
+            BusyPolicy::Wait,
+            AgentAdmission::Busy,
+        );
         assert_eq!(route, PlannedAgentRoute::BackgroundFresh);
     }
 }

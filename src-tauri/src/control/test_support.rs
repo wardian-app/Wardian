@@ -1,6 +1,27 @@
 use super::*;
+use rusqlite::OptionalExtension;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+/// Read the raw pending queue, including tasks blocked from provider dispatch.
+pub(crate) fn next_pending_task_id(
+    recipient: &str,
+) -> Result<Option<String>, wardian_core::agent_messaging::AgentMessagingError> {
+    wardian_core::db::agent_messaging::with_db(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT d.interaction_id FROM agent_message_delivery d
+                 JOIN agent_message_availability a ON a.interaction_id=d.interaction_id
+                 JOIN interactions i ON i.id=d.interaction_id
+                 WHERE d.recipient=?1 AND d.owner='pending' AND d.operation='followup_task'
+                   AND i.status='awaiting_reply'
+                 ORDER BY a.sequence LIMIT 1",
+                [recipient],
+                |row| row.get(0),
+            )
+            .optional()?)
+    })
+}
 
 pub(crate) async fn deliver_prompt_to_agent(
     app: Option<&AppHandle>,

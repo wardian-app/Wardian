@@ -1,5 +1,6 @@
+use crate::delivery::admission::{AgentAdmission, AutomationTaskFence};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -65,7 +66,15 @@ pub struct LiveAgentRunSpec {
     pub session_id: String,
     pub prompt: String,
     pub timeout: Duration,
+    pub(super) admission: LiveAdmission,
     pub(super) inbox_agent: Option<InboxAgentDispatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveAdmission {
+    Ready,
+    Wait,
+    Queue,
 }
 
 /// Boundary between the executor logic and the real headless runtime. Unit tests
@@ -146,75 +155,99 @@ impl AgentRunner for TauriHeadlessAgentRunner {
             // with direct delivery and resume/clear/pause/kill. Fresh runs use
             // a synthetic provider session id, so the gate must key off the
             // registered agent rather than `spec.session_id`.
-            let _lifecycle_guard = if spec.lease_owner.is_some() {
+            let lifecycle_guard = if spec.lease_owner.is_some() {
                 let agent_session_id = registered_agent_session_id.as_deref().ok_or_else(|| {
                     "registered background automation run is missing its agent session id"
                         .to_string()
                 })?;
-                Some(state.lock_agent_lifecycle(agent_session_id).await)
+                Some(
+                    state
+                        .try_lock_agent_lifecycle(agent_session_id)
+                        .await
+                        .ok_or_else(|| "registered agent lifecycle is busy".to_string())?,
+                )
             } else {
                 None
             };
-            let (config_override, emit_headless_status) = if spec.lease_owner.is_some() {
-                let agent_session_id = registered_agent_session_id
-                    .as_deref()
-                    .expect("registered background automation id was validated before lock");
-                let current_config = {
-                    let agents = state.agents.lock().await;
-                    let agent = agents.get(agent_session_id).ok_or_else(|| {
-                        format!(
-                            "agent {} was removed before its background automation could start",
-                            agent_session_id
-                        )
+            let (config_override, emit_headless_status, registered_identity) =
+                if spec.lease_owner.is_some() {
+                    let agent_session_id = registered_agent_session_id
+                        .as_deref()
+                        .expect("registered background automation id was validated before lock");
+                    let current_config = {
+                        let agents = state.agents.lock().await;
+                        let agent = agents.get(agent_session_id).ok_or_else(|| {
+                            format!(
+                                "agent {} was removed before its background automation could start",
+                                agent_session_id
+                            )
+                        })?;
+                        let config = agent
+                            .config
+                            .lock()
+                            .map_err(|_| "agent config lock poisoned".to_string())?
+                            .clone();
+                        let current_status = agent
+                            .current_status
+                            .lock()
+                            .map_err(|_| "agent status lock poisoned".to_string())?
+                            .clone();
+                        (config, current_status, agent.config.clone())
+                    };
+                    let (current_config, current_status, config_identity) = current_config;
+                    let current_resume = current_config
+                        .resume_session
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let expected_resume = spec
+                        .resume_session
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let resumes_visible_conversation = expected_resume.is_some();
+                    let expected_settings = spec.config_override.as_ref().ok_or_else(|| {
+                        "Registered background automation has no launch settings".to_string()
                     })?;
-                    let config = agent
-                        .config
-                        .lock()
-                        .map_err(|_| "agent config lock poisoned".to_string())?
-                        .clone();
-                    let current_status = agent
-                        .current_status
-                        .lock()
-                        .map_err(|_| "agent status lock poisoned".to_string())?
-                        .clone();
-                    (config, current_status)
+                    let expected_settings =
+                        serde_json::to_value(expected_settings).map_err(|err| err.to_string())?;
+                    let current_settings =
+                        serde_json::to_value(&current_config).map_err(|err| err.to_string())?;
+                    if current_config.provider != spec.provider
+                        || crate::utils::fs::resolve_cwd(&current_config.folder, agent_session_id)
+                            != spec.cwd
+                        || (resumes_visible_conversation
+                            && (!current_config.is_off || current_resume != expected_resume))
+                        || (!current_config.is_off && is_offline_agent_status(&current_status))
+                        || current_settings != expected_settings
+                    {
+                        return Err(format!(
+                            "agent {} changed before its background automation could start",
+                            agent_session_id
+                        ));
+                    }
+                    let emit_headless_status =
+                        current_config.is_off || is_offline_agent_status(&current_status);
+                    if emit_headless_status {
+                        let _ = self.app.emit(
+                            "agent-status-updated",
+                            serde_json::json!({
+                                "session_id": agent_session_id,
+                                "current_status": "Headless",
+                            }),
+                        );
+                    }
+                    (
+                        Some(current_config),
+                        emit_headless_status,
+                        Some(config_identity),
+                    )
+                } else {
+                    (spec.config_override.clone(), false, None)
                 };
-                let (current_config, current_status) = current_config;
-                let current_resume = current_config
-                    .resume_session
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let expected_resume = spec
-                    .resume_session
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let resumes_visible_conversation = expected_resume.is_some();
-                if current_config.provider != spec.provider
-                    || (resumes_visible_conversation
-                        && (!current_config.is_off || current_resume != expected_resume))
-                {
-                    return Err(format!(
-                        "agent {} changed before its background automation could start",
-                        agent_session_id
-                    ));
-                }
-                let emit_headless_status =
-                    current_config.is_off || is_offline_agent_status(&current_status);
-                if emit_headless_status {
-                    let _ = self.app.emit(
-                        "agent-status-updated",
-                        serde_json::json!({
-                            "session_id": agent_session_id,
-                            "current_status": "Headless",
-                        }),
-                    );
-                }
-                (Some(current_config), emit_headless_status)
-            } else {
-                (spec.config_override.clone(), false)
-            };
+            // The process boundary reacquires this gate and checks the same
+            // incarnation after preparation, immediately before spawn.
+            drop(lifecycle_guard);
             let mut worker = begin_temporary_worker(&spec)?;
             let cancellation_marker = cancellation_marker(&spec);
             let lease_owner = spec.lease_owner.clone();
@@ -242,16 +275,15 @@ impl AgentRunner for TauriHeadlessAgentRunner {
                     },
                     None,
                     Some(&after_spawn),
+                    registered_identity,
                 )
                 .await
                 .map(|result| (result.response, result.provider_session_id));
 
             let registry_result = finish_temporary_worker(worker.as_mut(), &result);
 
-            // `run_background_resume` also owns an idempotent persisted-lease
-            // guard. Release here, while this runner still owns the local
-            // lifecycle gate, so a local resume/clear/pause/remove cannot slip
-            // between provider completion and lease cleanup.
+            // The exact supervisor releases a pinned acquisition after closure.
+            // This also releases a lease whose process was never admitted.
             if let Some(owner) = lease_owner {
                 match wardian_core::conversation_lease::release_lease_owner_persisted(&owner) {
                     Ok(()) => {
@@ -410,6 +442,9 @@ fn temporary_worker_error_state(
 }
 
 fn cancellation_marker(spec: &AgentRunSpec) -> Option<PathBuf> {
+    if let Some(agent) = &spec.inbox_agent {
+        return Some(agent.run_root.join("cancel.marker"));
+    }
     let origin = spec.temporary_origin.as_ref()?;
     wardian_core::paths::automation_run_dir(&origin.blueprint_id, &origin.run_id)
         .map(|run_root| run_root.join("cancel.marker"))
@@ -461,50 +496,181 @@ async fn run_live_agent_prompt(
     spec: LiveAgentRunSpec,
 ) -> Result<String, String> {
     let state = app.state::<crate::state::AppState>();
-    let watch_state = {
-        let agents = state.agents.lock().await;
-        agents
-            .get(&spec.session_id)
-            .ok_or_else(|| format!("Agent {} not found", spec.session_id))?
-            .watch_state
-            .clone()
-    };
-    let cursor = watch_state
-        .lock()
-        .map_err(|_| "watch state lock poisoned")?
-        .latest_cursor();
-    let task = admit_live_agent_prompt(&state.interactions, &spec).await?;
+    let cancellation = spec
+        .inbox_agent
+        .as_ref()
+        .map(|agent| agent.run_root.join("cancel.marker"));
+    let deadline = tokio::time::Instant::now() + spec.timeout;
+    let task = admit_live_task_for_run(&state, &spec, cancellation.as_deref(), deadline).await?;
     crate::control::spawn_agent_messaging_after_restore(app, &spec.session_id);
-    // A timeout is a waiter outcome, not recipient-authored completion, cancellation,
-    // or permission to replay uncertain work. The exact task remains inspectable.
     let reply = wait_for_live_agent_reply(
         &state,
-        watch_state,
-        cursor,
-        &task.id,
-        &spec.session_id,
-        spec.timeout,
+        task.watch_state,
+        task.cursor,
+        &task.task_id,
+        cancellation.as_deref(),
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
     )
-    .await
-    .map_err(|error| {
-        format!(
-            "automation run {} node {} task {}: {error}",
-            spec.run_id, spec.node, task.id
-        )
-    })?;
-    automation_reply_result(&spec.node, reply)
+    .await;
+    match reply {
+        Ok(reply) => {
+            state
+                .interactions
+                .close_automation_task_fence(&task.task_id)
+                .await;
+            automation_reply_result(&spec.node, reply)
+        }
+        Err(error) => {
+            let withdrawal = state
+                .interactions
+                .expire_pending_host_task(&task.task_id)
+                .await;
+            let outcome = match withdrawal {
+                Ok(true) => "pending task withdrawn before submission".to_string(),
+                Ok(false) => "task claim and delivery evidence retained".to_string(),
+                Err(error) => format!("could not withdraw pending task: {error}"),
+            };
+            Err(format!(
+                "automation run {} node {} task {}: {error}; {outcome}",
+                spec.run_id, spec.node, task.task_id
+            ))
+        }
+    }
+}
+
+struct AdmittedLiveTask {
+    task_id: String,
+    watch_state: std::sync::Arc<Mutex<crate::state::AgentWatchState>>,
+    cursor: String,
+    _permit: LiveTaskPermit,
+}
+
+struct LiveTaskPermit(AutomationTaskFence);
+
+impl Drop for LiveTaskPermit {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+async fn admit_live_task_for_run(
+    state: &crate::state::AppState,
+    spec: &LiveAgentRunSpec,
+    cancellation: Option<&Path>,
+    deadline: tokio::time::Instant,
+) -> Result<AdmittedLiveTask, String> {
+    let generation = state
+        .interactions
+        .current_provider_input_generation(&spec.session_id)
+        .await
+        .unwrap_or(0);
+    let config_identity = state
+        .agents
+        .lock()
+        .await
+        .get(&spec.session_id)
+        .ok_or_else(|| format!("Agent {} not found", spec.session_id))?
+        .config
+        .clone();
+    let (provider, conversation) = {
+        let config = config_identity
+            .lock()
+            .map_err(|_| "agent config lock poisoned")?;
+        (config.provider.clone(), config.resume_session.clone())
+    };
+    let fence = AutomationTaskFence::new(generation, deadline, cancellation.map(Path::to_path_buf));
+    let permit = LiveTaskPermit(fence.clone());
+    loop {
+        // Check and admit under the lifecycle gate. Only the worker can claim
+        // this pending task later, after checking the active input generation.
+        if cancellation.is_some_and(Path::is_file) {
+            return Err("automation cancelled before live task admission".into());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out before live automation task admission".into());
+        }
+        let Some(lifecycle) = state.try_lock_agent_lifecycle(&spec.session_id).await else {
+            tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+            continue;
+        };
+        let matches_conversation = {
+            let agents = state.agents.lock().await;
+            agents.get(&spec.session_id).is_some_and(|agent| {
+                std::sync::Arc::ptr_eq(&agent.config, &config_identity)
+                    && agent.config.lock().is_ok_and(|config| {
+                        config.provider == provider && config.resume_session == conversation
+                    })
+            })
+        };
+        if !matches_conversation
+            || state
+                .interactions
+                .current_provider_input_generation(&spec.session_id)
+                .await
+                .unwrap_or(0)
+                != generation
+        {
+            return Err("Agent conversation changed before live automation admission".into());
+        }
+        let admission = crate::control::registered_agent_admission(state, &spec.session_id).await?;
+        if admission == AgentAdmission::Ready
+            || (spec.admission == LiveAdmission::Queue
+                && matches!(
+                    admission,
+                    AgentAdmission::Busy
+                        | AgentAdmission::ApprovalRequired
+                        | AgentAdmission::NotReady
+                ))
+        {
+            let watch_state = state
+                .agents
+                .lock()
+                .await
+                .get(&spec.session_id)
+                .ok_or_else(|| format!("Agent {} not found", spec.session_id))?
+                .watch_state
+                .clone();
+            let cursor = watch_state
+                .lock()
+                .map_err(|_| "watch state lock poisoned")?
+                .latest_cursor();
+            let task = admit_live_agent_prompt(&state.interactions, spec, fence).await?;
+            return Ok(AdmittedLiveTask {
+                task_id: task.id,
+                watch_state,
+                cursor,
+                _permit: permit,
+            });
+        }
+        if spec.admission != LiveAdmission::Wait
+            || matches!(
+                admission,
+                AgentAdmission::Dormant | AgentAdmission::Failed | AgentAdmission::LeaseUnavailable
+            )
+        {
+            return Err(format!(
+                "live automation task admission refused: {}",
+                admission.failure_code()
+            ));
+        }
+        drop(lifecycle);
+        tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+    }
 }
 
 async fn admit_live_agent_prompt(
     interactions: &crate::state::InteractionState,
     spec: &LiveAgentRunSpec,
+    fence: AutomationTaskFence,
 ) -> Result<wardian_core::control::InteractionRecord, String> {
     interactions
-        .admit_host_automation_task(
+        .admit_host_automation_task_for_run(
             &spec.run_id,
             &spec.node,
             &spec.session_id,
             &spec.prompt,
+            fence,
             || {
                 if let Some(agent) = &spec.inbox_agent {
                     agent.record();
@@ -534,13 +700,16 @@ async fn wait_for_live_agent_reply(
     watch_state: std::sync::Arc<Mutex<crate::state::AgentWatchState>>,
     mut since: String,
     request_id: &str,
-    _target_session_id: &str,
+    cancellation: Option<&Path>,
     timeout: Duration,
 ) -> Result<wardian_core::control::StructuredReply, String> {
     let started = std::time::Instant::now();
     loop {
         if let Some(reply) = app_state.interactions.structured_reply(request_id).await {
             return Ok(reply);
+        }
+        if cancellation.is_some_and(Path::is_file) {
+            return Err("automation cancelled while waiting for the live task reply".into());
         }
         let snapshot = {
             let guard = watch_state
@@ -711,7 +880,16 @@ impl LiveAgentRunner for FakeLiveAgentRunner {
     fn run_live(&self, spec: LiveAgentRunSpec) -> LiveAgentRunFuture<'_> {
         Box::pin(async move {
             if let Some(mailbox) = &self.mailbox {
-                admit_live_agent_prompt(mailbox, &spec).await?;
+                let generation = mailbox
+                    .current_provider_input_generation(&spec.session_id)
+                    .await
+                    .unwrap_or(0);
+                let fence = AutomationTaskFence::new(
+                    generation,
+                    tokio::time::Instant::now() + spec.timeout,
+                    None,
+                );
+                admit_live_agent_prompt(mailbox, &spec, fence).await?;
             } else if let Some(agent) = &spec.inbox_agent {
                 agent.record();
             }
@@ -836,7 +1014,7 @@ mod tests {
             watch_state,
             since,
             &task_id,
-            "agent-1",
+            None,
             Duration::from_secs(1),
         );
         let complete = async {
@@ -901,7 +1079,7 @@ mod tests {
             watch_state,
             since,
             &task_id,
-            "agent-1",
+            None,
             Duration::from_millis(10),
         )
         .await
@@ -960,7 +1138,7 @@ mod tests {
             watch_state,
             since,
             &task_id,
-            "agent-1",
+            None,
             Duration::from_secs(1),
         );
         let complete = async {
@@ -978,6 +1156,69 @@ mod tests {
         assert_eq!(reply.status, ReplyStatus::Done);
         assert_eq!(reply.body, "{\"ok\":true}");
     }
+    #[tokio::test(start_paused = true)]
+    async fn live_automation_distinguishes_wait_and_queue_on_the_same_conversation() {
+        use crate::control::test_support::next_pending_task_id;
+        let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let state = crate::state::AppState::new();
+        let agent = crate::control::tests::test_agent("receiver", "Receiver", "Test");
+        let status = agent.current_status.clone();
+        state.agents.lock().await.insert("receiver".into(), agent);
+        let spec = LiveAgentRunSpec {
+            run_id: "waiting-run".into(),
+            node: "work".into(),
+            session_id: "receiver".into(),
+            prompt: "wait for idle".into(),
+            timeout: Duration::from_secs(2),
+            admission: LiveAdmission::Wait,
+            inbox_agent: None,
+        };
+        let deadline = tokio::time::Instant::now() + spec.timeout;
+        let mut wait = std::pin::pin!(admit_live_task_for_run(&state, &spec, None, deadline));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let next = || next_pending_task_id("receiver").unwrap();
+        assert!(next().is_none());
+        let queued = LiveAgentRunSpec {
+            run_id: "queued-run".into(),
+            admission: LiveAdmission::Queue,
+            ..spec.clone()
+        };
+        let queued = admit_live_task_for_run(&state, &queued, None, deadline)
+            .await
+            .unwrap();
+        assert_eq!(next().as_deref(), Some(queued.task_id.as_str()));
+        assert!(state
+            .interactions
+            .expire_pending_host_task(&queued.task_id)
+            .await
+            .unwrap());
+
+        *status.lock().unwrap() = "Idle".into();
+        let admitted = wait.await.unwrap();
+        assert_eq!(next().as_deref(), Some(admitted.task_id.as_str()));
+        assert!(state
+            .interactions
+            .expire_pending_host_task(&admitted.task_id)
+            .await
+            .unwrap());
+
+        *status.lock().unwrap() = "Processing".into();
+        let mut reset = std::pin::pin!(admit_live_task_for_run(&state, &spec, None, deadline));
+        assert!(futures_util::poll!(&mut reset).is_pending());
+        state
+            .interactions
+            .start_provider_input_generation(
+                "receiver",
+                wardian_core::control::ProviderInputReadiness::Ready,
+                None,
+            )
+            .await;
+        *status.lock().unwrap() = "Idle".into();
+        let error = reset.await.err().expect("conversation changed during Wait");
+        assert!(error.contains("conversation changed"));
+        assert!(next().is_none());
+    }
+
     #[tokio::test]
     async fn canonical_automation_timeout_preserves_uncertainty_and_accepts_late_reply() {
         let _home = crate::control::test_support::TestWardianHome::new_async().await;
@@ -1014,7 +1255,7 @@ mod tests {
             watch.clone(),
             cursor.clone(),
             &task.record.id,
-            "receiver",
+            None,
             Duration::ZERO,
         )
         .await
@@ -1059,16 +1300,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let reply = wait_for_live_agent_reply(
-            &state,
-            watch,
-            cursor,
-            &task.record.id,
-            "receiver",
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
+        let reply =
+            wait_for_live_agent_reply(&state, watch, cursor, &task.record.id, None, Duration::ZERO)
+                .await
+                .unwrap();
         assert_eq!(
             automation_reply_result("node", reply).unwrap(),
             "late correlated result"

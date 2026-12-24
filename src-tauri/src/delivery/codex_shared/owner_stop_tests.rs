@@ -156,6 +156,7 @@ pub(crate) async fn stop_fixture(
         verified_thread: StdMutex::new(
             (case != WriterCase::DaemonHosted).then(|| thread_id.to_owned()),
         ),
+        registered_ownership: Mutex::new(None),
         job: Mutex::new(Some(job)),
     });
     let external_writer =
@@ -256,6 +257,94 @@ async fn wrong_generation_or_missing_tui_exit_cannot_issue_receipt() {
         assert!(fixture.requests.lock().unwrap().is_empty());
         fixture.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn standalone_owner_retains_effect_until_the_exact_job_is_joined() {
+    use crate::delivery::registered_process::RegisteredProcessStart;
+    use wardian_core::conversation_lease::{acquire_lease, load_leases_checked, ConversationLease};
+
+    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::AppState::new();
+    let agent = crate::control::tests::test_agent("owner", "Fixture", "Test");
+    let identity = agent.config.clone();
+    let config = {
+        let mut config = identity.lock().unwrap();
+        config.provider = "codex".into();
+        config.is_off = true;
+        config.folder = directory.path().to_string_lossy().into_owned();
+        config.resume_session = Some("thread".into());
+        config.clone()
+    };
+    *agent.current_status.lock().unwrap() = "Off".into();
+    state.agents.lock().await.insert("owner".into(), agent);
+    let now = chrono::Utc::now();
+    let lease = ConversationLease {
+        agent_id: "owner".into(),
+        provider: "codex".into(),
+        resume_session: "thread".into(),
+        owner_kind: "message_delivery".into(),
+        owner_id: "delivery".into(),
+        acquisition_id: "exact-job-acquisition".into(),
+        owner_node_id: None,
+        mode: "background_resume".into(),
+        started_at: now.to_rfc3339(),
+        heartbeat_at: now.to_rfc3339(),
+        expires_at: (now + chrono::Duration::minutes(20)).to_rfc3339(),
+    };
+    acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
+    let start = RegisteredProcessStart::prepare(
+        &state,
+        identity,
+        &config,
+        &lease.owner(),
+        "dispatch".into(),
+        "delivery",
+    )
+    .await
+    .unwrap();
+    let gate = start.lock_for_spawn(false).await.unwrap();
+    start.begin_effect().unwrap();
+    let mut fixture = stop_fixture(
+        directory.path(),
+        "owner",
+        7,
+        "thread",
+        WriterCase::UnverifiedExit,
+    )
+    .await;
+    *fixture.owner.registered_ownership.lock().await = Some(start.ownership.clone());
+    drop(gate);
+    drop(start);
+    let receipt = || {
+        wardian_core::db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT effect, closure, released FROM registered_dispatch_attempts WHERE id = 'dispatch'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?)),
+            )?)
+        }).unwrap()
+    };
+    assert!(fixture.owner.shutdown().await.is_err());
+    assert_eq!(receipt(), ("possible".into(), None, false));
+    assert_eq!(
+        load_leases_checked()
+            .unwrap()
+            .iter()
+            .map(ConversationLease::owner)
+            .collect::<Vec<_>>(),
+        vec![lease.owner()]
+    );
+
+    fixture.restore_containment().await;
+    fixture.owner.shutdown().await.unwrap();
+    assert_eq!(
+        receipt(),
+        ("possible".into(), Some("process_closed".into()), true)
+    );
+    assert!(load_leases_checked().unwrap().is_empty());
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

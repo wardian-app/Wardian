@@ -1,5 +1,6 @@
 //! Admission, dispatch and receipt projection for native message delivery.
 use super::*;
+use wardian_core::native_transport::NativeDeliveryPhase;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn deliver_native_message(
@@ -104,34 +105,39 @@ pub(super) async fn dispatch_admitted_native_message(
             client_send_authority,
         )
         .await?;
-    let accepted_only = info.provider == "codex"
-        && receipt.record.phase
-            == wardian_core::native_transport::NativeDeliveryPhase::ProviderAccepted;
+    let (delivery_state, delivery_phase, observed_state) = match receipt.record.phase {
+        NativeDeliveryPhase::ProviderAccepted => (
+            "provider_accepted",
+            "provider_accepted",
+            "protocol_acknowledged",
+        ),
+        NativeDeliveryPhase::TurnStarted => ("provider_accepted", "turn_started", "turn_started"),
+        NativeDeliveryPhase::Completed => (
+            "provider_applied",
+            "completed",
+            "matching_provider_completion",
+        ),
+        phase => {
+            return Err(crate::delivery::native_broker::NativeBrokerError {
+                code: wardian_core::native_transport::NativeDeliveryErrorCode::TransportUnavailable,
+                message: format!(
+                    "Native delivery returned no positive provider receipt: {phase:?}"
+                ),
+                provider_boundary_crossed: phase != NativeDeliveryPhase::FailedBeforeSubmit,
+            })
+        }
+    };
     let detail = DeliveryDetail {
         uuid: info.uuid.clone(),
         name: info.name.clone(),
         provider: info.provider.clone(),
         runtime_state: "native_provider_session".to_string(),
-        delivery_state: "provider_accepted".to_string(),
+        delivery_state: delivery_state.to_string(),
         input_mode,
         queue_policy,
         message_id: Some(receipt.record.envelope.interaction_id.clone()),
-        delivery_phase: Some(
-            if accepted_only {
-                "provider_accepted"
-            } else {
-                "turn_started"
-            }
-            .to_string(),
-        ),
-        observed_state: Some(
-            if accepted_only {
-                "protocol_acknowledged"
-            } else {
-                "turn_started"
-            }
-            .to_string(),
-        ),
+        delivery_phase: Some(delivery_phase.to_string()),
+        observed_state: Some(observed_state.to_string()),
         reason: Some(format!(
             "provider delivery evidence via {}",
             receipt.capabilities.transport
@@ -169,4 +175,53 @@ pub(super) async fn dispatch_admitted_native_message(
         )
         .await;
     Ok(detail)
+}
+
+pub(super) fn native_delivery_failure_detail(
+    info: &DeliveryTargetInfo,
+    interaction_id: &str,
+    input_mode: MessageInputMode,
+    queue_policy: QueuePolicy,
+    failure: &crate::delivery::native_broker::NativeBrokerError,
+) -> DeliveryDetail {
+    DeliveryDetail {
+        uuid: info.uuid.clone(),
+        name: info.name.clone(),
+        provider: info.provider.clone(),
+        runtime_state: "native_provider_session".to_string(),
+        delivery_state: if failure.provider_boundary_crossed {
+            "submitted_unconfirmed".to_string()
+        } else {
+            "failed".to_string()
+        },
+        input_mode,
+        queue_policy,
+        message_id: Some(interaction_id.to_string()),
+        delivery_phase: Some(if failure.provider_boundary_crossed {
+            "submitted_unconfirmed".to_string()
+        } else {
+            "failed_before_submit".to_string()
+        }),
+        observed_state: None,
+        reason: Some(if failure.provider_boundary_crossed {
+            "provider boundary may have been crossed; automatic retry and fallback are disabled"
+                .to_string()
+        } else {
+            "native transport failed before provider submission".to_string()
+        }),
+        profile: Some(info.provider.clone()),
+        error: Some(DeliveryErrorDetail {
+            code: crate::remote::client_messages::authority_failure_code_in_message(
+                &failure.message,
+            )
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| {
+                serde_json::to_value(&failure.code)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "native_delivery_failed".to_string())
+            }),
+            message: failure.message.clone(),
+        }),
+    }
 }

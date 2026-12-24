@@ -3,6 +3,7 @@ use super::*;
 use crate::delivery::native_broker::{
     log_opencode_dispatch_diagnostic, NativeBrokerError, NativeDeliveryAdmission,
     NativeSessionSpec, OpenCodeDispatchDiagnosticReason, OpenCodeDispatchDiagnosticStage,
+    OpenCodeFollowup,
 };
 use wardian_core::agent_messaging::AgentMessageContext;
 use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
@@ -195,7 +196,7 @@ pub(super) async fn dispatch_attached_reply(
             .map(|receipt| receipt.delivery_state),
         "pi" => state
             .native_delivery
-            .pi_followup(recipient, generation, &claim.record.id, context)
+            .pi_followup(recipient, generation, &claim.record.id, context, None)
             .await
             .map(|receipt| receipt.delivery_state),
         "opencode" => {
@@ -244,14 +245,15 @@ pub(super) async fn dispatch_attached_reply(
             }
             state
                 .native_delivery
-                .opencode_http_followup(
-                    recipient,
+                .opencode_http_followup(OpenCodeFollowup {
+                    target_agent_id: recipient,
                     generation,
-                    &claim.record.id,
+                    message_id: &claim.record.id,
                     context,
-                    &info.config,
-                    &info.cwd,
-                )
+                    config: &info.config,
+                    workspace: &info.cwd,
+                    authority: None,
+                })
                 .await
         }
         _ => Err(native_broker_error(
@@ -358,6 +360,18 @@ pub(super) async fn dispatch_attached_task_with_request(
         .await;
         return Ok(());
     }
+    // A native binding can outlive its readiness observation. In particular,
+    // a failed or busy provider must not claim another durable task.
+    if !matches!(current.status.as_str(), "idle" | "off" | "processing") {
+        log_opencode_preclaim_stage(
+            state,
+            &current,
+            request_id,
+            OpenCodeDispatchDiagnosticReason::ProviderNotReady,
+        )
+        .await;
+        return Ok(());
+    }
     let generation = state
         .interactions
         .current_provider_input_generation(&info.uuid)
@@ -424,7 +438,7 @@ pub(super) async fn dispatch_attached_task_with_request(
     }
     let Some(claim) = state
         .interactions
-        .claim_agent_task(&info.uuid, generation)
+        .claim_agent_task_for_route(&info.uuid, generation, current.status == "idle")
         .await
         .map_err(control_error)?
     else {
@@ -454,6 +468,12 @@ pub(super) async fn dispatch_attached_task_with_request(
         &info.provider,
     )
     .await?;
+    let authority = state
+        .interactions
+        .automation_task_fence(&claim)
+        .await
+        .map_err(control_error)?
+        .map(crate::delivery::admission::ProviderWriteAuthority::Automation);
     drop(lifecycle);
     // The actor revalidates this generation before writing. No lifecycle lock
     // is held while waiting for native protocol acknowledgement.
@@ -494,7 +514,13 @@ pub(super) async fn dispatch_attached_task_with_request(
         },
         "pi" => state
             .native_delivery
-            .pi_followup(&info.uuid, generation, &claim.record.id, &context)
+            .pi_followup(
+                &info.uuid,
+                generation,
+                &claim.record.id,
+                &context,
+                authority.as_ref(),
+            )
             .await
             .map(|receipt| receipt.delivery_state),
         "opencode" => {
@@ -555,14 +581,15 @@ pub(super) async fn dispatch_attached_task_with_request(
                     );
                     state
                         .native_delivery
-                        .opencode_http_followup(
-                            &info.uuid,
+                        .opencode_http_followup(OpenCodeFollowup {
+                            target_agent_id: &info.uuid,
                             generation,
-                            &claim.record.id,
-                            &context,
-                            &info.config,
-                            &info.cwd,
-                        )
+                            message_id: &claim.record.id,
+                            context: &context,
+                            config: &info.config,
+                            workspace: &info.cwd,
+                            authority: authority.as_ref(),
+                        })
                         .await
                 }
                 Err(error) => {
@@ -790,8 +817,24 @@ pub(super) async fn dispatch_background(
     local: Arc<crate::delivery::native_broker::CodexBackgroundStart>,
 ) -> Result<(), ControlError> {
     let context = prepare_claim_context(state, &task).await?;
-    lease.retain_on_drop();
     let owner = lease.owner().clone();
+    let registered = crate::delivery::registered_process::RegisteredProcessStart::prepare(
+        state,
+        info.config_identity.clone(),
+        &info.config,
+        &owner,
+        uuid::Uuid::new_v4().to_string(),
+        &task.record.id,
+    )
+    .await
+    .map_err(|error| ControlError::request_failed(error.to_string()))?;
+    let mut cleanup = crate::delivery::registered_process::CodexDispatchCleanup::new(
+        state.native_delivery.clone(),
+        info.uuid.clone(),
+        task.generation,
+        registered.ownership.clone(),
+    );
+    lease.retain_on_drop();
     let spec = NativeSessionSpec {
         target_agent_id: info.uuid.clone(),
         provider: info.provider.clone(),
@@ -809,16 +852,15 @@ pub(super) async fn dispatch_background(
                     spec.clone(),
                     &owner,
                     state,
-                    tokio::time::Instant::now() + bounded_headless_delivery_timeout(None),
-                    None,
-                    local.clone(),
+                    crate::delivery::native_broker::CodexBackgroundPreparation {
+                        deadline: tokio::time::Instant::now()
+                            + bounded_headless_delivery_timeout(None),
+                        delivery_id: None,
+                        local: local.clone(),
+                        registered: registered.clone(),
+                    },
                 )
-                .await
-                .map_err(|error| crate::delivery::codex_shared::CodexSharedError {
-                    code: error.code,
-                    message: error.message,
-                    provider_boundary_crossed: false,
-                })?;
+                .await?;
             if lease_lost.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(crate::delivery::codex_shared::CodexSharedError {
                     code: "lease_lost".into(),
@@ -941,6 +983,7 @@ pub(super) async fn dispatch_background(
             }
         }
     }
+    cleanup.joined();
     let publication = if turn_owned {
         // Binding and terminal publication own this claim now. Cleanup cannot
         // settle it a second time or reinterpret an observation failure.
@@ -976,6 +1019,7 @@ pub(super) async fn dispatch_background(
     if let Ok((_, answer)) = &result {
         record_headless_message_response(state, info, &task.record.id, answer).await;
     }
+    drop(registered);
     lease.release().map_err(ControlError::request_failed)?;
     record_headless_status_observation(app, state, info).await;
     publication?;

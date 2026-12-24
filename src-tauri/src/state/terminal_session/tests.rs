@@ -2735,7 +2735,7 @@ async fn terminal_session_recovery_input_waits_for_exact_attachment_readiness() 
     );
     assert_eq!(
         broker
-            .send_composer_input(id, generation, b"composer".to_vec())
+            .send_composer_input_fenced(id, generation, b"composer".to_vec(), None)
             .await,
         Err(TerminalBrokerError::RuntimeUnavailable)
     );
@@ -2785,10 +2785,11 @@ async fn terminal_session_composer_input_rejects_stale_generation_before_success
 
     assert_eq!(
         broker
-            .send_composer_input(
+            .send_composer_input_fenced(
                 "composer-generation",
                 first_generation,
                 b"stale-composer-input".to_vec(),
+                None,
             )
             .await,
         Err(TerminalBrokerError::StaleRuntimeGeneration {

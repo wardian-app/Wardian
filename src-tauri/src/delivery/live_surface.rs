@@ -298,7 +298,7 @@ pub async fn submit_live_surface_prompt(
     state: &AppState,
     request: LiveSurfacePromptRequest,
 ) -> Result<LiveSurfacePromptResult, Box<LiveSurfaceDeliveryError>> {
-    submit_live_surface_prompt_inner(app, state, request, None).await
+    submit_live_surface_prompt_with_write_authority(app, state, request, None).await
 }
 
 /// Submit through the live surface after rechecking paired-client authority
@@ -309,14 +309,15 @@ pub(crate) async fn submit_live_surface_prompt_with_authority(
     request: LiveSurfacePromptRequest,
     authority: crate::remote::client_messages::ClientSendAuthority,
 ) -> Result<LiveSurfacePromptResult, Box<LiveSurfaceDeliveryError>> {
-    submit_live_surface_prompt_inner(app, state, request, Some(authority)).await
+    submit_live_surface_prompt_with_write_authority(app, state, request, Some(authority.into()))
+        .await
 }
 
-async fn submit_live_surface_prompt_inner(
+pub(crate) async fn submit_live_surface_prompt_with_write_authority(
     app: Option<&AppHandle>,
     state: &AppState,
     request: LiveSurfacePromptRequest,
-    authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    authority: Option<super::admission::ProviderWriteAuthority>,
 ) -> Result<LiveSurfacePromptResult, Box<LiveSurfaceDeliveryError>> {
     let delivery_lock = state.delivery_lock_for(&request.session_id).await;
     let _delivery_guard = delivery_lock.lock().await;
@@ -500,6 +501,11 @@ async fn submit_live_surface_prompt_inner(
             .await);
         }
     };
+    let automation_fence = match authority.as_ref() {
+        Some(super::admission::ProviderWriteAuthority::Automation(fence)) => Some(fence.clone()),
+        _ => None,
+    };
+    let write_fenced = request.write_fence.is_some() || automation_fence.is_some();
     let input: Box<dyn crate::utils::delivery_transaction::TerminalInputSink> =
         if let Some(fence) = request.write_fence.clone() {
             Box::new(
@@ -508,6 +514,15 @@ async fn submit_live_surface_prompt_inner(
                     request.session_id.clone(),
                     fence,
                 ),
+            )
+        } else if let Some(fence) = automation_fence {
+            Box::new(
+                BrokerTerminalInputSink::new_for_composer(
+                    state.terminal_sessions.clone(),
+                    request.session_id.clone(),
+                    broker_state.runtime_generation,
+                )
+                .with_automation_fence(fence),
             )
         } else if request.origin.is_none()
             && matches!(
@@ -800,9 +815,9 @@ async fn submit_live_surface_prompt_inner(
         let sender = crate::utils::delivery_transaction::select_delivery_input_sink(
             input.as_ref(),
             receipt_sender,
-            request.write_fence.is_some(),
+            write_fenced,
         );
-        let ticket_guarded_sender = if request.write_fence.is_some() {
+        let ticket_guarded_sender = if write_fenced {
             pi_ticket
                 .as_ref()
                 .map(|ticket| ticket.guard_input_sink(sender))

@@ -494,6 +494,8 @@ pub struct CodexSharedOwner {
     settings_operation: Mutex<()>,
     _memory: Option<wardian_core::memory::MemoryCapabilityLease>,
     verified_thread: StdMutex<Option<String>>,
+    registered_ownership:
+        Mutex<Option<Arc<crate::delivery::registered_process::RegisteredProcessOwnership>>>,
     #[cfg(windows)]
     job: Mutex<Option<crate::utils::process::RuntimeProcessJob>>,
 }
@@ -536,6 +538,7 @@ impl CodexSharedOwner {
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
         queued_deadline: Option<tokio::time::Instant>,
         cancelled: impl std::future::Future<Output = ()>,
+        registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<Arc<Self>, CodexSharedError> {
         let interruption = std::sync::OnceLock::new();
         let cancelled = async {
@@ -556,11 +559,14 @@ impl CodexSharedOwner {
             recovery_heartbeat,
             queued_deadline,
             cancelled,
+            registered,
         )
         .await
         .map_err(|error| match interruption.get() {
-            Some(&code) => CodexSharedError::startup_interrupted(code),
-            None => error,
+            Some(&code) if !error.provider_boundary_crossed => {
+                CodexSharedError::startup_interrupted(code)
+            }
+            _ => error,
         })
     }
 
@@ -570,6 +576,7 @@ impl CodexSharedOwner {
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
         queued_deadline: Option<tokio::time::Instant>,
         cancelled: impl Future<Output = ()>,
+        registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<Arc<Self>, CodexSharedError> {
         if spec.provider != "codex" || spec.target_agent_id != spec.config.session_id {
             return Err(CodexSharedError::unsupported(
@@ -724,7 +731,43 @@ impl CodexSharedOwner {
                 .revalidate()
                 .map_err(CodexSharedError::unsupported)?;
         }
+        let registered_admission = async {
+            match &registered {
+                Some(registered) => {
+                    let guard = registered
+                        .lock_for_spawn(false)
+                        .await
+                        .map_err(|error| CodexSharedError::unsupported(error.to_string()))?;
+                    let permit = registered
+                        .acquire_client_authority()
+                        .await
+                        .map_err(CodexSharedError::unsupported)?;
+                    Ok((Some(guard), permit))
+                }
+                None => Ok((None, None)),
+            }
+        };
+        let registered_admission = tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(CodexSharedError::unsupported("Codex owner startup cancelled before spawn")),
+            _ = tokio::time::sleep_until(preparation_deadline) => Err(CodexSharedError::unsupported("Codex owner startup timed out before spawn")),
+            result = registered_admission => result,
+        };
+        let (registered_gate, client_permit) = match registered_admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                restore_launch_overlay(&mut launch_config)?;
+                return Err(error);
+            }
+        };
+        if let Some(registered) = &registered {
+            if let Err(error) = registered.begin_effect() {
+                restore_launch_overlay(&mut launch_config)?;
+                return Err(CodexSharedError::uncertain(error.to_string()));
+            }
+        }
         let child_spawn_at = std::time::Instant::now();
+        let mut started = false;
         #[cfg(windows)]
         let mut setup_reaper = None;
         let spawned = spawn_codex_owner_at_lease_boundary(spec, recovery_heartbeat, || {
@@ -742,6 +785,7 @@ impl CodexSharedOwner {
                 crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime_with_reaper(
                     &mut command,
                     check,
+                    || started = true,
                     &mut setup_reaper,
                 )
             }
@@ -749,9 +793,17 @@ impl CodexSharedOwner {
             {
                 let mut check = check;
                 check()?;
-                command.spawn().map_err(|error| error.to_string())
+                command
+                    .spawn()
+                    .inspect(|_| started = true)
+                    .map_err(|error| error.to_string())
             }
         });
+        // After attempted creation, the detached startup worker owns the child
+        // or its setup reaper. Stop and ownership changes can now acquire the
+        // lifecycle gate while exact closure remains fenced by the attempt.
+        drop(client_permit);
+        drop(registered_gate);
         let spawned = match spawned {
             Ok(child) => child,
             Err(error) => {
@@ -765,6 +817,20 @@ impl CodexSharedOwner {
                     }
                 }
                 restore_launch_overlay(&mut launch_config)?;
+                if let Some(registered) = &registered {
+                    use wardian_core::db::registered_dispatch::DispatchClosure;
+                    // A started Windows child is returned here only after its
+                    // suspended launch failed. The exact reaper joined above.
+                    let closure = if started {
+                        DispatchClosure::ProcessClosed
+                    } else {
+                        DispatchClosure::NoChild
+                    };
+                    registered
+                        .ownership
+                        .record_closure(closure)
+                        .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
+                }
                 return Err(CodexSharedError::unsupported(format!(
                     "Codex owner did not start: {error}"
                 )));
@@ -966,6 +1032,7 @@ impl CodexSharedOwner {
                 settings_operation: Mutex::new(()),
                 _memory: memory,
                 verified_thread: StdMutex::new(verified_thread),
+                registered_ownership: Mutex::new(registered.map(|registered| registered.ownership)),
                 #[cfg(windows)]
                 job: Mutex::new(Some(job)),
             })),
@@ -976,12 +1043,35 @@ impl CodexSharedOwner {
                 #[cfg(windows)]
                 join_starting_job(&job, &mut child).await;
                 #[cfg(unix)]
-                {
+                if registered.is_some() {
+                    while let Err(error) = crate::utils::process::join_owned_process_group(
+                        &mut child,
+                        child_pid,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                    )
+                    .await
+                    {
+                        crate::manager::log_debug(&format!(
+                            "[WARDIAN] Codex startup process group retirement pending: {error}"
+                        ));
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                } else {
                     unsafe {
                         libc::kill(-(child_pid as i32), libc::SIGKILL);
                     }
+                    terminate_starting_child(&mut child).await;
                 }
+                #[cfg(not(any(windows, unix)))]
                 terminate_starting_child(&mut child).await;
+                if let Some(registered) = registered {
+                    registered
+                        .ownership
+                        .record_closure(
+                            wardian_core::db::registered_dispatch::DispatchClosure::ProcessClosed,
+                        )
+                        .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
+                }
                 timings.record_stderr_diagnostic(stderr_capture.finish_startup().await);
                 restore_launch_overlay(&mut launch_config)?;
                 if let Some(socket) = owned_socket {
@@ -1099,6 +1189,7 @@ impl CodexSharedOwner {
     pub async fn shutdown(&self) -> Result<(), CodexSharedError> {
         self.client.close().await;
         let mut owned = self.child.lock().await;
+        let mut registered = self.registered_ownership.lock().await;
         if let Some(child) = owned.as_mut() {
             #[cfg(windows)]
             {
@@ -1111,8 +1202,18 @@ impl CodexSharedOwner {
             }
             #[cfg(unix)]
             {
-                unsafe {
-                    libc::kill(-(self.process_group_id as i32), libc::SIGKILL);
+                if registered.is_some() {
+                    crate::utils::process::join_owned_process_group(
+                        child,
+                        self.process_group_id,
+                        tokio::time::Instant::now() + Duration::from_secs(1),
+                    )
+                    .await
+                    .map_err(CodexSharedError::uncertain)?;
+                } else {
+                    unsafe {
+                        libc::kill(-(self.process_group_id as i32), libc::SIGKILL);
+                    }
                 }
             }
             if child
@@ -1134,6 +1235,15 @@ impl CodexSharedOwner {
             owned.take();
         }
         drop(owned);
+        if let Some(ownership) = registered.as_ref() {
+            ownership
+                .record_closure(
+                    wardian_core::db::registered_dispatch::DispatchClosure::ProcessClosed,
+                )
+                .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
+            registered.take();
+        }
+        drop(registered);
         if let Some(mut stderr_capture) = self.stderr_capture.lock().await.take() {
             stderr_capture.join_after_owner_shutdown().await;
         }
@@ -1270,9 +1380,9 @@ fn socket_presence(socket: &std::path::Path) -> SocketPresence {
 }
 
 fn observe_child_liveness(child: &mut Child) -> ChildLiveness {
-    match child.try_wait() {
-        Ok(None) => ChildLiveness::Alive,
-        Ok(Some(_)) => ChildLiveness::Exited,
+    match crate::utils::process::owned_child_exited(child) {
+        Ok(false) => ChildLiveness::Alive,
+        Ok(true) => ChildLiveness::Exited,
         Err(_) => ChildLiveness::Unavailable,
     }
 }
@@ -1291,6 +1401,7 @@ async fn join_starting_job(job: &crate::utils::process::RuntimeProcessJob, child
 
 /// Initialization is a non-cancelled owner task holding the generation gate.
 /// Never release that gate after a best-effort kill without observing exit.
+#[cfg(not(windows))]
 async fn terminate_starting_child(child: &mut Child) {
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {
