@@ -251,8 +251,8 @@ pub(super) fn require_local_version(version: &str) -> Result<(), CodexSharedErro
 }
 
 pub(super) fn child_alive(child: &mut Child) -> Result<(), CodexSharedError> {
-    match child.try_wait() {
-        Ok(None) => Ok(()),
+    match crate::utils::process::owned_child_exited(child) {
+        Ok(false) => Ok(()),
         _ => Err(CodexSharedError::unsupported(
             "captured Codex daemon is no longer alive",
         )),

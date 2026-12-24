@@ -1976,7 +1976,7 @@ async fn dispatch_background_task(
     // The persisted lease owns the conversation through child exit and cleanup;
     // no lifecycle/global roster lock is held while the provider runs.
     lease_guard.retain_on_drop();
-    let result = crate::delivery::run_headless_process_prompt(
+    let result = crate::delivery::headless_process::run_headless_process_prompt_with_authority(
         state,
         crate::delivery::HeadlessProcessPromptRequest {
             node: "agent_messaging_task".into(),
@@ -1992,6 +1992,9 @@ async fn dispatch_background_task(
             lease_owner: Some(lease_guard.owner().clone()),
             cancellation_marker: None,
         },
+        None,
+        None,
+        Some(current.config_identity.clone()),
     )
     .await;
     let (outcome, information_outcome) = match &result {

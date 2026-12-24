@@ -214,6 +214,7 @@ pub(super) async fn deliver_headless_message(
         },
         client_send_authority.clone(),
         None,
+        Some(current_info.config_identity.clone()),
     )
     .await;
 
@@ -260,6 +261,7 @@ pub(super) async fn deliver_headless_message(
                 error: None,
             };
             record_delivery_attempt(state, &detail).await;
+            drop(result);
             let release_error = lease_guard.release().err();
             if let Some(error) = release_error {
                 detail.reason = Some(format!(

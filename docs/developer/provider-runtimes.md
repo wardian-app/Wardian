@@ -55,10 +55,26 @@ a prompt is recorded as committed only after its Inbox item is persisted.
   that the native attempt never submitted cannot reset the process reservation.
   Remote operation reads also recover process completion if the app exited
   after storing the completion receipt and before updating the outbox.
+- A registered background process records an explicit standalone dispatch
+  attempt tied to its interaction and exact conversation acquisition. The
+  final lifecycle check precedes the durable transition that allows one
+  spawn. Host acceptance, possible provider effect, and process closure are
+  separate facts. A store error or a missing capacity record grants no
+  permission to start or retry.
+- The process supervisor keeps the workspace guard and conversation
+  acquisition through observed closure. A Windows job supplies the
+  containment boundary. On Unix, Wardian checks closure of the owned process
+  group. Renewal expiry and lost acknowledgments leave the durable
+  acquisition fenced. Startup can withdraw a still-prepared attempt or
+  finish releasing an acquisition with a recorded closure.
 - A retained native stream owns its child through protocol bootstrap and
   shutdown. On Windows the child starts in a job that also contains its
   descendants. The broker waits for that job to be empty before releasing
   process ownership after a protocol bootstrap failure or shutdown.
+  A live agent without a usable terminal view can route delivery through a
+  lifecycle-prepared Codex, Pi, or OpenCode owner. Standalone dispatch applies
+  to supervised background processes. Existing retained Claude and
+  Antigravity stream ownership remains outside that admission path.
 - Approval prompt state must be fresh. A stale recognizer hit, old transcript event, or previous terminal buffer line must not keep an agent in `action_required` or trigger a delivery retry for a new turn.
 - On Windows, provider adapters should prefer direct native executables or a
   direct `node <script.js>` launch resolved from an npm shim. Shell-wrap only

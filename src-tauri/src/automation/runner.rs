@@ -155,78 +155,99 @@ impl AgentRunner for TauriHeadlessAgentRunner {
             // with direct delivery and resume/clear/pause/kill. Fresh runs use
             // a synthetic provider session id, so the gate must key off the
             // registered agent rather than `spec.session_id`.
-            let _lifecycle_guard = if spec.lease_owner.is_some() {
+            let lifecycle_guard = if spec.lease_owner.is_some() {
                 let agent_session_id = registered_agent_session_id.as_deref().ok_or_else(|| {
                     "registered background automation run is missing its agent session id"
                         .to_string()
                 })?;
-                Some(state.lock_agent_lifecycle(agent_session_id).await)
+                Some(
+                    state
+                        .try_lock_agent_lifecycle(agent_session_id)
+                        .await
+                        .ok_or_else(|| "registered agent lifecycle is busy".to_string())?,
+                )
             } else {
                 None
             };
-            let (config_override, emit_headless_status) = if spec.lease_owner.is_some() {
-                let agent_session_id = registered_agent_session_id
-                    .as_deref()
-                    .expect("registered background automation id was validated before lock");
-                let current_config = {
-                    let agents = state.agents.lock().await;
-                    let agent = agents.get(agent_session_id).ok_or_else(|| {
-                        format!(
-                            "agent {} was removed before its background automation could start",
-                            agent_session_id
-                        )
+            let (config_override, emit_headless_status, registered_identity) =
+                if spec.lease_owner.is_some() {
+                    let agent_session_id = registered_agent_session_id
+                        .as_deref()
+                        .expect("registered background automation id was validated before lock");
+                    let current_config = {
+                        let agents = state.agents.lock().await;
+                        let agent = agents.get(agent_session_id).ok_or_else(|| {
+                            format!(
+                                "agent {} was removed before its background automation could start",
+                                agent_session_id
+                            )
+                        })?;
+                        let config = agent
+                            .config
+                            .lock()
+                            .map_err(|_| "agent config lock poisoned".to_string())?
+                            .clone();
+                        let current_status = agent
+                            .current_status
+                            .lock()
+                            .map_err(|_| "agent status lock poisoned".to_string())?
+                            .clone();
+                        (config, current_status, agent.config.clone())
+                    };
+                    let (current_config, current_status, config_identity) = current_config;
+                    let current_resume = current_config
+                        .resume_session
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let expected_resume = spec
+                        .resume_session
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let resumes_visible_conversation = expected_resume.is_some();
+                    let expected_settings = spec.config_override.as_ref().ok_or_else(|| {
+                        "Registered background automation has no launch settings".to_string()
                     })?;
-                    let config = agent
-                        .config
-                        .lock()
-                        .map_err(|_| "agent config lock poisoned".to_string())?
-                        .clone();
-                    let current_status = agent
-                        .current_status
-                        .lock()
-                        .map_err(|_| "agent status lock poisoned".to_string())?
-                        .clone();
-                    (config, current_status)
+                    let expected_settings =
+                        serde_json::to_value(expected_settings).map_err(|err| err.to_string())?;
+                    let current_settings =
+                        serde_json::to_value(&current_config).map_err(|err| err.to_string())?;
+                    if current_config.provider != spec.provider
+                        || crate::utils::fs::resolve_cwd(&current_config.folder, agent_session_id)
+                            != spec.cwd
+                        || (resumes_visible_conversation
+                            && (!current_config.is_off || current_resume != expected_resume))
+                        || (!current_config.is_off && is_offline_agent_status(&current_status))
+                        || current_settings != expected_settings
+                    {
+                        return Err(format!(
+                            "agent {} changed before its background automation could start",
+                            agent_session_id
+                        ));
+                    }
+                    let emit_headless_status =
+                        current_config.is_off || is_offline_agent_status(&current_status);
+                    if emit_headless_status {
+                        let _ = self.app.emit(
+                            "agent-status-updated",
+                            serde_json::json!({
+                                "session_id": agent_session_id,
+                                "current_status": "Headless",
+                            }),
+                        );
+                    }
+                    (
+                        Some(current_config),
+                        emit_headless_status,
+                        Some(config_identity),
+                    )
+                } else {
+                    (spec.config_override.clone(), false, None)
                 };
-                let (current_config, current_status) = current_config;
-                let current_resume = current_config
-                    .resume_session
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let expected_resume = spec
-                    .resume_session
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let resumes_visible_conversation = expected_resume.is_some();
-                if current_config.provider != spec.provider
-                    || crate::utils::fs::resolve_cwd(&current_config.folder, agent_session_id)
-                        != spec.cwd
-                    || (resumes_visible_conversation
-                        && (!current_config.is_off || current_resume != expected_resume))
-                    || (!current_config.is_off && is_offline_agent_status(&current_status))
-                {
-                    return Err(format!(
-                        "agent {} changed before its background automation could start",
-                        agent_session_id
-                    ));
-                }
-                let emit_headless_status =
-                    current_config.is_off || is_offline_agent_status(&current_status);
-                if emit_headless_status {
-                    let _ = self.app.emit(
-                        "agent-status-updated",
-                        serde_json::json!({
-                            "session_id": agent_session_id,
-                            "current_status": "Headless",
-                        }),
-                    );
-                }
-                (Some(current_config), emit_headless_status)
-            } else {
-                (spec.config_override.clone(), false)
-            };
+            // The process boundary reacquires this gate and checks the same
+            // incarnation after preparation, immediately before spawn.
+            drop(lifecycle_guard);
             let mut worker = begin_temporary_worker(&spec)?;
             let cancellation_marker = cancellation_marker(&spec);
             let lease_owner = spec.lease_owner.clone();
@@ -254,16 +275,15 @@ impl AgentRunner for TauriHeadlessAgentRunner {
                     },
                     None,
                     Some(&after_spawn),
+                    registered_identity,
                 )
                 .await
                 .map(|result| (result.response, result.provider_session_id));
 
             let registry_result = finish_temporary_worker(worker.as_mut(), &result);
 
-            // `run_background_resume` also owns an idempotent persisted-lease
-            // guard. Release here, while this runner still owns the local
-            // lifecycle gate, so a local resume/clear/pause/remove cannot slip
-            // between provider completion and lease cleanup.
+            // The exact supervisor releases a pinned acquisition after closure.
+            // This also releases a lease whose process was never admitted.
             if let Some(owner) = lease_owner {
                 match wardian_core::conversation_lease::release_lease_owner_persisted(&owner) {
                     Ok(()) => {

@@ -1,6 +1,7 @@
 use crate::paths::state_db_path;
 pub mod agent_messaging;
 pub mod causality;
+pub mod registered_dispatch;
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Arc, Mutex};
@@ -226,6 +227,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
         "TEXT NOT NULL DEFAULT 'live_surface'",
     )?;
     causality::migrate(conn)?;
+    registered_dispatch::migrate(conn)?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS mailbox_messages (
             id TEXT PRIMARY KEY,

@@ -4,6 +4,7 @@
 //! conversation lease until the exact shared owner exits, on every outcome.
 use super::*;
 use crate::delivery::native_broker::{NativeBrokerError, NativeSessionSpec};
+use crate::delivery::registered_process::{CodexDispatchCleanup, RegisteredProcessStart};
 use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
 use wardian_core::native_transport::{NativeDeliveryErrorCode, NativeDeliveryPhase};
 
@@ -43,6 +44,24 @@ pub(super) async fn deliver(
     let info = request.info;
     let owner = lease.owner().clone();
     lease.retain_on_drop();
+    let registered = RegisteredProcessStart::prepare(
+        state,
+        info.config_identity.clone(),
+        &info.config,
+        &owner,
+        uuid::Uuid::new_v4().to_string(),
+        request.interaction_id,
+    )
+    .await
+    .map(|started| started.with_client_authority(request.client_send_authority.clone()));
+    let mut cleanup = registered.as_ref().ok().map(|registered| {
+        CodexDispatchCleanup::new(
+            state.native_delivery.clone(),
+            info.uuid.clone(),
+            generation,
+            registered.ownership.clone(),
+        )
+    });
     let lost = std::sync::atomic::AtomicBool::new(false);
     let run = async {
         if request.input_mode != MessageInputMode::Message {
@@ -71,7 +90,15 @@ pub(super) async fn deliver(
         };
         state
             .native_delivery
-            .prepare_codex_background(spec, &owner, state)
+            .prepare_codex_background(
+                spec,
+                &owner,
+                state,
+                registered
+                    .as_ref()
+                    .map_err(|error| failure(error.message(), !error.failed_before_submit()))?
+                    .clone(),
+            )
             .await
             .map_err(|error| failure(error.message, error.provider_boundary_crossed))?;
         if lost.load(std::sync::atomic::Ordering::Acquire) {
@@ -144,21 +171,24 @@ pub(super) async fn deliver(
         }
     };
     // No lease release or competing process until owner exit is confirmed.
-    loop {
-        match state
-            .native_delivery
-            .dispose_codex_generation(&info.uuid, generation)
-            .await
-        {
-            Ok(()) => break,
-            Err(error) => {
-                manager::log_debug(&format!(
-                    "[WARDIAN] native background cleanup pending: {error}"
-                ));
-                let _ = renew(&owner);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+    if let Some(cleanup) = &mut cleanup {
+        loop {
+            match state
+                .native_delivery
+                .dispose_codex_generation(&info.uuid, generation)
+                .await
+            {
+                Ok(()) => break,
+                Err(error) => {
+                    manager::log_debug(&format!(
+                        "[WARDIAN] native background cleanup pending: {error}"
+                    ));
+                    let _ = renew(&owner);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
         }
+        cleanup.joined();
     }
     let mut detail = match result {
         Ok((detail, answer)) => {
@@ -182,6 +212,7 @@ pub(super) async fn deliver(
     )
     .await;
     record_delivery_attempt(state, &detail).await;
+    drop(registered);
     if let Err(error) = lease.release() {
         detail.reason = Some(format!(
             "Native owner exited; conversation lease cleanup pending: {error}"

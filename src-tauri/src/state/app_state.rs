@@ -69,7 +69,7 @@ pub struct AppState {
     // desktop save with remote mutations that happened in between.
     pub queue_loaded_snapshot: Mutex<Option<Vec<serde_json::Value>>>,
     // Map of session_id to ActiveAgent
-    pub agents: Mutex<HashMap<String, ActiveAgent>>,
+    pub agents: Arc<Mutex<HashMap<String, ActiveAgent>>>,
     pub(crate) system_metrics: Arc<crate::manager::telemetry::ProcessSampler>,
     pub agent_order: Mutex<Vec<String>>,
     // Set once startup restoration has published every saved agent. Until
@@ -575,7 +575,7 @@ impl Default for AppState {
             workbench_io_lock: Arc::new(Mutex::new(())),
             queue_io_lock: Mutex::new(()),
             queue_loaded_snapshot: Mutex::new(None),
-            agents: Mutex::new(HashMap::new()),
+            agents: Arc::new(Mutex::new(HashMap::new())),
             system_metrics: Default::default(),
             agent_order: Mutex::new(Vec::new()),
             agent_roster_restored: std::sync::atomic::AtomicBool::new(false),

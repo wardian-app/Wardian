@@ -3132,7 +3132,7 @@ async fn retired_records_survive_restore_and_idle_without_pty_or_v2_replay() {
 }
 
 #[tokio::test]
-async fn host_automation_uses_canonical_manual_claim_and_authorized_correlated_reply() {
+async fn host_automation_reserves_live_claim_and_authorizes_correlated_reply() {
     let _home = TestWardianHome::new_async().await;
     let state = AppState::new();
     agent(&state, "receiver", "Receiver").await;
@@ -3155,22 +3155,31 @@ async fn host_automation_uses_canonical_manual_claim_and_authorized_correlated_r
         2,
         "host is not a fake agent"
     );
-    let page = receive(&state, "receiver").await;
-    assert_eq!(page.messages.len(), 1);
-    assert_eq!(page.messages[0].interaction_id, task.record.id);
-    assert_eq!(
-        page.messages[0].host_automation.as_ref().unwrap().run_id,
-        "run-1288"
+    assert!(
+        receive(&state, "receiver").await.messages.is_empty(),
+        "legacy mailbox access cannot claim live automation work"
     );
+    let claim = state
+        .interactions
+        .claim_agent_task_for_route("receiver", 0, true)
+        .await
+        .unwrap()
+        .expect("the live worker owns the exact host task");
+    assert_eq!(claim.record.id, task.record.id);
     assert!(
         state
             .interactions
-            .claim_agent_task("receiver", 0)
+            .claim_agent_task_for_route("receiver", 0, true)
             .await
             .unwrap()
             .is_none(),
-        "manual receive owns the exact canonical task"
+        "a second live worker cannot claim the same task"
     );
+    state
+        .interactions
+        .finish_agent_task(&claim, "provider_visible")
+        .await
+        .unwrap();
     let request = || Request::Reply {
         request_id: task.record.id.clone(),
         status: ReplyStatus::Done,

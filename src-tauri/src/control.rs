@@ -1790,7 +1790,9 @@ fn should_route_native_without_live_surface(
     !live_surface_available
         && input_mode == MessageInputMode::Message
         && matches!(queue_policy, QueuePolicy::QueueIfBusy)
-        && crate::delivery::native_session::NativeProviderProtocol::for_provider(provider).is_some()
+        // These routes can use only a lifecycle-prepared owner. A retained
+        // Claude or Antigravity stream would create another provider process.
+        && matches!(provider, "codex" | "opencode" | "pi")
 }
 
 fn provider_idle_status_allows_live_delivery(
@@ -4945,18 +4947,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn restored_native_agent_without_live_surface_reuses_native_transport() {
+    fn native_route_without_live_surface_requires_lifecycle_prepared_owner() {
         assert!(should_route_native_without_live_surface(
+            "codex",
+            MessageInputMode::Message,
+            QueuePolicy::QueueIfBusy,
+            false,
+        ));
+        assert!(!should_route_native_without_live_surface(
+            "codex",
+            MessageInputMode::Message,
+            QueuePolicy::QueueIfBusy,
+            true,
+        ));
+        assert!(!should_route_native_without_live_surface(
             "claude",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
             false,
         ));
         assert!(!should_route_native_without_live_surface(
-            "claude",
+            "antigravity",
             MessageInputMode::Message,
             QueuePolicy::QueueIfBusy,
-            true,
+            false,
         ));
         assert!(!should_route_native_without_live_surface(
             "gemini",

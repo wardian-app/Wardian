@@ -510,20 +510,102 @@ pub(crate) struct OwnedBootstrapChild {
     job: Option<win32job::Job>,
 }
 
+/// Check liveness without reaping a Unix root that anchors an owned group.
+pub(crate) fn owned_child_exited(child: &mut tokio::process::Child) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let Some(pid) = child.id() else {
+            return Ok(true);
+        };
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        child.try_wait().map(|status| status.is_some())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_owned_process_group(
+    child: &tokio::process::Child,
+    group: u32,
+) -> std::io::Result<()> {
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    if pid != group {
+        return Err(std::io::Error::other("Owned process group root changed"));
+    }
+    if unsafe { libc::kill(-(group as libc::pid_t), libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// After reaping the root, observe closure without signaling a possibly reused
+/// group ID.
+#[cfg(unix)]
+pub(crate) async fn join_owned_process_group(
+    child: &mut tokio::process::Child,
+    group: u32,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    signal_owned_process_group(child, group).map_err(|error| error.to_string())?;
+    let group = -(group as libc::pid_t);
+    tokio::time::timeout_at(deadline, child.wait())
+        .await
+        .map_err(|_| "Registered process did not exit during cleanup".to_string())?
+        .map_err(|error| error.to_string())?;
+    loop {
+        let exists = unsafe { libc::kill(group, 0) };
+        if exists != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Registered process group closure is unconfirmed".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 impl OwnedBootstrapChild {
     pub(crate) fn spawn(
         command: &mut tokio::process::Command,
         on_started: impl FnOnce(),
     ) -> Result<Self, String> {
+        Self::spawn_with_cleanup(command, on_started, || {})
+    }
+
+    pub(crate) fn spawn_with_cleanup(
+        command: &mut tokio::process::Command,
+        on_started: impl FnOnce(),
+        on_setup_closed: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         command.kill_on_drop(true);
         #[cfg(windows)]
         {
-            Self::spawn_with_setup(
+            Self::spawn_owned_with_setup(
                 command,
                 || Ok(()),
                 on_started,
                 |job, pid| assign_pid_to_job(job, pid, "contained child"),
                 resume_suspended_process,
+                on_setup_closed,
             )
             .map(|(child, job)| Self {
                 child,
@@ -535,17 +617,30 @@ impl OwnedBootstrapChild {
         {
             let _ = command;
             let _ = on_started;
+            let _ = on_setup_closed;
             Err("owned bootstrap containment is unavailable on this platform".to_string())
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     fn spawn_with_setup(
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
         on_started: impl FnOnce(),
         assign: impl FnOnce(&win32job::Job, u32) -> Result<(), String>,
         resume: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<(tokio::process::Child, win32job::Job), String> {
+        Self::spawn_owned_with_setup(command, before_spawn, on_started, assign, resume, || {})
+    }
+
+    #[cfg(windows)]
+    fn spawn_owned_with_setup(
+        command: &mut tokio::process::Command,
+        before_spawn: impl FnOnce() -> Result<(), String>,
+        on_started: impl FnOnce(),
+        assign: impl FnOnce(&win32job::Job, u32) -> Result<(), String>,
+        resume: impl FnOnce(u32) -> Result<(), String>,
+        on_setup_closed: impl FnOnce() + Send + 'static,
     ) -> Result<(tokio::process::Child, win32job::Job), String> {
         let job = create_kill_on_close_job("contained child")?;
         command.kill_on_drop(true);
@@ -565,9 +660,13 @@ impl OwnedBootstrapChild {
             // resume. Retain even an unassigned suspended child until reaped.
             let _ = child.start_kill();
             tokio::spawn(async move {
+                let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job.handle() as _, 1) };
                 loop {
                     let _ = child.start_kill();
-                    if child.wait().await.is_ok() {
+                    if child.wait().await.is_ok()
+                        && matches!(bootstrap_job_active_processes(&job), Ok(0))
+                    {
+                        on_setup_closed();
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -581,7 +680,7 @@ impl OwnedBootstrapChild {
 
     /// Launch a long-lived child and transfer its kill-on-close job together.
     /// No caller can observe the child before assignment and resume complete.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) fn spawn_contained(
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
@@ -603,7 +702,25 @@ impl OwnedBootstrapChild {
         command: &mut tokio::process::Command,
         before_spawn: impl FnOnce() -> Result<(), String>,
     ) -> Result<(tokio::process::Child, RuntimeProcessJob), String> {
-        Self::spawn_contained(command, before_spawn).map(|(child, job)| {
+        Self::spawn_registered_runtime(command, before_spawn, || {}, || {})
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn spawn_registered_runtime(
+        command: &mut tokio::process::Command,
+        before_spawn: impl FnOnce() -> Result<(), String>,
+        on_started: impl FnOnce(),
+        on_setup_closed: impl FnOnce() + Send + 'static,
+    ) -> Result<(tokio::process::Child, RuntimeProcessJob), String> {
+        Self::spawn_owned_with_setup(
+            command,
+            before_spawn,
+            on_started,
+            |job, pid| assign_pid_to_job(job, pid, "contained child"),
+            resume_suspended_process,
+            on_setup_closed,
+        )
+        .map(|(child, job)| {
             (
                 child,
                 RuntimeProcessJob {

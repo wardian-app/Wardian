@@ -9,10 +9,11 @@ pub mod native_broker;
 pub mod native_session;
 pub mod opencode_http;
 pub mod pi_bridge;
+pub(crate) mod registered_process;
 
-pub use headless_process::{
-    run_headless_process_prompt, HeadlessProcessPromptRequest, HeadlessProcessPromptResult,
-};
+#[cfg(test)]
+pub use headless_process::run_headless_process_prompt;
+pub use headless_process::{HeadlessProcessPromptRequest, HeadlessProcessPromptResult};
 pub use live_surface::{
     submit_live_surface_prompt, LiveSurfacePromptRequest, LiveSurfacePromptResult,
 };

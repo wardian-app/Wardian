@@ -156,6 +156,7 @@ pub(crate) async fn stop_fixture(
         verified_thread: StdMutex::new(
             (case != WriterCase::DaemonHosted).then(|| thread_id.to_owned()),
         ),
+        registered_ownership: Mutex::new(None),
         job: Mutex::new(Some(job)),
     });
     let external_writer =

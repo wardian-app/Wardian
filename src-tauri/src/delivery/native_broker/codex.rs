@@ -338,11 +338,12 @@ impl NativeDeliveryBroker {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
     async fn create_shared_codex(
         self: &Arc<Self>,
         spec: NativeSessionSpec,
     ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
-        self.create_shared_codex_with_context(spec, None, None)
+        self.create_shared_codex_with_context(spec, None, None, None)
             .await
     }
 
@@ -351,6 +352,7 @@ impl NativeDeliveryBroker {
         spec: NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
+        registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
         // Capture disposal revisions before the first await or detached spawn.
         let request = self
@@ -372,6 +374,7 @@ impl NativeDeliveryBroker {
                     recovery_heartbeat.as_deref(),
                     reply.closed(),
                     request,
+                    registered,
                 )
                 .await;
             let created = started.as_ref().is_ok_and(|(_, created)| *created);
@@ -391,6 +394,7 @@ impl NativeDeliveryBroker {
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
         cancelled: impl std::future::Future<Output = ()>,
         request: CodexCreationRequest,
+        registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<(Arc<CodexSharedOwner>, bool), CodexSharedError> {
         #[cfg(test)]
         {
@@ -434,6 +438,11 @@ impl NativeDeliveryBroker {
             ));
         }
         if let Some(handle) = sessions.get(&spec.target_agent_id).cloned() {
+            if registered.is_some() {
+                return Err(CodexSharedError::unsupported(
+                    "Standalone dispatch requires its own exact native owner",
+                ));
+            }
             if handle.generation != spec.generation {
                 return Err(CodexSharedError::unsupported(
                     "old owner must exit before starting another generation",
@@ -499,6 +508,7 @@ impl NativeDeliveryBroker {
                 codex_launch_context,
                 recovery_heartbeat,
                 cancellation,
+                registered,
             )
             .await
         };
@@ -573,7 +583,7 @@ impl NativeDeliveryBroker {
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
     ) -> Result<CodexTuiAttachment, CodexSharedError> {
         Ok(self
-            .create_shared_codex_with_context(spec, codex_launch_context, recovery_heartbeat)
+            .create_shared_codex_with_context(spec, codex_launch_context, recovery_heartbeat, None)
             .await?
             .attachment
             .clone())
@@ -874,11 +884,12 @@ impl NativeDeliveryBroker {
     /// drains bounded claimed Message/Reply pages with codex_push, admits the task
     /// once, and joins dispose_codex_generation on every outcome before releasing
     /// its lease. Information alone never calls this launch seam.
-    pub async fn prepare_codex_background(
+    pub(crate) async fn prepare_codex_background(
         self: &Arc<Self>,
         spec: NativeSessionSpec,
         lease_owner: &wardian_core::conversation_lease::ConversationLeaseOwner,
         state: &crate::state::AppState,
+        registered: crate::delivery::registered_process::RegisteredProcessStart,
     ) -> Result<CodexSharedReceipt, CodexSharedError> {
         validate_background_lease(&spec, lease_owner)?;
         let starts_fresh = crate::manager::codex_shared::background_starts_fresh(&spec.config);
@@ -886,7 +897,9 @@ impl NativeDeliveryBroker {
         if starts_fresh {
             launch_spec.config.resume_session = None;
         }
-        let owner = self.create_shared_codex(launch_spec).await?;
+        let owner = self
+            .create_shared_codex_with_context(launch_spec, None, None, Some(registered))
+            .await?;
         let receipt = owner.client.receipt("owner_ready")?;
         // Recheck the acquisition after potentially long initialization, before
         // publishing current identity or accepting any task/provider context.
@@ -1636,6 +1649,7 @@ mod tests {
                         None,
                         std::future::pending(),
                         broker.codex_creations.register("late", 1).unwrap(),
+                        None,
                     )
                     .await
             })

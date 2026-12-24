@@ -7,6 +7,8 @@ use crate::utils::process::new_headless_command;
 use crate::utils::shell::build_program_launch;
 use std::time::Duration;
 use wardian_core::conversation_lease::ConversationLeaseOwner;
+
+mod registered;
 use wardian_core::models::{AgentConfig, AgentProvider};
 
 use super::codex::{
@@ -490,12 +492,13 @@ pub(crate) fn headless_provider_args(
 pub async fn run_headless_with_options(
     options: HeadlessRunOptions<'_>,
 ) -> Result<serde_json::Value, HeadlessRunError> {
-    run_headless_with_client_authority(options, None).await
+    run_headless_with_client_authority(options, None, None).await
 }
 
 pub(crate) async fn run_headless_with_client_authority(
     options: HeadlessRunOptions<'_>,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    registered: Option<&crate::delivery::registered_process::RegisteredProcessStart>,
 ) -> Result<serde_json::Value, HeadlessRunError> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     super::validate_session_values_for_launch(options.wardian_session_id, options.resume_session)?;
@@ -753,87 +756,90 @@ pub(crate) async fn run_headless_with_client_authority(
         ));
     }
 
-    // If the control request is cancelled, dropping the child must terminate
-    // the provider rather than leaving it running against a leased session.
-    cmd.kill_on_drop(true);
-    let mut child = spawn_headless_process(
-        &mut cmd,
-        client_send_authority.as_ref(),
-        options.lease_owner.as_ref(),
-        options.cancellation_marker,
-    )
-    .await?;
-    let mut process_tree_guard = HeadlessProcessTreeGuard::new(child.id());
-    if let Some(after_spawn) = options.after_spawn {
-        after_spawn();
-    }
-    // Read stdout and stderr concurrently to avoid deadlock when stderr buffer fills.
-    let stdout_handle = {
-        let stdout = child.stdout.take();
-        tokio::spawn(async move {
-            let mut out = String::new();
-            if let Some(stream) = stdout {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
-                    if n == 0 {
-                        break;
-                    }
-                    out.push_str(&line);
-                    line.clear();
-                }
-            }
-            out
-        })
-    };
-
-    let stderr_handle = {
-        let stderr = child.stderr.take();
-        tokio::spawn(async move {
-            let mut err = String::new();
-            if let Some(stream) = stderr {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
-                    if n == 0 {
-                        break;
-                    }
-                    err.push_str(&line);
-                    line.clear();
-                }
-            }
-            err
-        })
-    };
-
-    let status = if provider_name == "opencode" {
-        opencode_stdin::wait(
-            &mut child,
-            prompt,
-            options.timeout,
-            options.lease_owner.as_ref(),
-            options.cancellation_marker,
-            &mut process_tree_guard,
-        )
-        .await
+    let (status, output, err_output) = if let Some(registered) = registered {
+        registered::execute(cmd, &options, client_send_authority.as_ref(), registered).await?
     } else {
-        wait_for_headless_child(
-            &mut child,
-            provider_name,
-            options.timeout,
+        // Ephemeral workers keep their existing process-tree cancellation path.
+        cmd.kill_on_drop(true);
+        let mut child = spawn_headless_process(
+            &mut cmd,
+            client_send_authority.as_ref(),
             options.lease_owner.as_ref(),
             options.cancellation_marker,
         )
-        .await
-    };
-    if status.is_ok() {
-        process_tree_guard.disarm();
-    }
+        .await?;
+        let mut process_tree_guard = HeadlessProcessTreeGuard::new(child.id());
+        if let Some(after_spawn) = options.after_spawn {
+            after_spawn();
+        }
+        // Read stdout and stderr concurrently to avoid deadlock when stderr buffer fills.
+        let stdout_handle = {
+            let stdout = child.stdout.take();
+            tokio::spawn(async move {
+                let mut out = String::new();
+                if let Some(stream) = stdout {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        out.push_str(&line);
+                        line.clear();
+                    }
+                }
+                out
+            })
+        };
 
-    let (output, err_output) = tokio::join!(stdout_handle, stderr_handle);
-    let output = output.unwrap_or_default();
-    let err_output = err_output.unwrap_or_default();
-    let status = status?;
+        let stderr_handle = {
+            let stderr = child.stderr.take();
+            tokio::spawn(async move {
+                let mut err = String::new();
+                if let Some(stream) = stderr {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        err.push_str(&line);
+                        line.clear();
+                    }
+                }
+                err
+            })
+        };
+
+        let status = if provider_name == "opencode" {
+            opencode_stdin::wait(
+                &mut child,
+                prompt,
+                options.timeout,
+                options.lease_owner.as_ref(),
+                options.cancellation_marker,
+                &mut process_tree_guard,
+            )
+            .await
+        } else {
+            wait_for_headless_child(
+                &mut child,
+                provider_name,
+                options.timeout,
+                options.lease_owner.as_ref(),
+                options.cancellation_marker,
+            )
+            .await
+        };
+        if status.is_ok() {
+            process_tree_guard.disarm();
+        }
+
+        let (output, err_output) = tokio::join!(stdout_handle, stderr_handle);
+        let output = output.unwrap_or_default();
+        let err_output = err_output.unwrap_or_default();
+        (status?, output, err_output)
+    };
 
     if !err_output.is_empty() {
         log_debug(&format!(
@@ -1183,6 +1189,31 @@ async fn wait_for_headless_child_with_intervals(
     process_poll_interval: Duration,
     lease_heartbeat_interval: Duration,
 ) -> Result<std::process::ExitStatus, HeadlessRunError> {
+    let status = observe_headless_child(
+        || child.try_wait(),
+        provider_name,
+        timeout,
+        lease_owner,
+        cancellation_marker,
+        process_poll_interval,
+        lease_heartbeat_interval,
+    )
+    .await;
+    if status.is_err() {
+        terminate_headless_child(child).await;
+    }
+    status
+}
+
+async fn observe_headless_child(
+    mut poll_exit: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+    provider_name: &str,
+    timeout: Duration,
+    lease_owner: Option<&ConversationLeaseOwner>,
+    cancellation_marker: Option<&std::path::Path>,
+    process_poll_interval: Duration,
+    lease_heartbeat_interval: Duration,
+) -> Result<std::process::ExitStatus, HeadlessRunError> {
     let mut timing =
         HeadlessWaitTiming::new(timeout, process_poll_interval, lease_heartbeat_interval);
 
@@ -1192,22 +1223,19 @@ async fn wait_for_headless_child_with_intervals(
             .await
         {
             HeadlessWaitEvent::Deadline => {
-                terminate_headless_child(child).await;
                 return Err(HeadlessRunError::uncertain(format!(
                     "Headless provider {provider_name} exceeded its {} second execution limit",
                     timeout.as_secs()
                 )));
             }
             HeadlessWaitEvent::Cancelled => {
-                terminate_headless_child(child).await;
                 return Err(HeadlessRunError::cancelled(format!(
                     "Headless provider {provider_name} cancelled by its owning automation run"
                 )));
             }
             HeadlessWaitEvent::ProcessPoll => {
-                if let Some(status) = child
-                    .try_wait()
-                    .map_err(|error| HeadlessRunError::uncertain(error.to_string()))?
+                if let Some(status) =
+                    poll_exit().map_err(|error| HeadlessRunError::uncertain(error.to_string()))?
                 {
                     return Ok(status);
                 }
@@ -1222,14 +1250,12 @@ async fn wait_for_headless_child_with_intervals(
                 ) {
                     Ok(renewed) => renewed,
                     Err(error) => {
-                        terminate_headless_child(child).await;
                         return Err(HeadlessRunError::uncertain(format!(
                             "Headless provider {provider_name} lease observation failed before completion: {error}"
                         )));
                     }
                 };
                 if !renewed {
-                    terminate_headless_child(child).await;
                     return Err(HeadlessRunError::uncertain(format!(
                         "Headless provider {provider_name} lost its conversation lease before completion"
                     )));

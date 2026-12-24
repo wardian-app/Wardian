@@ -816,6 +816,22 @@ pub(super) async fn dispatch_background(
 ) -> Result<(), ControlError> {
     let context = prepare_claim_context(state, &task).await?;
     let owner = lease.owner().clone();
+    let registered = crate::delivery::registered_process::RegisteredProcessStart::prepare(
+        state,
+        info.config_identity.clone(),
+        &info.config,
+        &owner,
+        uuid::Uuid::new_v4().to_string(),
+        &task.record.id,
+    )
+    .await
+    .map_err(|error| ControlError::request_failed(error.to_string()))?;
+    let mut cleanup = crate::delivery::registered_process::CodexDispatchCleanup::new(
+        state.native_delivery.clone(),
+        info.uuid.clone(),
+        task.generation,
+        registered.ownership.clone(),
+    );
     lease.retain_on_drop();
     let spec = NativeSessionSpec {
         target_agent_id: info.uuid.clone(),
@@ -830,7 +846,7 @@ pub(super) async fn dispatch_background(
         let run = async {
             state
                 .native_delivery
-                .prepare_codex_background(spec.clone(), &owner, state)
+                .prepare_codex_background(spec.clone(), &owner, state, registered.clone())
                 .await
                 .map_err(|error| crate::delivery::codex_shared::CodexSharedError {
                     code: error.code,
@@ -943,6 +959,7 @@ pub(super) async fn dispatch_background(
             }
         }
     }
+    cleanup.joined();
     let publication = if turn_owned {
         // Binding and terminal publication own this claim now. Cleanup cannot
         // settle it a second time or reinterpret an observation failure.
@@ -978,6 +995,7 @@ pub(super) async fn dispatch_background(
     if let Ok((_, answer)) = &result {
         record_headless_message_response(state, info, &task.record.id, answer).await;
     }
+    drop(registered);
     lease.release().map_err(ControlError::request_failed)?;
     record_headless_status_observation(app, state, info).await;
     publication?;
