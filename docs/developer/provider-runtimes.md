@@ -697,6 +697,19 @@ Refresh resolves completed mappings without moving homes or recovering a live
 startup overlay. The provider executable, normal TUI invocation and shell `HOME`
 are unchanged. See [the removal criteria](https://github.com/wardian-app/Wardian/issues/1235).
 
+On Windows, preparation pauses Wardian's readers of the paths it needs to
+move. The session watcher acknowledges handle closure before the rename, and
+other profiles keep their watches. When preparation ends, Wardian resolves the
+session roots again and scans for updates missed during the pause. A restarted
+observer discovers the current roots from disk. The compact-home intent and
+readiness receipt continue to govern recovery after an interrupted move.
+
+An app or terminal holding a file inside the Codex home can block a directory
+move. Startup reports the preparation error and preserves the local session
+data. Close the app or terminal holding the files, then retry startup. Short
+homes stage the local session directory before copying it to the selected
+upstream so a blocked move leaves the local rollouts in place.
+
 On Windows, managed Codex MCP publication uses the existing parent's canonical
 verbatim path for both the temporary file and destination, including before
 compact-home mapping. It resolves only the parent. Configuration is written

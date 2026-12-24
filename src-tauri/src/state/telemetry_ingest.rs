@@ -11,6 +11,7 @@
 //! can be tested without an app, a database, or a provider.
 
 mod codex_lifecycle;
+pub(crate) mod codex_observation;
 mod codex_worker_runtime;
 mod worker_events;
 
@@ -21,7 +22,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tauri::Manager;
-use wardian_core::telemetry::identity::{canonical_path, source_key};
+use wardian_core::telemetry::identity::source_key;
 use wardian_core::telemetry::ingest::{ingest_source, IngestError};
 use wardian_core::telemetry::sources::opencode::sessions_in_directory;
 use wardian_core::telemetry::sources::{is_supported, uses_archive, SourceContext, SourceError};
@@ -287,7 +288,6 @@ impl MachineCatalog {
     ) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         let known = known_session_ids(agent);
-        let mut projected_is_shared = false;
 
         // Wardian can project a per-agent provider home. Everything under it
         // belongs to this agent by construction, so no attribution guesswork is
@@ -297,39 +297,37 @@ impl MachineCatalog {
             for segment in projected {
                 root = root.join(segment);
             }
-            if shared_root
-                .is_some_and(|shared_root| projected_root_matches_shared(&root, shared_root))
-            {
-                // The common projected-home layout is a junction to the
-                // machine-wide provider home. Rewalking that same tree for
-                // every agent made discovery scale as agents x all rollouts.
-                // The shared catalog already walked it once.
-                projected_is_shared = true;
-                paths.extend(known.iter().filter_map(|id| shared.get(id).cloned()));
-            } else {
-                paths.extend(index_transcripts(&root).into_values().filter(|path| {
-                    // A projected provider home is normally private, but it can
-                    // contain a nested junction into the shared provider home.
-                    // Retain private files and only this agent's shared files.
-                    let physical = canonical_path(path);
-                    if !shared_paths.contains(&physical) {
-                        return true;
-                    }
-                    transcript_session_id(path).is_some_and(|id| known.contains(&id))
-                }));
-            }
-        }
-
-        // Agents without a projected home write into the shared one, where a
-        // file is only attributable through a session id we recorded.
-        if !projected_is_shared {
-            for id in known {
-                if let Some(path) = shared.get(&id) {
-                    paths.push(path.clone());
+            // A delayed lookup cannot prove that a projected root is private.
+            // In that case the known IDs below still qualify shared sources.
+            if let Ok((private, central)) = canonical_provider_roots(&root, shared_root) {
+                // The shared catalog already walked common projections once.
+                if central.as_ref() != Some(&private) {
+                    paths.extend(
+                        index_transcripts(&private)
+                            .into_values()
+                            .filter_map(|path| {
+                                let physical = codex_observation::canonicalize(&path).ok()?;
+                                let shared = !physical.starts_with(&private)
+                                    || central
+                                        .as_ref()
+                                        .is_some_and(|root| physical.starts_with(root))
+                                    || shared_paths.contains(&physical);
+                                if !shared
+                                    || transcript_session_id(&path)
+                                        .is_some_and(|id| known.contains(&id))
+                                {
+                                    Some(physical)
+                                } else {
+                                    None
+                                }
+                            }),
+                    );
                 }
             }
         }
 
+        // Shared files are attributable through recorded session IDs.
+        paths.extend(known.iter().filter_map(|id| shared.get(id).cloned()));
         paths
     }
 }
@@ -443,8 +441,17 @@ impl SessionCatalog for MachineCatalog {
     }
 }
 
-fn projected_root_matches_shared(projected: &Path, shared: &Path) -> bool {
-    canonical_path(projected) == canonical_path(shared)
+fn canonical_provider_roots(
+    projected: &Path,
+    shared: Option<&Path>,
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    let projected = codex_observation::canonicalize(projected)?;
+    let shared = match shared.map(codex_observation::canonicalize) {
+        Some(Ok(shared)) => Some(shared),
+        Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        Some(Err(_)) | None => None,
+    };
+    Ok((projected, shared))
 }
 
 /// Every provider session this agent is known to have run.
@@ -499,6 +506,9 @@ fn index_transcripts(root: &Path) -> HashMap<String, PathBuf> {
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        let Some(_reader) = codex_observation::read(&dir) else {
+            continue;
+        };
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -517,6 +527,10 @@ fn index_transcripts(root: &Path) -> HashMap<String, PathBuf> {
     }
 
     found
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    codex_observation::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The session id a rollout filename ends with.
@@ -554,7 +568,7 @@ pub fn discover_sources_with(
     agents: &[AgentDescriptor],
     catalog: &dyn SessionCatalog,
 ) -> Vec<DiscoveredSource> {
-    let mut sources = Vec::new();
+    let revision = codex_observation::settled_revision();
     // A Codex/Claude file is one physical source even when several projected
     // agent homes expose it. The core store intentionally keys those sources
     // by provider and physical path, so discovery must use the same identity or
@@ -565,18 +579,31 @@ pub fn discover_sources_with(
     // its key remains agent-scoped.
     let mut seen: HashMap<String, DiscoveredSource> = HashMap::new();
     let mut ambiguous = HashSet::new();
-    let verified_source_keys: HashSet<String> = agents
-        .iter()
-        .flat_map(|agent| {
-            agent.verified_source_paths.iter().map(|path| {
-                source_key(
+    let mut deferred_file_identity = false;
+    let mut resolve_claim =
+        |provider: &str, path: &Path| match codex_observation::canonicalize(path) {
+            Ok(path) => Some(path),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && matches!(provider, "codex" | "claude") =>
+            {
+                deferred_file_identity = true;
+                None
+            }
+            Err(_) => Some(path.to_path_buf()),
+        };
+    let mut verified_source_keys = HashSet::new();
+    for agent in agents {
+        for path in &agent.verified_source_paths {
+            if let Some(physical) = resolve_claim(&agent.provider, path) {
+                verified_source_keys.insert(source_key(
                     &agent.provider,
                     &agent.session_id,
-                    &canonical_path(path).to_string_lossy(),
-                )
-            })
-        })
-        .collect();
+                    &physical.to_string_lossy(),
+                ));
+            }
+        }
+    }
 
     // Opencode sessions are assigned to exactly one agent. A session's rows are
     // stored under whichever agent's source read them, so letting two agents in
@@ -632,7 +659,9 @@ pub fn discover_sources_with(
         };
 
         for (path, provider_session_ids) in resolved {
-            let path = canonical_path(&path);
+            let Some(path) = resolve_claim(&agent.provider, &path) else {
+                continue;
+            };
             let provider_session_ids = if matches!(agent.provider.as_str(), "codex" | "claude") {
                 transcript_session_id(&path).into_iter().collect::<Vec<_>>()
             } else {
@@ -670,7 +699,17 @@ pub fn discover_sources_with(
         }
     }
 
-    sources.extend(seen.into_values());
+    // A verified worker claim could have been among the deferred lookups.
+    // Wait for another scan before assigning file-backed sources in this pass.
+    let assign_file_sources = !deferred_file_identity
+        && revision.is_some()
+        && revision == codex_observation::settled_revision();
+    let mut sources: Vec<_> = seen
+        .into_values()
+        .filter(|source| {
+            assign_file_sources || !matches!(source.provider.as_str(), "codex" | "claude")
+        })
+        .collect();
     sort_sources(&mut sources);
     sources
 }
@@ -794,9 +833,18 @@ pub fn run_ingest_pass(sources: &[DiscoveredSource]) -> IngestPassReport {
         // what lets the steady state still visit every source each pass while a
         // first run over a large backlog is spread across several.
         if budget == 0 {
-            report.deferred = sources.len() - index;
+            report.deferred += sources.len() - index;
             break;
         }
+        let _reader = if source.provider == "codex" {
+            let Some(reader) = codex_observation::read(&source.path) else {
+                report.deferred += 1;
+                continue;
+            };
+            Some(reader)
+        } else {
+            None
+        };
         let ctx = source.context();
         // The ingest result is returned *through* `get_db_conn` rather than
         // mapped into its boxed error type, so the error stays typed and an
@@ -1072,7 +1120,14 @@ pub fn start_telemetry_ingest(app_handle: tauri::AppHandle) {
                 next_maintenance_attempt = Instant::now() + delay;
             }
 
-            tokio::time::sleep(next_interval(any_agent_known, any_agent_live, deferred)).await;
+            tokio::select! {
+                () = tokio::time::sleep(next_interval(any_agent_known, any_agent_live, deferred)) => {}
+                () = codex_observation::resumed() => {
+                    // A move can invalidate cached physical paths even when
+                    // the descriptor and its provider session ID are unchanged.
+                    discovery_cache.discovered_at = None;
+                }
+            }
         }
     });
 }
@@ -1613,7 +1668,14 @@ mod tests {
             "rollout-2026-09-04T00-00-00-019fef5a-e0ef-7011-bc3d-06581a3dfaac.jsonl",
         )];
 
-        let sources = discover_sources_with(&[inferred, verified], &SharedCodexCatalog);
+        let agents = [inferred, verified];
+        #[cfg(windows)]
+        {
+            let lookup = codex_observation::hold_lookup_for_test();
+            assert!(discover_sources_with(&agents, &SharedCodexCatalog).is_empty());
+            drop(lookup);
+        }
+        let sources = discover_sources_with(&agents, &SharedCodexCatalog);
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].session_id, "worker-child");
@@ -1767,8 +1829,30 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::create_dir(&other).unwrap();
 
-        assert!(projected_root_matches_shared(dir.path(), dir.path()));
-        assert!(!projected_root_matches_shared(dir.path(), &other));
+        let (projected, shared) = canonical_provider_roots(dir.path(), Some(dir.path())).unwrap();
+        assert_eq!(Some(projected), shared);
+        let (projected, shared) = canonical_provider_roots(dir.path(), Some(&other)).unwrap();
+        assert_ne!(Some(projected), shared);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preparation_cannot_turn_a_deferred_shared_root_into_a_private_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared");
+        let junction = temp.path().join("projected");
+        std::fs::create_dir(&shared).unwrap();
+        crate::utils::fs::create_directory_link(&shared, &junction).unwrap();
+        let rename_lookup = codex_observation::hold_lookup_for_test();
+        assert_eq!(
+            canonical_provider_roots(&junction, Some(&shared))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(rename_lookup);
+        let (projected, shared) = canonical_provider_roots(&junction, Some(&shared)).unwrap();
+        assert_eq!(Some(projected), shared);
     }
 
     #[test]

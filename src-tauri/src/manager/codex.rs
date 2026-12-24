@@ -14,7 +14,9 @@ pub(crate) fn codex_session_file_path_in(
     session_id: &str,
 ) -> Option<std::path::PathBuf> {
     codex_active_session_file_path_in(base, session_id).or_else(|| {
-        let files = std::fs::read_dir(base.join("archived_sessions")).ok()?;
+        let archive = base.join("archived_sessions");
+        let _reader = crate::state::telemetry_ingest::codex_observation::read(&archive)?;
+        let files = std::fs::read_dir(archive).ok()?;
         files
             .flatten()
             .map(|entry| entry.path())
@@ -27,6 +29,7 @@ fn codex_active_session_file_path_in(
     session_id: &str,
 ) -> Option<std::path::PathBuf> {
     let base = base.join("sessions");
+    let _reader = crate::state::telemetry_ingest::codex_observation::read(&base)?;
     let years = std::fs::read_dir(base).ok()?;
 
     for year in years.flatten() {
@@ -90,17 +93,26 @@ pub(crate) fn codex_session_file_path(
     session_id: &str,
     wardian_agent_dir: Option<&str>,
 ) -> Option<std::path::PathBuf> {
+    use crate::state::telemetry_ingest::codex_observation;
+
     let upstream = crate::utils::codex_home::resolve_upstream_home().ok()?;
     if let Some(agent_dir) = wardian_agent_dir {
         let projected_home = std::path::Path::new(agent_dir)
             .join("habitat")
             .join(".codex");
+        let sessions = projected_home.join("sessions");
+        let archive = projected_home.join("archived_sessions");
+        let _sessions_reader = codex_observation::read(&sessions)?;
+        let _archive_reader = codex_observation::read(&archive)?;
         if upstream.explicit {
             crate::utils::fs::validate_codex_upstream_projection(&upstream.path, &projected_home)
                 .ok()?;
         }
         if let Some(path) = codex_session_file_path_in(&projected_home, session_id) {
             return Some(path);
+        }
+        if codex_observation::is_paused(&sessions) || codex_observation::is_paused(&archive) {
+            return None;
         }
     }
 

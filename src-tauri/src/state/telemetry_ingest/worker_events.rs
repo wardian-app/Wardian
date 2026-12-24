@@ -23,6 +23,9 @@ struct PendingPaths {
     paths: VecDeque<PathBuf>,
     queued: HashSet<PathBuf>,
     overflowed: bool,
+    refresh_roots: bool,
+    #[cfg(windows)]
+    handles_released: bool,
     wake: WorkerEventWake,
 }
 
@@ -33,6 +36,9 @@ impl PendingPaths {
             paths: VecDeque::new(),
             queued: HashSet::new(),
             overflowed: false,
+            refresh_roots: false,
+            #[cfg(windows)]
+            handles_released: false,
             wake,
         }
     }
@@ -153,7 +159,49 @@ pub(super) struct SessionsRootUpdate {
 
 enum WatcherCommand {
     UpdateRoots(Vec<PathBuf>, usize, mpsc::Sender<SessionsRootUpdate>),
+    #[cfg(windows)]
+    ReleasePausedRoots(mpsc::Sender<Result<(), String>>),
     Shutdown,
+}
+
+#[cfg(windows)]
+pub(super) struct ObservationControl {
+    commands: mpsc::SyncSender<WatcherCommand>,
+    pending: SharedPendingPaths,
+}
+
+#[cfg(windows)]
+impl ObservationControl {
+    pub(super) fn release_paused_roots(&self, deadline: std::time::Instant) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        let mut command = WatcherCommand::ReleasePausedRoots(reply);
+        loop {
+            if lock_pending(&self.pending).handles_released {
+                return Ok(());
+            }
+            match self.commands.try_send(command) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(queued)) if std::time::Instant::now() < deadline => {
+                    command = queued;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => {
+                    return Err(
+                        "Wardian could not reach its Codex watcher. Retry preparation shortly."
+                            .into(),
+                    );
+                }
+            }
+        }
+        result.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|_| "Wardian could not confirm that its Codex watches closed. Retry preparation shortly.")?
+    }
+
+    pub(super) fn refresh(&self) {
+        let mut pending = lock_pending(&self.pending);
+        pending.refresh_roots = true;
+        pending.mark_overflowed();
+    }
 }
 
 /// Owns the notification thread and exposes its bounded path queue to the
@@ -164,6 +212,8 @@ pub(super) struct CodexWorkerEventWatcher {
     pending: SharedPendingPaths,
     wake: WorkerEventWake,
     worker: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    observation: Option<Arc<ObservationControl>>,
 }
 
 impl CodexWorkerEventWatcher {
@@ -183,12 +233,25 @@ impl CodexWorkerEventWatcher {
             .spawn(move || run_watcher(receiver, worker_pending));
 
         match worker {
-            Ok(worker) => Self {
-                commands: Some(commands),
-                pending,
-                wake,
-                worker: Some(worker),
-            },
+            Ok(worker) => {
+                #[cfg(windows)]
+                let observation = {
+                    let control = Arc::new(ObservationControl {
+                        commands: commands.clone(),
+                        pending: pending.clone(),
+                    });
+                    super::codex_observation::register_watcher(&control);
+                    Some(control)
+                };
+                Self {
+                    commands: Some(commands),
+                    pending,
+                    wake,
+                    worker: Some(worker),
+                    #[cfg(windows)]
+                    observation,
+                }
+            }
             Err(_) => {
                 mark_overflow(&pending);
                 mark_closed(&pending);
@@ -197,6 +260,8 @@ impl CodexWorkerEventWatcher {
                     pending,
                     wake,
                     worker: None,
+                    #[cfg(windows)]
+                    observation: None,
                 }
             }
         }
@@ -259,6 +324,10 @@ impl CodexWorkerEventWatcher {
         lock_pending(&self.pending).drain(limit)
     }
 
+    pub(super) fn take_root_refresh(&self) -> bool {
+        std::mem::take(&mut lock_pending(&self.pending).refresh_roots)
+    }
+
     /// Stop and join the owned thread. Safe to call more than once.
     pub(super) fn close(&mut self) {
         if let Some(commands) = self.commands.take() {
@@ -273,6 +342,8 @@ impl CodexWorkerEventWatcher {
                 mark_closed(&self.pending);
             }
         }
+        #[cfg(windows)]
+        drop(self.observation.take());
     }
 }
 
@@ -308,6 +379,10 @@ fn run_watcher(commands: mpsc::Receiver<WatcherCommand>, pending: SharedPendingP
         }) {
             Ok(watcher) => watcher,
             Err(_) => {
+                #[cfg(windows)]
+                {
+                    lock_pending(&pending).handles_released = true;
+                }
                 mark_overflow(&pending);
                 mark_closed(&pending);
                 return;
@@ -327,10 +402,35 @@ fn run_watcher(commands: mpsc::Receiver<WatcherCommand>, pending: SharedPendingP
                 );
                 let _ = reply.send(result);
             }
+            #[cfg(windows)]
+            WatcherCommand::ReleasePausedRoots(reply) => {
+                let paused = watched_roots
+                    .iter()
+                    .filter(|root| super::codex_observation::is_paused(root))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let failed = unwatch_roots(&mut watcher, &mut watched_roots, paused);
+                if !failed.is_empty() {
+                    mark_overflow(&pending);
+                }
+                let _ = reply.send(if failed.is_empty() {
+                    Ok(())
+                } else {
+                    Err(
+                        "Wardian could not close a Codex session watch. Retry preparation shortly."
+                            .into(),
+                    )
+                });
+            }
             WatcherCommand::Shutdown => break,
         }
     }
-    drop(watcher);
+    #[cfg(windows)]
+    {
+        let roots = watched_roots.iter().cloned().collect();
+        let released = unwatch_roots(&mut watcher, &mut watched_roots, roots).is_empty();
+        lock_pending(&pending).handles_released = released;
+    }
 }
 
 fn replace_sessions_roots(
@@ -344,24 +444,22 @@ fn replace_sessions_roots(
     let desired: HashSet<_> = canonical.roots.iter().cloned().collect();
     let mut failed_roots = canonical.failed_roots;
 
-    let removed: Vec<_> = watched_roots
-        .iter()
-        .filter(|root| !desired.contains(*root))
-        .cloned()
-        .collect();
-    for root in removed {
-        match watcher.unwatch(&root) {
-            Ok(()) => {
-                watched_roots.remove(&root);
-            }
-            Err(_) => failed_roots.push(root),
-        }
+    if !canonical.deferred {
+        let removed: Vec<_> = watched_roots
+            .iter()
+            .filter(|root| !desired.contains(*root))
+            .cloned()
+            .collect();
+        failed_roots.extend(unwatch_roots(watcher, watched_roots, removed));
     }
 
     for root in canonical.roots {
         if watched_roots.contains(&root) {
             continue;
         }
+        let Some(_observation) = super::codex_observation::read(&root) else {
+            continue;
+        };
         match watcher.watch(&root, notify::RecursiveMode::Recursive) {
             Ok(()) => {
                 watched_roots.insert(root);
@@ -386,6 +484,27 @@ fn replace_sessions_roots(
     }
 }
 
+fn unwatch_roots(
+    watcher: &mut notify::RecommendedWatcher,
+    watched_roots: &mut HashSet<PathBuf>,
+    removed: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let (queued, mut failed): (Vec<_>, Vec<_>) = removed
+        .into_iter()
+        .partition(|root| watcher.unwatch(root).is_ok());
+    #[cfg(windows)]
+    if !queued.is_empty() && watcher.configure(notify::Config::default()).is_err() {
+        failed.extend(queued);
+        return failed;
+    }
+    // notify 6.1.1's Windows `unwatch` only enqueues. `configure` waits for
+    // an acknowledgement on the same FIFO after cancellation and handle closure.
+    for root in queued {
+        watched_roots.remove(&root);
+    }
+    failed
+}
+
 fn limit_session_roots(roots: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
     let truncated_roots = roots.len().saturating_sub(MAX_SESSION_ROOTS);
     // Rebuild the capped list so a caller's oversized Vec allocation does not
@@ -398,6 +517,7 @@ fn limit_session_roots(roots: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
 struct CanonicalRoots {
     roots: Vec<PathBuf>,
     failed_roots: Vec<PathBuf>,
+    deferred: bool,
 }
 
 fn canonicalize_roots(roots: Vec<PathBuf>) -> CanonicalRoots {
@@ -405,22 +525,27 @@ fn canonicalize_roots(roots: Vec<PathBuf>) -> CanonicalRoots {
     let mut seen_roots = HashSet::new();
     let mut seen_inputs = HashSet::new();
     let mut failed_roots = Vec::new();
+    let mut deferred = false;
 
     for root in roots {
         if !seen_inputs.insert(root.clone()) {
             continue;
         }
-        match std::fs::canonicalize(&root) {
+        match super::codex_observation::canonicalize(&root) {
             Ok(canonical) if seen_roots.insert(canonical.clone()) => {
                 canonical_roots.push(canonical);
             }
             Ok(_) => {}
-            Err(_) => failed_roots.push(root),
+            Err(error) => {
+                deferred |= error.kind() == std::io::ErrorKind::WouldBlock;
+                failed_roots.push(root);
+            }
         }
     }
     CanonicalRoots {
         roots: canonical_roots,
         failed_roots,
+        deferred,
     }
 }
 
@@ -693,5 +818,108 @@ mod tests {
         watcher.close();
         assert!(watcher.commands.is_none());
         assert!(watcher.worker.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_preparation_moves_legacy_uuid_home_with_live_observers() {
+        use crate::utils::codex_home::{acquire_preparation, prepare_compact_home, TEST_ROOTS};
+        use std::fs;
+
+        let temp = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        let wardian = temp.path().join("wardian");
+        let agent = uuid::Uuid::new_v4().to_string();
+        let legacy = wardian.join("agents").join(&agent).join("habitat/.codex");
+        let sessions = legacy.join("sessions");
+        let day = sessions.join("2026/12/24");
+        let other = wardian.join("other/sessions");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let filename = "rollout-legacy.jsonl";
+        fs::write(day.join(filename), b"preserved rollout").unwrap();
+
+        let mut watcher = CodexWorkerEventWatcher::new(16);
+        let roots = vec![sessions.clone(), other.clone()];
+        assert_eq!(
+            watcher
+                .update_sessions_roots(roots.clone())
+                .unwrap()
+                .watched_roots,
+            2
+        );
+        let mut cursor = super::super::codex_observation::open_directory(&day).unwrap();
+        let guard = acquire_preparation(&wardian, &agent).unwrap();
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(vec![temp.path().join("c")]));
+        let prepared = prepare_compact_home(&wardian, &agent);
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = None);
+        let compact = prepared.unwrap();
+        assert_ne!(compact, legacy);
+        assert!(
+            cursor.next().is_none(),
+            "old discovery handle must be closed"
+        );
+        assert_eq!(
+            fs::read(compact.join("sessions/2026/12/24").join(filename)).unwrap(),
+            b"preserved rollout"
+        );
+        drop(guard);
+
+        assert!(watcher.take_root_refresh());
+        assert!(
+            watcher.drain(16).overflowed,
+            "reconcile events missed while paused"
+        );
+        // The other watcher remains active before the root refresh. Nothing
+        // opened that watch again since compact preparation ran.
+        let other_event = other.join("rollout-other.jsonl");
+        fs::write(&other_event, b"unrelated update").unwrap();
+        wait_for_rollout(&watcher, &other_event).await;
+
+        assert_eq!(
+            watcher
+                .update_sessions_roots(roots.clone())
+                .unwrap()
+                .watched_roots,
+            2
+        );
+        let new_event = compact.join("sessions/rollout-after-move.jsonl");
+        fs::write(&new_event, b"post-move update").unwrap();
+        wait_for_rollout(&watcher, &new_event).await;
+
+        // Restart while the moved topology is durable. A new watcher derives
+        // its roots from the original logical location without an old wake.
+        watcher.close();
+        let restarted = CodexWorkerEventWatcher::new(16);
+        assert_eq!(
+            restarted
+                .update_sessions_roots(roots)
+                .unwrap()
+                .watched_roots,
+            2
+        );
+        let restart_event = compact.join("sessions/rollout-after-restart.jsonl");
+        fs::write(&restart_event, b"post-restart update").unwrap();
+        wait_for_rollout(&restarted, &restart_event).await;
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_rollout(watcher: &CodexWorkerEventWatcher, expected: &std::path::Path) {
+        let expected = expected.canonicalize().unwrap();
+        let wake = watcher.event_wake();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if watcher
+                    .drain(16)
+                    .paths
+                    .iter()
+                    .any(|path| path.canonicalize().is_ok_and(|path| path == expected))
+                {
+                    break;
+                }
+                assert!(wake.notified().await);
+            }
+        })
+        .await
+        .unwrap();
     }
 }

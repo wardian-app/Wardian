@@ -7,10 +7,11 @@ use super::codex_lifecycle::{
     LifecyclePublication, LifecycleReadBudget, LifecycleSourceIdentity, LifecycleStage,
     ValidatedCodexSource, CODEX_LIFECYCLE_BYTES_PER_PASS,
 };
+use super::codex_observation;
 use super::worker_events::{CodexWorkerEventWatcher, WorkerEventBatch};
 use super::{known_session_ids, resolve_shared_codex_home, AgentDescriptor, CodexRolloutMeta};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{File, ReadDir};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,6 +109,7 @@ struct Stamp {
 
 impl Stamp {
     fn read(path: &Path) -> Option<Self> {
+        let _reader = codex_observation::read(path)?;
         let file = File::open(path).ok()?;
         let meta = file.metadata().ok()?;
         let native = native_file_identity(&file).ok()?;
@@ -130,7 +132,7 @@ struct Header {
 
 struct Directory {
     root: PathBuf,
-    entries: ReadDir,
+    entries: codex_observation::Directory,
 }
 
 #[derive(Clone)]
@@ -155,6 +157,7 @@ struct WorkerRuntime {
     observer: LifecycleObserver,
     roots: Vec<Root>,
     root_keys: Vec<String>,
+    next_watch_retry: Option<Instant>,
     directories: VecDeque<Directory>,
     visited_directories: HashSet<PathBuf>,
     headers: HashMap<PathBuf, Header>,
@@ -177,6 +180,7 @@ impl WorkerRuntime {
             observer: LifecycleObserver::new(),
             roots: Vec::new(),
             root_keys: Vec::new(),
+            next_watch_retry: None,
             directories: VecDeque::new(),
             visited_directories: HashSet::new(),
             headers: HashMap::new(),
@@ -198,7 +202,7 @@ impl WorkerRuntime {
         descriptors: &[AgentDescriptor],
         epochs: &HashMap<String, RuntimeEpoch>,
     ) {
-        let roots = current_roots(descriptors, epochs);
+        let roots = current_roots(descriptors, epochs, &self.roots);
         for root in &roots {
             let key = bootstrap_key(root);
             if self.bootstrap_seen.insert(key) {
@@ -216,31 +220,45 @@ impl WorkerRuntime {
                 )
             })
             .collect();
-        if keys == self.root_keys {
+        let changed = keys != self.root_keys;
+        let refresh = self.watcher.take_root_refresh();
+        let retry = self.next_watch_retry.is_some_and(|at| Instant::now() >= at);
+        if !changed && !refresh && !retry {
             return;
         }
-        self.roots = roots;
-        self.root_keys = keys;
-        self.headers
-            .retain(|path, _| canonical_root(path, &self.roots).is_some());
-        self.header_queue
-            .retain(|path| self.headers.contains_key(path));
-        self.observer
-            .retain_canonical_paths(&self.headers.keys().cloned().collect::<Vec<_>>());
-        self.activity_baselines
-            .retain(|path, _| self.headers.contains_key(path));
-        // Capture unread bytes already present at owner entry. Reusing only
-        // the parser's last observed length would misclassify old growth.
-        for binding in self.bindings() {
-            let _ = self.activity_source(&binding);
+        if changed {
+            self.roots = roots;
+            self.root_keys = keys;
+            self.headers
+                .retain(|path, _| canonical_root(path, &self.roots).is_some());
+            self.header_queue
+                .retain(|path| self.headers.contains_key(path));
+            self.observer
+                .retain_canonical_paths(&self.headers.keys().cloned().collect::<Vec<_>>());
+            self.activity_baselines
+                .retain(|path, _| self.headers.contains_key(path));
+            // Capture unread bytes already present at owner entry. Reusing only
+            // the parser's last observed length would misclassify old growth.
+            for binding in self.bindings() {
+                let _ = self.activity_source(&binding);
+            }
         }
-        let _ = self.watcher.update_sessions_roots(
+        let update = self.watcher.update_sessions_roots(
             self.roots
                 .iter()
                 .map(|root| root.canonical.clone())
                 .collect(),
         );
-        self.restart_discovery();
+        self.next_watch_retry = match update {
+            Ok(update) if update.failed_roots.is_empty() => None,
+            Ok(_) | Err(super::worker_events::WatcherUpdateError::Busy) => {
+                Some(Instant::now() + RECOVERY_INTERVAL)
+            }
+            Err(super::worker_events::WatcherUpdateError::Closed) => None,
+        };
+        if changed || refresh {
+            self.restart_discovery();
+        }
     }
 
     fn restart_discovery(&mut self) {
@@ -258,6 +276,7 @@ impl WorkerRuntime {
     }
 
     fn activity_source(&mut self, binding: &Binding) -> Option<ValidatedCodexSource> {
+        let _reader = codex_observation::read(&binding.meta.path)?;
         let epoch = format!(
             "{}|{:?}",
             bootstrap_key(&binding.root),
@@ -290,14 +309,14 @@ impl WorkerRuntime {
         {
             return;
         }
-        if let Ok(entries) = std::fs::read_dir(&path) {
+        if let Ok(entries) = codex_observation::open_directory(&path) {
             self.visited_directories.insert(path);
             self.directories.push_back(Directory { root, entries });
         }
     }
 
     fn queue_header(&mut self, path: PathBuf) {
-        let Ok(path) = std::fs::canonicalize(path) else {
+        let Ok(path) = codex_observation::canonicalize(&path) else {
             return;
         };
         if canonical_root(&path, &self.roots).is_none()
@@ -369,7 +388,7 @@ impl WorkerRuntime {
                     self.directories.push_back(directory);
                     continue;
                 };
-                if let Ok(path) = std::fs::canonicalize(entry.path()) {
+                if let Ok(path) = codex_observation::canonicalize(&entry.path()) {
                     if path.starts_with(&directory.root) {
                         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                             self.add_directory(directory.root.clone(), path);
@@ -528,9 +547,10 @@ impl WorkerRuntime {
             .published_bindings
             .iter()
             .filter(|(_, previous)| {
-                !bindings
-                    .iter()
-                    .any(|current| same_binding(current, previous))
+                !codex_observation::is_paused(&previous.meta.path)
+                    && !bindings
+                        .iter()
+                        .any(|current| same_binding(current, previous))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -559,6 +579,11 @@ impl WorkerRuntime {
             }
         }
         if let Some((pending, identity)) = self.pending.take() {
+            if codex_observation::is_paused(&pending.meta.path) {
+                self.pending = Some((pending, identity));
+                report.deferred = true;
+                return report;
+            }
             if !bindings
                 .iter()
                 .any(|binding| same_binding(binding, &pending))
@@ -616,10 +641,14 @@ impl WorkerRuntime {
             let mut budget = LifecycleReadBudget::new(
                 (CODEX_LIFECYCLE_BYTES_PER_PASS - report.bytes).min(LIFECYCLE_BYTES_PER_SOURCE),
             );
-            let Ok(stage) =
+            let observation = {
+                let Some(_reader) = codex_observation::read(&binding.meta.path) else {
+                    continue;
+                };
                 self.observer
                     .observe(&source, &mut budget, CurrentNativePresence::Unobserved)
-            else {
+            };
+            let Ok(stage) = observation else {
                 report.deferred = true;
                 break;
             };
@@ -674,10 +703,15 @@ impl WorkerRuntime {
 
     fn bootstrap(&mut self, report: &mut PassReport, state: &super::AppState, gates: &OwnerGates) {
         if !self.bootstrap_roots.is_empty() {
+            let Some(revision) = codex_observation::settled_revision() else {
+                report.deferred = true;
+                return;
+            };
             // The frozen core API returns a complete snapshot. Take it only
             // once per actual runtime/root generation, never on the 5s tick.
             match temporary_workers::telemetry_records() {
                 Ok(rows) => {
+                    let queued = self.bootstrap_queue.len();
                     let by_id: HashMap<_, _> = rows
                         .iter()
                         .map(|row| (row.worker_id.as_str(), row))
@@ -696,13 +730,24 @@ impl WorkerRuntime {
                                 .push_back((row.clone(), owners[0].clone()));
                         }
                     }
-                    self.bootstrap_roots.clear();
+                    if codex_observation::settled_revision() == Some(revision) {
+                        self.bootstrap_roots.clear();
+                    } else {
+                        // A denied read during this scan was not negative
+                        // evidence. Retry the whole enrollment snapshot.
+                        self.bootstrap_queue.truncate(queued);
+                        report.deferred = true;
+                    }
                 }
                 Err(_) => report.deferred = true,
             }
         }
         let count = self.bootstrap_queue.len().min(DIRECTORY_ENTRIES_PER_PASS);
         for _ in 0..count {
+            let Some(revision) = codex_observation::settled_revision() else {
+                report.deferred = true;
+                break;
+            };
             let Some((previous, root)) = self.bootstrap_queue.pop_front() else {
                 break;
             };
@@ -730,8 +775,8 @@ impl WorkerRuntime {
             }
             match deactivate_in_current_owner(&previous, &root, state, gates) {
                 Ok(Some(next)) => report.changed |= semantic_changed(Some(&previous), &next),
-                Ok(None) => {}
-                Err(()) => {
+                Ok(None) if codex_observation::settled_revision() == Some(revision) => {}
+                Ok(None) | Err(()) => {
                     self.bootstrap_queue.push_back((previous, root));
                     report.deferred = true;
                 }
@@ -826,7 +871,12 @@ fn same_binding(a: &Binding, b: &Binding) -> bool {
         && a.stamp.size >= b.stamp.size
         && bootstrap_key(&a.root) == bootstrap_key(&b.root)
         && a.root.owner.sessions == b.root.owner.sessions
-        && root_is_current(&b.root)
+        // This comparison retains existing state. Publication still requires
+        // positive root validation. A busy lookup cannot revoke a binding.
+        && match codex_observation::canonicalize(&b.root.logical) {
+            Ok(path) => path == b.root.canonical,
+            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+        }
 }
 
 fn publication_identity(publication: &LifecyclePublication) -> &LifecycleSourceIdentity {
@@ -838,7 +888,7 @@ fn publication_identity(publication: &LifecyclePublication) -> &LifecycleSourceI
 }
 
 fn root_is_current(root: &Root) -> bool {
-    std::fs::canonicalize(&root.logical).is_ok_and(|path| path == root.canonical)
+    codex_observation::canonicalize(&root.logical).is_ok_and(|path| path == root.canonical)
 }
 
 fn canonical_root(path: &Path, roots: &[Root]) -> Option<PathBuf> {
@@ -855,6 +905,7 @@ fn canonical_root(path: &Path, roots: &[Root]) -> Option<PathBuf> {
 fn current_roots(
     descriptors: &[AgentDescriptor],
     epochs: &HashMap<String, RuntimeEpoch>,
+    previous: &[Root],
 ) -> Vec<Root> {
     let mut owners = Vec::new();
     for agent in descriptors
@@ -926,7 +977,16 @@ fn current_roots(
         });
         let mut seen = HashSet::new();
         for logical in private.into_iter().chain(shared.clone()) {
-            if let Ok(canonical) = std::fs::canonicalize(&logical) {
+            let canonical = match codex_observation::canonicalize(&logical) {
+                Ok(path) => Some(path),
+                // A preparation pause is not evidence that its root vanished.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => previous
+                    .iter()
+                    .find(|root| root.logical == logical)
+                    .map(|root| root.canonical.clone()),
+                Err(_) => None,
+            };
+            if let Some(canonical) = canonical {
                 if seen.insert(canonical.clone()) && roots.len() < MAX_SOURCES {
                     roots.push(Root {
                         logical,
@@ -945,6 +1005,9 @@ fn advance_header(path: &Path, header: &mut Header, allowance: u64) -> u64 {
     if allowance == 0 || header.complete {
         return 0;
     }
+    let Some(_reader) = codex_observation::read(path) else {
+        return 0;
+    };
     let Ok(mut file) = File::open(path) else {
         return 0;
     };
@@ -1249,7 +1312,7 @@ fn record_owner_matches(row: &TemporaryWorkerRecord, root: &Root) -> bool {
         && row
             .source_path
             .as_deref()
-            .and_then(|path| std::fs::canonicalize(path).ok())
+            .and_then(|path| codex_observation::canonicalize(Path::new(path)).ok())
             .is_some_and(|path| path.starts_with(&root.canonical))
 }
 
@@ -2050,6 +2113,28 @@ mod tests {
         owner.owner.epoch.generation = None;
         owner.owner.sessions.insert("another-history".into());
         assert_eq!(previous_key, bootstrap_key(&owner));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preparation_defers_root_validation_without_retiring_an_unrelated_binding() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = binding(
+            &rollout(directory.path(), "child", "root", "", 0),
+            root(directory.path()),
+        );
+        let lookup = codex_observation::hold_lookup_for_test();
+        assert!(!codex_observation::is_paused(&child.meta.path));
+        assert!(
+            !root_is_current(&child.root),
+            "cannot publish while the lookup is deferred"
+        );
+        assert!(
+            same_binding(&child, &child),
+            "existing binding must survive a deferred lookup"
+        );
+        drop(lookup);
+        assert!(root_is_current(&child.root));
     }
 
     #[test]

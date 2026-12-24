@@ -61,11 +61,15 @@ impl ModelTracker {
                     .filter(|model| valid_id(model))
                     .map(|model| (start, ModelSource::LastTurn, model));
             }
-            "codex" | "pi" | "claude" | "gemini"
-                if path.is_none_or(|path| self.advance(path, provider, id, start).is_err()) =>
-            {
-                self.cursor = None;
-                self.latest = None;
+            "codex" | "pi" | "claude" | "gemini" => {
+                match path.map(|path| self.advance(path, provider, id, start)) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Some(Err(_)) | None => {
+                        self.cursor = None;
+                        self.latest = None;
+                    }
+                }
             }
             _ => {}
         }
@@ -81,6 +85,8 @@ impl ModelTracker {
         start: i64,
     ) -> std::io::Result<()> {
         const BUDGET: u64 = super::log_read::LOG_PARSE_TAIL_BYTES;
+        let _reader = crate::state::telemetry_ingest::codex_observation::read(path)
+            .ok_or(std::io::ErrorKind::WouldBlock)?;
         let mut file = File::open(path)?;
         let identity = native_file_identity(&file)?;
         let metadata = file.metadata()?;

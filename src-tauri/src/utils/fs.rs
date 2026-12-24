@@ -730,12 +730,16 @@ pub(crate) fn ensure_codex_home_projection_with_context(
 ) -> Result<(), String> {
     let wardian_home = get_wardian_home().ok_or("Could not find Wardian home")?;
     let projected_home = super::codex_home::resolve_managed_home(&wardian_home, agent_id)?;
-    sync_codex_agent_home_with_context(
+    sync_codex_agent_home_from_source(
         &context.upstream().path,
         &projected_home,
         &habitat_root.join(".agents").join("skills"),
-        context,
-    )?;
+        context.upstream().explicit,
+        Some(context),
+        None,
+        Some(&habitat_root.join(".codex")),
+    )
+    .map_err(CodexProjectionError::context_message)?;
     if context.effective_policy().trust_workspaces {
         trust_codex_workspace_in_home(&projected_home, workspace_root)?;
     }
@@ -758,8 +762,9 @@ pub(crate) fn sync_codex_agent_home_with_context(
         context.upstream().explicit,
         Some(context),
         None,
+        None,
     )
-    .map_err(|_| "Codex bootstrap source projection failed".to_string())
+    .map_err(CodexProjectionError::context_message)
 }
 
 fn ensure_codex_home_projection_from_source(
@@ -780,7 +785,9 @@ fn ensure_codex_home_projection_from_source(
         upstream.explicit,
         None,
         profile,
-    )?;
+        Some(&habitat_root.join(".codex")),
+    )
+    .map_err(CodexProjectionError::message)?;
 
     if policy.trust_workspaces {
         trust_codex_workspace_in_home(&projected_home, workspace_root)?;
@@ -801,7 +808,36 @@ pub(crate) fn sync_codex_agent_home(
         false,
         None,
         None,
+        None,
     )
+    .map_err(CodexProjectionError::message)
+}
+
+#[derive(Debug)]
+enum CodexProjectionError {
+    Other(String),
+    Preparation(String),
+}
+
+impl From<String> for CodexProjectionError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl CodexProjectionError {
+    fn message(self) -> String {
+        match self {
+            Self::Other(message) | Self::Preparation(message) => message,
+        }
+    }
+
+    fn context_message(self) -> String {
+        match self {
+            Self::Preparation(message) => message,
+            Self::Other(_) => "Codex bootstrap source projection failed".into(),
+        }
+    }
 }
 
 fn sync_codex_agent_home_from_source(
@@ -811,7 +847,8 @@ fn sync_codex_agent_home_from_source(
     strict_projection: bool,
     context: Option<&super::codex_home::CodexLaunchContext>,
     profile: Option<super::codex_messaging::ProfileProjection<'_>>,
-) -> Result<(), String> {
+    logical_home: Option<&std::path::Path>,
+) -> Result<(), CodexProjectionError> {
     if let Some(context) = context {
         context.revalidate()?;
     }
@@ -824,8 +861,10 @@ fn sync_codex_agent_home_from_source(
     std::fs::create_dir_all(projected_home).map_err(|e| e.to_string())?;
     remove_legacy_codex_global_hardlinks(real_codex_home, projected_home)?;
 
-    if let Err(error) = ensure_codex_sessions_projection(real_codex_home, projected_home) {
-        if strict_projection {
+    if let Err(error) =
+        ensure_codex_sessions_projection(real_codex_home, projected_home, logical_home)
+    {
+        if strict_projection || matches!(error, CodexProjectionError::Preparation(_)) {
             return Err(error);
         }
         // A visibility projection is optional. A provider must still be able
@@ -834,7 +873,7 @@ fn sync_codex_agent_home_from_source(
         log_debug(&format!(
             "[Wardian] Codex session projection unavailable for {}: {}",
             projected_home.display(),
-            error
+            error.message()
         ));
         for name in ["sessions", "archived_sessions"] {
             let local_sessions = projected_home.join(name);
@@ -846,7 +885,7 @@ fn sync_codex_agent_home_from_source(
 
     if let Err(error) = sync_codex_home_indexes_from(real_codex_home, projected_home) {
         if strict_projection {
-            return Err(error);
+            return Err(error.into());
         }
         log_debug(&format!(
             "[Wardian] Codex central index sync unavailable for {}: {}",
@@ -864,7 +903,7 @@ fn sync_codex_agent_home_from_source(
             match std::fs::remove_file(&target) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string().into()),
             }
             if let Some(bytes) = context.source_contents(shared_name) {
                 use std::io::Write;
@@ -888,7 +927,7 @@ fn sync_codex_agent_home_from_source(
     if let Some(context) = context {
         let contents =
             std::str::from_utf8(context.source_contents("config.toml").unwrap_or_default())
-                .map_err(|_| "Codex launch config is not readable")?;
+                .map_err(|_| "Codex launch config is not readable".to_owned())?;
         reconcile_codex_config_contents(
             contents,
             &projected_home.join("config.toml"),
@@ -1027,10 +1066,12 @@ pub(crate) fn validate_codex_upstream_projection(
 fn ensure_codex_sessions_projection(
     real_codex_home: &std::path::Path,
     projected_home: &std::path::Path,
-) -> Result<(), String> {
+    logical_home: Option<&std::path::Path>,
+) -> Result<(), CodexProjectionError> {
     ensure_codex_sessions_projection_with_linker(
         real_codex_home,
         projected_home,
+        logical_home,
         create_directory_link,
     )
 }
@@ -1038,13 +1079,20 @@ fn ensure_codex_sessions_projection(
 fn ensure_codex_sessions_projection_with_linker<F>(
     real_codex_home: &std::path::Path,
     projected_home: &std::path::Path,
+    logical_home: Option<&std::path::Path>,
     linker: F,
-) -> Result<(), String>
+) -> Result<(), CodexProjectionError>
 where
     F: Fn(&std::path::Path, &std::path::Path) -> Result<(), String>,
 {
     for name in ["sessions", "archived_sessions"] {
-        ensure_codex_session_root_projection(real_codex_home, projected_home, name, &linker)?;
+        ensure_codex_session_root_projection(
+            real_codex_home,
+            projected_home,
+            logical_home,
+            name,
+            &linker,
+        )?;
     }
     Ok(())
 }
@@ -1054,12 +1102,15 @@ where
 fn ensure_codex_session_root_projection<F>(
     real_codex_home: &std::path::Path,
     projected_home: &std::path::Path,
+    logical_home: Option<&std::path::Path>,
     name: &str,
     linker: &F,
-) -> Result<(), String>
+) -> Result<(), CodexProjectionError>
 where
     F: Fn(&std::path::Path, &std::path::Path) -> Result<(), String>,
 {
+    use crate::state::telemetry_ingest::codex_observation;
+
     let central_sessions = real_codex_home.join(name);
     std::fs::create_dir_all(&central_sessions).map_err(|error| {
         format!(
@@ -1074,22 +1125,46 @@ where
     }
 
     let migration_backup = projected_home.join(format!(".{name}.wardian-migration"));
-    if !projected_sessions.exists() && projected_sessions.symlink_metadata().is_err() {
-        if migration_backup.exists() || migration_backup.symlink_metadata().is_ok() {
-            std::fs::rename(&migration_backup, &projected_sessions).map_err(|error| {
-                format!(
-                    "could not recover local sessions from {}: {error}",
-                    migration_backup.display()
-                )
-            })?;
-        } else {
-            std::fs::create_dir_all(&projected_sessions).map_err(|error| {
-                format!(
-                    "could not create local sessions directory {}: {error}",
-                    projected_sessions.display()
-                )
-            })?;
+    let backup_exists = match migration_backup.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && !is_directory_link(&metadata) => true,
+        Ok(_) => {
+            return Err(CodexProjectionError::Preparation(
+                "Codex session migration backup is not a plain directory. Inspect it before retrying startup.".into(),
+            ));
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(session_move_error(
+                "inspect the local session backup",
+                error,
+            ))
+        }
+    };
+    let missing = match projected_sessions.symlink_metadata() {
+        Ok(metadata) if is_directory_link(&metadata) => {
+            return Err(format!(
+                "{} is an existing directory link to an unexpected target",
+                projected_sessions.display()
+            )
+            .into());
+        }
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(session_move_error("inspect the local sessions", error)),
+    };
+    if missing && !backup_exists {
+        // Fresh homes have no local data to stage.
+        return linker(&central_sessions, &projected_sessions).map_err(Into::into);
+    }
+
+    let logical_sessions = logical_home.map(|home| home.join(name));
+    let mut affected = vec![projected_sessions.as_path(), migration_backup.as_path()];
+    affected.extend(logical_sessions.as_deref());
+    let _observation =
+        codex_observation::pause(&affected).map_err(CodexProjectionError::Preparation)?;
+    if missing {
+        codex_observation::rename(&migration_backup, &projected_sessions)
+            .map_err(|error| session_move_error("recover the local sessions", error))?;
     }
 
     let projected_metadata = projected_sessions.symlink_metadata().map_err(|error| {
@@ -1102,29 +1177,26 @@ where
         return Err(format!(
             "{} is an existing directory link to an unexpected target",
             projected_sessions.display()
-        ));
+        )
+        .into());
     }
     if !projected_metadata.is_dir() {
-        return Err(format!(
-            "{} is not a directory",
-            projected_sessions.display()
-        ));
+        return Err(format!("{} is not a directory", projected_sessions.display()).into());
     }
     if migration_backup.exists() || migration_backup.symlink_metadata().is_ok() {
-        return Err(format!(
-            "stale migration backup already exists at {}",
-            migration_backup.display()
+        return Err(CodexProjectionError::Preparation(
+            "Codex has both a local session directory and a migration backup. Both were retained. Inspect them before retrying startup.".into(),
         ));
     }
 
-    // Copy first and retain the local tree until the link succeeds. This
-    // makes a failed junction attempt degrade to the original local-only
-    // behavior without stranding an established habitat's sessions.
-    copy_codex_session_tree(&projected_sessions, &central_sessions)?;
-    std::fs::rename(&projected_sessions, &migration_backup)
-        .map_err(|error| format!("could not stage local sessions for projection: {error}"))?;
+    // Stage before copying. A blocked directory move leaves all local data
+    // in place and publishes no copies from this namespace.
+    codex_observation::rename(&projected_sessions, &migration_backup)
+        .map_err(|error| session_move_error("stage the local sessions", error))?;
 
-    match linker(&central_sessions, &projected_sessions) {
+    let projection = copy_codex_session_tree(&migration_backup, &central_sessions)
+        .and_then(|()| linker(&central_sessions, &projected_sessions));
+    match projection {
         Ok(()) => {
             if let Err(error) = std::fs::remove_dir_all(&migration_backup) {
                 log_debug(&format!(
@@ -1135,16 +1207,37 @@ where
             }
             Ok(())
         }
-        Err(link_error) => {
-            let _ = remove_directory_link(&projected_sessions);
-            if let Err(restore_error) = std::fs::rename(&migration_backup, &projected_sessions) {
-                return Err(format!(
-                    "directory link failed ({link_error}); local session restore failed ({restore_error})"
+        Err(error) => {
+            if projected_link_matches_target(&projected_sessions, &central_sessions) {
+                let _ = remove_directory_link(&projected_sessions);
+            }
+            if let Err(restore_error) =
+                codex_observation::rename(&migration_backup, &projected_sessions)
+            {
+                return Err(session_move_error(
+                    "restore the local session backup",
+                    restore_error,
                 ));
             }
-            Err(format!("directory link failed: {link_error}"))
+            if cfg!(windows) {
+                log_debug(&format!(
+                    "[Wardian] Codex session projection failed: {error}"
+                ));
+                Err(CodexProjectionError::Preparation(
+                    "Codex could not complete the session projection. Local sessions were restored. Resolve the projection error before retrying startup.".into(),
+                ))
+            } else {
+                Err(error.into())
+            }
         }
     }
+}
+
+fn session_move_error(operation: &str, error: std::io::Error) -> CodexProjectionError {
+    let message = super::codex_home::preparation_move_blocked(&error)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Could not {operation} during Codex preparation. Retained local session data. {error}"));
+    CodexProjectionError::Preparation(message)
 }
 
 pub(crate) fn is_directory_link(metadata: &std::fs::Metadata) -> bool {
@@ -1216,16 +1309,6 @@ pub(crate) fn copy_codex_session_tree(
             ));
         }
 
-        if target_path.exists() || target_path.symlink_metadata().is_ok() {
-            if same_file_contents(&source_path, &target_path) {
-                continue;
-            }
-            return Err(format!(
-                "session rollout name conflict at {}",
-                target_path.display()
-            ));
-        }
-
         copy_codex_session_file(&source_path, &target_path)?;
     }
     Ok(())
@@ -1235,25 +1318,49 @@ pub(crate) fn copy_codex_session_file(
     source: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<(), String> {
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("session");
-    let temporary_path = target.with_file_name(format!(
-        ".{file_name}.wardian-copy-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    if let Err(error) = std::fs::copy(source, &temporary_path)
-        .and_then(|_| std::fs::rename(&temporary_path, target))
-    {
-        let _ = std::fs::remove_file(&temporary_path);
-        return Err(format!(
-            "could not migrate {} to {}: {error}",
-            source.display(),
-            target.display()
-        ));
+    let parent = target.parent().ok_or("Session rollout has no parent")?;
+    #[cfg(windows)]
+    let parent = parent.canonicalize().map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let destination = parent.join(
+        target
+            .file_name()
+            .ok_or("Session rollout has no filename")?,
+    );
+    #[cfg(not(windows))]
+    let destination = target;
+    let existing = || {
+        let matches = std::fs::symlink_metadata(target).is_ok_and(|metadata| {
+            metadata.is_file()
+                && !is_directory_link(&metadata)
+                && same_file_contents(source, target)
+        });
+        matches
+            .then_some(())
+            .ok_or_else(|| format!("session rollout name conflict at {}", target.display()))
+    };
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => return existing(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
-    Ok(())
+    let temporary = tempfile::Builder::new()
+        .prefix(".wardian-rollout-")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?
+        .into_temp_path();
+    std::fs::copy(source, &temporary).map_err(|error| error.to_string())?;
+    // A concurrent projection may have published this rollout since the
+    // existence check. Its bytes win; identical copies can share the result.
+    match temporary.persist_noclobber(destination) {
+        Ok(()) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => existing(),
+        Err(error) => Err(format!(
+            "could not publish session rollout {}: {}",
+            target.display(),
+            error.error
+        )),
+    }
 }
 
 /// Copy complete JSONL records from an agent-local Codex home into the real
@@ -2789,14 +2896,18 @@ mod tests {
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 std::fs::write(&target, "different central archive").unwrap();
             }
-            let result =
-                ensure_codex_sessions_projection_with_linker(&central, &agent, |target, link| {
+            let result = ensure_codex_sessions_projection_with_linker(
+                &central,
+                &agent,
+                None,
+                |target, link| {
                     if link.ends_with("archived_sessions") {
                         Err("archive link denied".into())
                     } else {
                         crate::utils::fs::create_directory_link(target, link)
                     }
-                });
+                },
+            );
             assert!(result.is_err());
             assert_eq!(std::fs::read_to_string(&local).unwrap(), "original archive");
             assert_eq!(
@@ -2834,7 +2945,7 @@ mod tests {
         std::fs::create_dir_all(rollout.parent().expect("rollout parent")).expect("create local");
         std::fs::write(&rollout, "session").expect("write local rollout");
 
-        ensure_codex_sessions_projection(&real_home, &projected_home)
+        ensure_codex_sessions_projection(&real_home, &projected_home, None)
             .expect("create sessions projection");
 
         let central_rollout = real_home
@@ -2852,7 +2963,7 @@ mod tests {
             &real_home.join("sessions")
         ));
 
-        ensure_codex_sessions_projection(&real_home, &projected_home)
+        ensure_codex_sessions_projection(&real_home, &projected_home, None)
             .expect("repeat sessions projection");
         assert_eq!(
             std::fs::read_dir(
@@ -2871,6 +2982,99 @@ mod tests {
     }
 
     #[test]
+    fn codex_projection_concurrent_rollout_publish_preserves_a_divergent_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first.jsonl");
+        let second = temp.path().join("second.jsonl");
+        let published = temp.path().join("published.jsonl");
+        std::fs::write(&first, b"first rollout").unwrap();
+        std::fs::write(&second, b"second rollout").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (first_result, second_result) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                super::copy_codex_session_file(&first, &published)
+            });
+            start.wait();
+            let second = super::copy_codex_session_file(&second, &published);
+            (worker.join().unwrap(), second)
+        });
+        let (winner, loser, error) = match (first_result, second_result) {
+            (Ok(()), Err(error)) => (&first, &second, error),
+            (Err(error), Ok(())) => (&second, &first, error),
+            outcomes => panic!("expected one successful publisher: {outcomes:?}"),
+        };
+        assert!(error.contains("rollout name conflict"), "{error}");
+        assert_eq!(
+            std::fs::read(&published).unwrap(),
+            std::fs::read(winner).unwrap()
+        );
+        assert_ne!(
+            std::fs::read(&published).unwrap(),
+            std::fs::read(loser).unwrap()
+        );
+        super::copy_codex_session_file(winner, &published).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preparation_propagates_locked_local_rollout_until_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::um::winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let temp = tempfile::tempdir().unwrap();
+        let upstream = temp.path().join("native");
+        let agent = temp.path().join(".codex");
+        let skills = temp.path().join("skills");
+        let relative = "sessions/2026/12/24/rollout-locked.jsonl";
+        let rollout = agent.join(relative);
+        let archive = agent.join("archived_sessions/rollout-archive.jsonl");
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&rollout, b"local session bytes").unwrap();
+        std::fs::write(&archive, b"local archive bytes").unwrap();
+        // An unmanaged descendant reader with all share flags can still
+        // prevent Windows from moving the enclosing directory.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&rollout)
+            .unwrap();
+        let error = sync_codex_agent_home(&upstream, &agent, &skills).unwrap_err();
+        assert!(
+            error.contains("Close apps or terminals") && error.contains("retry startup"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&rollout).unwrap(), b"local session bytes");
+        assert_eq!(std::fs::read(&archive).unwrap(), b"local archive bytes");
+        assert!(!upstream.join(relative).exists());
+        assert!(!agent.join(".sessions.wardian-migration").exists());
+        assert!(!agent.join("config.toml").exists());
+
+        let fresh = temp.path().join("fresh");
+        sync_codex_agent_home(&upstream, &fresh, &skills).unwrap();
+        assert!(projected_link_matches_target(
+            &fresh.join("sessions"),
+            &upstream.join("sessions")
+        ));
+
+        drop(reader);
+        sync_codex_agent_home(&upstream, &agent, &skills).unwrap();
+        for name in ["sessions", "archived_sessions"] {
+            assert!(projected_link_matches_target(
+                &agent.join(name),
+                &upstream.join(name)
+            ));
+        }
+        assert_eq!(std::fs::read(rollout).unwrap(), b"local session bytes");
+        assert_eq!(std::fs::read(archive).unwrap(), b"local archive bytes");
+        assert_eq!(
+            std::fs::read(upstream.join(relative)).unwrap(),
+            b"local session bytes"
+        );
+    }
+
+    #[test]
     fn codex_sessions_projection_restores_local_tree_when_link_creation_fails() {
         let root = unique_temp_dir("codex-sessions-projection-failure");
         let real_home = root.join("real-codex-home");
@@ -2883,6 +3087,7 @@ mod tests {
         let result = ensure_codex_sessions_projection_with_linker(
             &real_home,
             &projected_home,
+            None,
             |_target, _link| Err("link denied".to_string()),
         );
 

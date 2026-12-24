@@ -28,6 +28,8 @@ pub(super) fn gemini_file_matches_session(path: &std::path::Path, id: &str) -> b
 }
 
 fn read_log_bounded(path: &std::path::Path) -> std::io::Result<String> {
+    let _reader = crate::state::telemetry_ingest::codex_observation::read(path)
+        .ok_or(std::io::ErrorKind::WouldBlock)?;
     read_open_log_bounded(std::fs::File::open(path)?)
 }
 
@@ -73,6 +75,8 @@ fn read_open_log_bounded(mut file: std::fs::File) -> std::io::Result<String> {
 
 pub(super) fn read_log_suffix(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
+    let _reader = crate::state::telemetry_ingest::codex_observation::read(path)
+        .ok_or(std::io::ErrorKind::WouldBlock)?;
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let start = len.saturating_sub(max_bytes);
