@@ -5,33 +5,87 @@ use crate::conversation_lease::{
     pin_registered_dispatch_lease, release_registered_dispatch_lease, ConversationLease,
     ConversationLeaseOwner,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+
+mod coupled;
+pub use coupled::{
+    cancel_coupled_prepared, lookup_coupled_dispatch, record_coupled_closure,
+    record_coupled_effect, release_coupled_dispatch, CapacityBinding, CoupledClosure,
+    CoupledDispatch, CoupledDispatchIdentity, CoupledDispatchRecord, DispatchEffect,
+    DispatchEffectEvidence, RegisteredInvocation,
+};
+
+const CREATE_ATTEMPTS: &str = "CREATE TABLE registered_dispatch_attempts (
+    id TEXT PRIMARY KEY NOT NULL,
+    interaction_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    resume_session TEXT NOT NULL,
+    node_id TEXT,
+    lease_kind TEXT NOT NULL,
+    lease_owner TEXT NOT NULL,
+    lease_acquisition TEXT,
+    mode TEXT NOT NULL CHECK (mode IN ('standalone', 'coupled')),
+    effect TEXT NOT NULL CHECK (effect IN ('prepared', 'possible', 'fenced')),
+    closure TEXT CHECK (closure IN ('no_resource', 'no_child', 'process_closed')),
+    released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
+    owner_incarnation BLOB,
+    lifecycle_revision INTEGER,
+    capacity_key TEXT,
+    capacity_ordinal INTEGER CHECK (capacity_ordinal > 0),
+    effect_evidence TEXT CHECK (effect_evidence IN ('no_effect', 'accepted')),
+    UNIQUE (lease_kind, lease_owner, lease_acquisition),
+    UNIQUE (capacity_key, capacity_ordinal),
+    CHECK (
+        (mode = 'standalone' AND lease_acquisition IS NOT NULL
+         AND capacity_key IS NULL AND capacity_ordinal IS NULL AND effect_evidence IS NULL
+         AND (closure IS NULL OR closure IN ('no_child', 'process_closed')))
+        OR
+        (mode = 'coupled' AND capacity_key IS NOT NULL AND length(capacity_key) > 0
+         AND owner_incarnation IS NOT NULL AND length(owner_incarnation) = 16
+         AND (capacity_ordinal IS NULL OR lease_acquisition IS NOT NULL)
+         AND (effect != 'possible' OR capacity_ordinal IS NOT NULL)
+         AND (effect_evidence IS NULL OR effect = 'possible')
+         AND (released = 0 OR closure IS NOT NULL)
+         AND (closure IS NULL OR
+              (closure = 'no_resource' AND lease_acquisition IS NULL) OR
+              (closure IN ('no_child', 'process_closed') AND lease_acquisition IS NOT NULL)))
+    ),
+    CHECK (closure IS NULL OR effect = 'possible'
+           OR (mode = 'coupled' AND effect = 'fenced' AND closure IN ('no_resource', 'no_child')))
+);";
+
+// A coupled fence frees the invocation only after exact closure and accounting
+// in both journals. Closed attempts with uncertain or accepted effects retain it.
+const OWNS_INVOCATION: &str = "
+    (mode = 'standalone' AND effect != 'fenced')
+    OR (mode = 'coupled' AND NOT (
+        released = 1 AND (effect = 'fenced' OR effect_evidence IS 'no_effect')
+    ))";
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS registered_dispatch_attempts (
-            id TEXT PRIMARY KEY NOT NULL,
-            interaction_id TEXT NOT NULL,
-            agent_id TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            resume_session TEXT NOT NULL,
-            node_id TEXT,
-            lease_kind TEXT NOT NULL,
-            lease_owner TEXT NOT NULL,
-            lease_acquisition TEXT NOT NULL,
-            mode TEXT NOT NULL CHECK (mode = 'standalone'),
-            effect TEXT NOT NULL CHECK (effect IN ('prepared', 'possible', 'fenced')),
-            closure TEXT CHECK (closure IN ('no_child', 'process_closed')),
-            released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
-            UNIQUE (lease_kind, lease_owner, lease_acquisition),
-            CHECK (closure IS NULL OR effect = 'possible')
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_dispatch_invocation
-        ON registered_dispatch_attempts (lease_kind, lease_owner, agent_id)
-        WHERE effect != 'fenced';
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_dispatch_interaction
-        ON registered_dispatch_attempts (interaction_id, agent_id)
-        WHERE effect != 'fenced';
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let (exists, coupled): (bool, bool) = tx.query_row(
+        "SELECT COUNT(*) > 0, COUNT(*) FILTER (WHERE name = 'capacity_key') > 0
+         FROM pragma_table_info('registered_dispatch_attempts')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !exists {
+        tx.execute_batch(CREATE_ATTEMPTS)?;
+    } else if !coupled {
+        migrate_standalone_attempts(&tx)?;
+    }
+    tx.execute_batch(&format!(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_dispatch_invocation
+            ON registered_dispatch_attempts (lease_kind, lease_owner, agent_id)
+            WHERE {OWNS_INVOCATION};
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_dispatch_interaction
+            ON registered_dispatch_attempts (interaction_id, agent_id)
+            WHERE {OWNS_INVOCATION};"
+    ))?;
+    tx.execute_batch(
+        "
         CREATE TABLE IF NOT EXISTS registered_dispatch_pause_stops (
             agent_id TEXT NOT NULL,
             pause_revision INTEGER NOT NULL,
@@ -41,6 +95,11 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (agent_id, pause_revision, attempt_id)
         );",
     )?;
+    tx.commit()
+}
+
+fn migrate_standalone_attempts(conn: &Connection) -> rusqlite::Result<()> {
+    // The two ownership columns appeared after the standalone journal shipped.
     super::ensure_column(
         conn,
         "registered_dispatch_attempts",
@@ -52,6 +111,22 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         "registered_dispatch_attempts",
         "lifecycle_revision",
         "INTEGER",
+    )?;
+    conn.execute_batch(
+        "ALTER TABLE registered_dispatch_attempts RENAME TO registered_dispatch_standalone;",
+    )?;
+    conn.execute_batch(CREATE_ATTEMPTS)?;
+    conn.execute_batch(
+        "INSERT INTO registered_dispatch_attempts (
+            id, interaction_id, agent_id, provider, resume_session, node_id,
+            lease_kind, lease_owner, lease_acquisition, mode, effect, closure,
+            released, owner_incarnation, lifecycle_revision
+         )
+         SELECT id, interaction_id, agent_id, provider, resume_session, node_id,
+            lease_kind, lease_owner, lease_acquisition, mode, effect, closure,
+            released, owner_incarnation, lifecycle_revision
+         FROM registered_dispatch_standalone;
+         DROP TABLE registered_dispatch_standalone;",
     )
 }
 

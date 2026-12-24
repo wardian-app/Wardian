@@ -1,0 +1,313 @@
+use super::*;
+use crate::agent_lifecycle_intent::{record_agent_pause, PauseTarget};
+use crate::conversation_lease::{try_acquire_lease, ConversationLeaseAcquireOutcome};
+use std::sync::Barrier;
+
+const NOW: &str = "2026-06-01T00:05:00Z";
+
+fn fixture() -> (CoupledDispatchIdentity, ConversationLease, CapacityBinding) {
+    let invocation = RegisteredInvocation {
+        interaction_id: "fixture-interaction".into(),
+        agent_id: "fixture-agent".into(),
+        provider: "mock".into(),
+        resume_session: "fixture-session".into(),
+        node_id: Some("fixture-node".into()),
+        lease_kind: "automation_run".into(),
+        lease_owner: "fixture-workflow/fixture-run".into(),
+    };
+    let lease = ConversationLease {
+        agent_id: invocation.agent_id.clone(),
+        provider: invocation.provider.clone(),
+        resume_session: invocation.resume_session.clone(),
+        owner_kind: invocation.lease_kind.clone(),
+        owner_id: invocation.lease_owner.clone(),
+        acquisition_id: "fixture-acquisition".into(),
+        owner_node_id: invocation.node_id.clone(),
+        mode: "background_resume".into(),
+        started_at: NOW.into(),
+        heartbeat_at: NOW.into(),
+        expires_at: "2026-06-01T00:06:00Z".into(),
+    };
+    let capacity = CapacityBinding {
+        key: "fixture-capacity".into(),
+        reservation_attempt: 7,
+        dispatch_attempt_id: "fixture-attempt".into(),
+    };
+    let identity = CoupledDispatchIdentity {
+        attempt_id: capacity.dispatch_attempt_id.clone(),
+        invocation,
+        capacity_key: capacity.key.clone(),
+        owner_incarnation: [2; 16],
+        lifecycle_revision: Some(1),
+    };
+    (identity, lease, capacity)
+}
+
+fn connect(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    conn
+}
+
+fn init(conn: &Connection, identity: &CoupledDispatchIdentity) {
+    crate::agent_lifecycle_intent::migrate(conn).unwrap();
+    super::super::migrate(conn).unwrap();
+    conn.execute(
+        "INSERT INTO agent_lifecycle_intents (agent_id, revision, intent) VALUES (?1, 1, 'active')",
+        [&identity.invocation.agent_id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn migrates_standalone_rows_without_losing_pending_pause_stop() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE registered_dispatch_attempts (
+            id TEXT PRIMARY KEY NOT NULL, interaction_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+            provider TEXT NOT NULL, resume_session TEXT NOT NULL, node_id TEXT,
+            lease_kind TEXT NOT NULL, lease_owner TEXT NOT NULL, lease_acquisition TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK (mode = 'standalone'), effect TEXT NOT NULL, closure TEXT,
+            released INTEGER NOT NULL, owner_incarnation BLOB, lifecycle_revision INTEGER
+        );
+        CREATE UNIQUE INDEX idx_registered_dispatch_invocation
+            ON registered_dispatch_attempts (lease_kind, lease_owner, agent_id)
+            WHERE effect != 'fenced';
+        CREATE TABLE registered_dispatch_pause_stops (
+            agent_id TEXT NOT NULL, pause_revision INTEGER NOT NULL, attempt_id TEXT NOT NULL,
+            lease_acquisition TEXT NOT NULL, owner_incarnation BLOB,
+            PRIMARY KEY (agent_id, pause_revision, attempt_id)
+        );
+        INSERT INTO registered_dispatch_attempts VALUES (
+            'fixture-attempt', 'fixture-interaction', 'fixture-agent', 'mock', 'fixture-session',
+            'fixture-node', 'automation_run', 'fixture-workflow/fixture-run', 'old-acquisition',
+            'standalone', 'possible', NULL, 0, zeroblob(16), 1
+        );
+        INSERT INTO registered_dispatch_pause_stops
+        VALUES ('fixture-agent', 2, 'fixture-attempt', 'old-acquisition', zeroblob(16));",
+    )
+    .unwrap();
+    let (identity, _, _) = fixture();
+    super::super::migrate(&conn).unwrap();
+    super::super::migrate(&conn).unwrap();
+    assert!(lookup(&conn, &identity.invocation, &identity.attempt_id)
+        .unwrap()
+        .is_none());
+    assert!(super::super::has_unclosed_pause_stops(&conn, "fixture-agent", 2).unwrap());
+    let mut successive = identity;
+    successive.attempt_id = "new-attempt".into();
+    assert!(prepare(&conn, successive).is_err());
+    conn.execute(
+        "UPDATE registered_dispatch_attempts SET closure = 'process_closed' WHERE id = 'fixture-attempt'",
+        [],
+    )
+    .unwrap();
+    assert!(!super::super::has_unclosed_pause_stops(&conn, "fixture-agent", 2).unwrap());
+}
+
+#[test]
+fn effect_and_prepared_cancellation_have_one_winner_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dispatch.db");
+    let (identity, lease, capacity) = fixture();
+    let conn = connect(&path);
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    init(&conn, &identity);
+    prepare(&conn, identity.clone()).unwrap();
+    assert!(prepare(&conn, identity.clone()).is_err());
+    assert!(bind_capacity(&conn, &identity, &capacity).is_err());
+    let without_lease = require_attempt(&conn, &identity).unwrap();
+    bind_lease(&conn, &identity, &lease).unwrap();
+    assert!(cancel_prepared(&conn, &without_lease).is_err());
+    let mut wrong_capacity = capacity.clone();
+    wrong_capacity.dispatch_attempt_id = "different-attempt".into();
+    assert!(bind_capacity(&conn, &identity, &wrong_capacity).is_err());
+    bind_capacity(&conn, &identity, &capacity).unwrap();
+    wrong_capacity = capacity.clone();
+    wrong_capacity.reservation_attempt += 1;
+    assert!(bind_capacity(&conn, &identity, &wrong_capacity).is_err());
+    assert!(!begin_effect(&conn, &identity, &lease, &wrong_capacity).unwrap());
+    drop(conn);
+
+    let barrier = Barrier::new(2);
+    let (effect_won, cancel_won) = std::thread::scope(|scope| {
+        let claim = scope.spawn(|| {
+            let conn = connect(&path);
+            barrier.wait();
+            begin_effect(&conn, &identity, &lease, &capacity).unwrap()
+        });
+        let conn = connect(&path);
+        let prepared = require_attempt(&conn, &identity).unwrap();
+        barrier.wait();
+        let cancelled = cancel_prepared(&conn, &prepared).unwrap();
+        (claim.join().unwrap(), cancelled)
+    });
+    assert_ne!(effect_won, cancel_won);
+
+    let conn = connect(&path);
+    let record = require_attempt(&conn, &identity).unwrap();
+    assert_eq!(record.capacity, Some(capacity.clone()));
+    assert_eq!(record.lease_acquisition, Some(lease.acquisition_id.clone()));
+    assert!(!begin_effect(&conn, &identity, &lease, &capacity).unwrap());
+    let mut retry = identity.clone();
+    retry.attempt_id = "fresh-attempt".into();
+    assert!(prepare(&conn, retry.clone()).is_err());
+    assert!(finish_release(&conn, &record).is_err());
+    assert!(record_closure(&conn, &record, CoupledClosure::NoResource).is_err());
+    if effect_won {
+        assert!(!cancel_prepared(&conn, &record).unwrap());
+        record_effect(&conn, &record, DispatchEffectEvidence::NoEffect).unwrap();
+        assert!(record_effect(&conn, &record, DispatchEffectEvidence::Accepted).is_err());
+    } else {
+        assert!(record_closure(&conn, &record, CoupledClosure::ProcessClosed).is_err());
+    }
+    record_closure(&conn, &record, CoupledClosure::NoChild).unwrap();
+    assert!(prepare(&conn, retry.clone()).is_err());
+    finish_release(&conn, &record).unwrap();
+    prepare(&conn, retry).unwrap();
+}
+
+#[test]
+fn pause_and_resume_aba_fences_a_prepared_coupled_attempt() {
+    let conn = Connection::open_in_memory().unwrap();
+    let (identity, lease, capacity) = fixture();
+    init(&conn, &identity);
+    prepare(&conn, identity.clone()).unwrap();
+    bind_lease(&conn, &identity, &lease).unwrap();
+    bind_capacity(&conn, &identity, &capacity).unwrap();
+    conn.execute(
+        "UPDATE agent_lifecycle_intents SET revision = 2, intent = 'paused', pause_host = zeroblob(16)",
+        [],
+    )
+    .unwrap();
+    assert!(!begin_effect(&conn, &identity, &lease, &capacity).unwrap());
+    conn.execute(
+        "UPDATE agent_lifecycle_intents SET revision = 3, intent = 'active', pause_host = NULL",
+        [],
+    )
+    .unwrap();
+    assert!(!begin_effect(&conn, &identity, &lease, &capacity).unwrap());
+    let record = require_attempt(&conn, &identity).unwrap();
+    assert_eq!(record.effect, DispatchEffect::Prepared);
+    assert!(cancel_prepared(&conn, &record).unwrap());
+    record_closure(&conn, &record, CoupledClosure::NoChild).unwrap();
+    finish_release(&conn, &record).unwrap();
+    let mut no_acquisition = identity;
+    no_acquisition.attempt_id = "no-acquisition".into();
+    no_acquisition.lifecycle_revision = Some(3);
+    prepare(&conn, no_acquisition.clone()).unwrap();
+    let record = require_attempt(&conn, &no_acquisition).unwrap();
+    assert!(record_closure(&conn, &record, CoupledClosure::NoResource).is_err());
+    assert!(cancel_prepared(&conn, &record).unwrap());
+    record_closure(&conn, &record, CoupledClosure::NoResource).unwrap();
+}
+
+#[test]
+fn supervisor_restart_retains_unknown_and_releases_only_exact_closure() {
+    const STAGE: &str = "WARDIAN_COUPLED_JOURNAL_TEST_STAGE";
+    let (identity, lease, capacity) = fixture();
+    match std::env::var(STAGE).as_deref() {
+        Ok("admit") => {
+            crate::db::init_db().unwrap();
+            get_db_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO agent_lifecycle_intents (agent_id, revision, intent)
+                     VALUES (?1, 1, 'active')",
+                    [&identity.invocation.agent_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let dispatch = CoupledDispatch::prepare(identity.clone()).unwrap();
+            assert!(dispatch.bind_lease(&lease).is_err());
+            assert!(matches!(
+                try_acquire_lease(lease.clone(), NOW).unwrap(),
+                ConversationLeaseAcquireOutcome::Acquired
+            ));
+            dispatch.bind_lease(&lease).unwrap();
+            dispatch.bind_submitted_capacity(&capacity).unwrap();
+            assert!(dispatch
+                .begin_effect(&lease, &capacity, NOW, |check| Ok(check == &capacity))
+                .unwrap());
+            let paused = record_agent_pause(
+                &identity.invocation.agent_id,
+                identity.lifecycle_revision,
+                PauseTarget {
+                    host_incarnation: identity.owner_incarnation,
+                    runtime_generation: None,
+                },
+            )
+            .unwrap();
+            assert!(!paused.pause_stop_confirmed);
+        }
+        Ok("recover") => {
+            crate::db::init_db().unwrap();
+            let read = || {
+                lookup_coupled_dispatch(&identity.invocation, &identity.attempt_id)
+                    .unwrap()
+                    .unwrap()
+            };
+            let record = read();
+            assert_eq!(record.effect, DispatchEffect::Possible);
+            assert_eq!(record.stop, DispatchStopState::Requested);
+            assert_eq!(record.effect_evidence, None);
+            assert_eq!(record.capacity, Some(capacity.clone()));
+            assert!(!cancel_coupled_prepared(&record).unwrap());
+            assert!(release_coupled_dispatch(&record, |_| panic!("closure is missing")).is_err());
+            let successor = ConversationLease {
+                acquisition_id: "fixture-successor".into(),
+                ..lease
+            };
+            assert!(matches!(
+                try_acquire_lease(successor.clone(), NOW).unwrap(),
+                ConversationLeaseAcquireOutcome::Conflict(_)
+            ));
+            let mut wrong = record.clone();
+            wrong.lease_acquisition = Some("fixture-successor".into());
+            assert!(record_coupled_closure(&wrong, CoupledClosure::ProcessClosed).is_err());
+            record_coupled_closure(&record, CoupledClosure::ProcessClosed).unwrap();
+            assert!(release_coupled_dispatch(&record, |_| Ok(false)).is_err());
+            assert!(matches!(
+                try_acquire_lease(successor.clone(), NOW).unwrap(),
+                ConversationLeaseAcquireOutcome::Conflict(_)
+            ));
+            release_coupled_dispatch(&record, |current| {
+                Ok(current.capacity.as_ref() == Some(&capacity))
+            })
+            .unwrap();
+            assert!(read().released);
+            assert_eq!(read().stop, DispatchStopState::Closed);
+            assert_eq!(read().effect_evidence, None);
+            assert!(matches!(
+                try_acquire_lease(successor, NOW).unwrap(),
+                ConversationLeaseAcquireOutcome::Acquired
+            ));
+            let mut retry = identity;
+            retry.attempt_id = "fresh-attempt".into();
+            assert!(CoupledDispatch::prepare(retry).is_err());
+        }
+        _ => {
+            let directory = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test_name = format!(
+                "{module}::supervisor_restart_retains_unknown_and_releases_only_exact_closure"
+            );
+            for stage in ["admit", "recover"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test_name])
+                    .env(STAGE, stage)
+                    .env("WARDIAN_HOME", directory.path())
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                    "{stage}: {}\n{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+        }
+    }
+}
