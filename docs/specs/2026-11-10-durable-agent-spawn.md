@@ -219,6 +219,18 @@ that has already started.
 
 ## Bootstrap process ownership
 
+An ordinary durable Codex launch uses the selected upstream's shared active and
+archived session projection. Wardian holds the profile preparation gate from
+projection through its draft rollout write. The junctions or links keep later
+upstream additions visible to the same profile. A failed draft write in that
+attempt leaves its outcome for reconciliation and starts no executable fallback.
+
+After bootstrap may have run, a metadata-only rollout or a private directory
+created later supplies no recovery authority. Shared history can grow even when
+the upstream was empty at preparation. These attempts remain held unless an
+existing recovery route can prove the required registration. `launch-if-absent`
+still requires the durable pre-effect witness.
+
 Codex session bootstrap retains the owned child and drains stdout and stderr
 concurrently with bounded retained output. One monotonic 60-second work budget
 covers parsing, stream EOF, and child completion. A completion marker alone

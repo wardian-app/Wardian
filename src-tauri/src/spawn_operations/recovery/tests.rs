@@ -8,6 +8,26 @@ use wardian_core::native_transport::{NativeSessionBinding, NativeTransportCapabi
 const ORIGINAL_MODEL: &str = "fixture-original-model";
 const CORRECTED_MODEL: &str = "fixture-corrected-model";
 
+struct ScopedEnv(&'static str, Option<std::ffi::OsString>);
+
+impl ScopedEnv {
+    fn set(name: &'static str, value: &std::path::Path) -> Self {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self(name, old)
+    }
+}
+
+impl Drop for ScopedEnv {
+    fn drop(&mut self) {
+        if let Some(value) = &self.1 {
+            std::env::set_var(self.0, value);
+        } else {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+
 fn preparing_operation(home: &TestWardianHome, name: &str, arm_fence: bool) -> (Request, String) {
     let agent_id = agent_spawn::new_operation_id();
     let operation_id = agent_spawn::new_operation_id();
@@ -56,6 +76,10 @@ fn preparing_operation(home: &TestWardianHome, name: &str, arm_fence: bool) -> (
         agent_id,
     )
 }
+
+#[cfg(windows)]
+#[path = "bootstrap_catalog_tests.rs"]
+mod bootstrap_catalog;
 
 #[path = "saved_registration_tests.rs"]
 mod saved_registration;
@@ -336,24 +360,6 @@ async fn exercise_guarded_registration(case: Option<&str>) {
     let write_failure = case == Some("write-failure");
     let reader_eof = case == Some("reader-eof");
     let failed_registration = lease_loss.is_some() || write_failure;
-    struct ScopedEnv(&'static str, Option<std::ffi::OsString>);
-    impl ScopedEnv {
-        fn set(name: &'static str, value: &std::path::Path) -> Self {
-            let old = std::env::var_os(name);
-            std::env::set_var(name, value);
-            Self(name, old)
-        }
-    }
-    impl Drop for ScopedEnv {
-        fn drop(&mut self) {
-            if let Some(value) = &self.1 {
-                std::env::set_var(self.0, value);
-            } else {
-                std::env::remove_var(self.0);
-            }
-        }
-    }
-
     let home = TestWardianHome::new_async().await;
     let bin = home.path().join("bin");
     let upstream = home.path().join("upstream");
@@ -1018,6 +1024,16 @@ async fn spawn_recovery_legacy_pre_effect_crash_and_replays_leave_the_claim_quar
     state.agent_roster_restored.store(true, Ordering::Release);
     let evidence = fixture.attempt_evidence();
     let owner = fixture.owner();
+    // A private-looking layout created after the unknown attempt proves
+    // nothing about the storage or provider effect of the original attempt.
+    let profile = home
+        .path()
+        .join("agents")
+        .join(&fixture.config.session_id)
+        .join("habitat/.codex");
+    for namespace in ["sessions", "archived_sessions"] {
+        std::fs::create_dir_all(profile.join(namespace)).unwrap();
+    }
     let mut launch = fixture.request.clone();
     launch.action = Action::LaunchIfAbsent;
     launch.expected_model = CORRECTED_MODEL.into();
