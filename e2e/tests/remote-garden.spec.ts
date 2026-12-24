@@ -136,12 +136,25 @@ test("Remote Garden pans, pinches around the gesture and restores the camera aft
 
 test("Remote Garden overview preserves pinch focus, exceptions and return from detail", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  const agents = [...sampleAgents, ...Array.from({ length: 988 }, (_, i) =>
-    agent(`seed-${i}`, `Seed ${i}`, `/example/nursery-${Math.floor(i / 40)}`, i % 3 ? "Idle" : "Processing..."))];
+  const agents = [...sampleAgents, ...Array.from({ length: 9988 }, (_, i) =>
+    agent(`seed-${i}`, `Seed ${i}`, i < 9100 ? "/example/meadow" : `/example/grove-${i % 120}`,
+      i % 3 ? "Idle" : "Processing..."))];
   const { map, publish } = await showGarden(page, agents);
   const read = async () => (await map.getAttribute("data-camera"))!.split(",").map(Number);
   await expect(map).toHaveAttribute("data-camera", /.+/);
   const [x, y, scale] = await read();
+  const pins = page.locator(".atlas-landmark");
+  await expect.poll(() => pins.count()).toBeGreaterThanOrEqual(3);
+  await expect(pins.first()).toHaveAccessibleName(/Zoom to .* · \d+ agents · [1-9]\d* alerts/);
+  if (process.env.WARDIAN_REMOTE_GARDEN_SCREENSHOTS) {
+    await page.getByTestId("remote-mobile-app").screenshot({
+      path: path.join(process.env.WARDIAN_REMOTE_GARDEN_SCREENSHOTS, "mobile-landmarks.png"),
+    });
+  }
+  await pins.first().tap();
+  await expect.poll(async () => (await read())[2]).toBeGreaterThan(scale);
+  await page.getByRole("button", { name: "Back one level" }).tap();
+  await expect(map).toHaveAttribute("data-camera", [x, y, scale].join(","));
   const rect = (await map.boundingBox())!;
   const touch = await page.context().newCDPSession(page);
   await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 114, y: 285, id: 1 }, { x: 214, y: 285, id: 2 }] });
@@ -164,6 +177,12 @@ test("Remote Garden overview preserves pinch focus, exceptions and return from d
   await page.getByRole("button", { name: "Back to remote agents" }).tap();
   await expect(map).toHaveAttribute("data-camera", close.join(","));
   await expect(page.getByRole("region", { name: "Selected agent" })).toContainText("Poppy");
+  for (const count of [97, 96, 95, 96, 97]) {
+    await publish([...agents.slice(0, count - 1), agent("new", "Poppy", "/example/orchard", "Error")]);
+    await expect(page.getByText(`${count} agents`, { exact: true })).toBeVisible();
+    await expect(map).toHaveAttribute("data-camera", close.join(","));
+    await expect(page.getByRole("region", { name: "Selected agent" })).toContainText("Poppy");
+  }
   await page.getByRole("button", { name: "Return to local Garden" }).tap();
   await expect(map.getByRole("button", { name: /Zoom to Fieldwork, 8 agents/ })).toBeVisible();
   await page.getByRole("button", { name: "Overview", exact: true }).tap();
@@ -196,6 +215,13 @@ test("Remote Garden fits a crowded roster and shows a usable empty view", async 
   await page.getByRole("button", { name: "Back to remote agents" }).tap();
   await fit.tap();
   await expect(cluster).toBeVisible();
+  await zoomIn.tap();
+  const focused = await camera(map);
+  for (const count of [95, 96, 97, 96, 95]) {
+    await publish(Array.from({ length: count }, (_, i) => agent(`crew-${i}`, `Crew ${i + 1}`, "/example/research")));
+    await expect(page.getByText(`${count} agents · 1 district`)).toBeVisible();
+    expect(await camera(map)).toEqual(focused);
+  }
   await publish([]);
   await expect(page.getByRole("status")).toHaveText("No agents in this Garden.");
   await expect(map.getByTestId("remote-garden-district")).toHaveCount(0);

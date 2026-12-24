@@ -1,5 +1,5 @@
 import { agentMonogram } from "./agentMonogram";
-import { GROUP_SCALE, PERSON_SCALE, PITCH, visiblePlots, type Atlas, type Layer, type Member, type Summary } from "./atlasLayout";
+import { GROUP_SCALE, LABEL_PITCH, PERSON_SCALE, PITCH, SECTOR_SCALE, visiblePlots, type Atlas, type Layer, type Member, type Summary } from "./atlasLayout";
 import type { GardenPosition } from "./garden.types";
 import { gardenAgentStatusColor } from "./gardenStatus";
 import type { FitTransform, ViewportSize } from "./gardenViewport";
@@ -14,9 +14,7 @@ export interface Mark extends GardenPosition {
   scale: number;
 }
 
-const color = (status: string) => resolveCssVar(gardenAgentStatusColor(status));
 const turn = Math.PI * 2;
-export const SECTOR_SCALE = 22 / PITCH;
 export function levelAt(scale: number) {
   return scale < SECTOR_SCALE ? "Regions" : scale < GROUP_SCALE ? "Districts" : scale < PERSON_SCALE ? "Groups" : "Agents";
 }
@@ -27,6 +25,16 @@ export function paintAtlas(ctx: CanvasRenderingContext2D, theme: GardenTheme, at
   const { scale, position } = camera;
   const screen = (point: GardenPosition) => ({ x: point.x * scale + position.x, y: point.y * scale + position.y });
   const marks: Mark[] = [];
+  // A dense overview repeats the same few colours across hundreds of arcs.
+  // Resolve each token once per paint so a theme change still applies at once.
+  const palette = new Map<string, string>();
+  const color = (status: string) => {
+    const known = palette.get(status);
+    if (known !== undefined) return known;
+    const ink = resolveCssVar(gardenAgentStatusColor(status));
+    palette.set(status, ink);
+    return ink;
+  };
   const accent = { Activity: color("Processing"), Communication: theme.selection,
     Attention: color("Action Required"), Changes: theme.change.added }[layer];
   const circle = (x: number, y: number, r: number, fill: string, stroke?: string, width = 1) => {
@@ -66,7 +74,7 @@ export function paintAtlas(ctx: CanvasRenderingContext2D, theme: GardenTheme, at
       angle = end;
     }
     if (r >= 11) text(x, y, String(layer === "Activity" ? count : focus), r * 1.64, Math.min(20, r * .76));
-    if (extent > 78) {
+    if (extent > LABEL_PITCH && scale >= SECTOR_SCALE) {
       text(x, y - r - 14, name, extent * .83, 12);
       if (extent > 110) {
         const label = layer === "Activity" ? "active" : layer === "Attention" ? "alerts" : layer === "Changes" ? "writers" : "linked";

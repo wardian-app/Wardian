@@ -27,7 +27,7 @@ export function useAtlasCamera(bounds: Atlas["bounds"], memory: AtlasMemory, act
   const canvas = useRef<HTMLCanvasElement>(null);
   const marks = useRef<Mark[]>([]);
   const pointers = useRef(new Map<number, GardenPosition>());
-  const start = useRef<GardenPosition | null>(null);
+  const start = useRef<(GardenPosition & { tap?: () => void }) | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [camera, setCamera] = useState(memory.camera);
   const live = useRef(camera);
@@ -73,14 +73,16 @@ export function useAtlasCamera(bounds: Atlas["bounds"], memory: AtlasMemory, act
   }, [publish, cancel, fit.scale]);
   useLayoutEffect(() => {
     const element = canvas.current!;
+    const surface = element.parentElement!;
     const wheel = (event: WheelEvent) => {
+      if (event.target !== element && !(event.target instanceof Element && event.target.closest(".atlas-landmark"))) return;
       event.preventDefault();
       const rect = element.getBoundingClientRect();
       zoom({ x: event.clientX - rect.left, y: event.clientY - rect.top },
         wheelZoomFactor(event.deltaY, event.deltaMode, GARDEN_WHEEL_ZOOM_STEP));
     };
-    element.addEventListener("wheel", wheel, { passive: false });
-    return () => element.removeEventListener("wheel", wheel);
+    surface.addEventListener("wheel", wheel, { passive: false });
+    return () => surface.removeEventListener("wheel", wheel);
   }, [zoom]);
 
   const focus = (target: GardenPosition, scale: number) => {
@@ -94,8 +96,8 @@ export function useAtlasCamera(bounds: Atlas["bounds"], memory: AtlasMemory, act
     motion.move(prior ?? fit, size);
   };
   const reset = () => { memory.history = []; motion.move(fit, size); };
-  const local = (event: PointerEvent<HTMLCanvasElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
+  const local = (event: PointerEvent<HTMLElement>) => {
+    const rect = canvas.current!.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
   const hit = (point: GardenPosition) => {
@@ -106,12 +108,14 @@ export function useAtlasCamera(bounds: Atlas["bounds"], memory: AtlasMemory, act
     }
     return best;
   };
-  const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
+  const onPointerDown = (event: PointerEvent<HTMLElement>, tap?: () => void) => {
     if (event.button !== 0 || pointers.current.size >= 2) return;
     cancel();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    pointers.current.set(event.pointerId, local(event));
-    start.current = pointers.current.size === 1 ? local(event) : null;
+    // Landmarks share the canvas gesture, even if the pin vanishes mid-pinch.
+    canvas.current!.setPointerCapture(event.pointerId);
+    const point = local(event);
+    pointers.current.set(event.pointerId, point);
+    start.current = pointers.current.size === 1 ? { ...point, tap } : null;
   };
   const onPointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
     const points = pointers.current;
@@ -134,7 +138,10 @@ export function useAtlasCamera(bounds: Atlas["bounds"], memory: AtlasMemory, act
   };
   const release = (event: PointerEvent<HTMLCanvasElement>) => {
     if (!pointers.current.delete(event.pointerId)) return;
-    if (event.type === "pointerup" && start.current) activate(hit(local(event)));
+    if (event.type === "pointerup" && start.current) {
+      if (start.current.tap) start.current.tap();
+      else activate(hit(local(event)));
+    }
     start.current = null;
   };
   const onKeyDown = (event: KeyboardEvent<HTMLCanvasElement>) => {

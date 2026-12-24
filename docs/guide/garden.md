@@ -19,11 +19,19 @@ situated routines.*
 
 ## From the organization to one agent
 
-Choose **Overview** to see the whole roster. Garden starts here automatically
-at 96 agents. The top-left arrow opens the full local Garden at any size.
+Choose **Overview** to see the whole roster. Garden opens here when the
+initial roster has at least 96 agents. Adding or removing agents while the
+map is open keeps you on the same surface. The top-left arrow opens the
+full local Garden at any size.
 That detailed map can be slow on large rosters. Each ring summarizes a district or part of a large district.
 The colored segments show status, and the small badges count agents in error
 or waiting for action. Use the alert count to find those agents at any scale.
+
+When the rings are too close to label individually, named landmarks highlight
+urgent plots and give you reference points across the map. Select a name to
+zoom to its groups. A number after the district name identifies a plot within
+that district. Its alert badge counts only that plot. **Back one level**
+restores your previous position.
 
 Select a ring to see its groups, then a group to see individual agents. Use
 **Find agent** to jump directly by name, team, workspace label, class or status.

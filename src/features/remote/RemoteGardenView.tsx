@@ -42,7 +42,9 @@ export function RemoteGardenView({ memory }: { memory: RefObject<RemoteGardenMem
     role: agent.agent_class, folder: agent.workspace,
   })), [agents]);
   const toggle = (next: boolean) => show(memory.current.overview = next);
-  useLayoutEffect(() => { if (large && memory.current.overview === undefined) show(memory.current.overview = true); }, [large, memory]);
+  useLayoutEffect(() => {
+    if (agents.length && memory.current.overview === undefined) show(memory.current.overview = large);
+  }, [agents.length, large, memory]);
   if (overview ?? large) return <GardenAtlas remote agents={projected} teams={teams}
     memory={memory.current.atlas ??= {}} onOpen={id => void openAgent(id)}
     onExit={() => toggle(false)} />;

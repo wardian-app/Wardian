@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildAtlas, visiblePlots, type AtlasAgent } from "./atlasLayout";
 import { fitAtlas } from "./useAtlasCamera";
+import { landmarkCandidates, placeLandmarks } from "./atlasLandmarks";
 
 const seed = (i: number): AtlasAgent => ({
   id: String(i), label: `Sprout ${i}`, role: "Designer", folder: "/example/orchard",
@@ -8,6 +9,33 @@ const seed = (i: number): AtlasAgent => ({
 });
 
 describe("Garden overview geography", () => {
+  it("keeps distinct, separated names and the urgent outlier on a skewed map at fit", () => {
+    const roster = Array.from({ length: 10000 }, (_, i) => ({
+      ...seed(i), folder: i < 9500 ? "/example/nursery" : `/example/grove-${i % 101}`,
+      status: i === 9999 ? "Error" : "Idle",
+    }));
+    const atlas = buildAtlas(roster, [], undefined);
+    const reordered = buildAtlas(roster.reverse(), [], undefined, atlas.plan);
+    for (const size of [{ width: 390, height: 640 }, { width: 1120, height: 720 }]) {
+      const fit = fitAtlas(atlas.bounds, size);
+      const pins = placeLandmarks(landmarkCandidates(atlas, "Activity"), fit, size);
+      expect(pins[0].plot.statuses.has("Error")).toBe(true);
+      expect(new Set(pins.map(pin => pin.plot.members[0].district)).size).toBeGreaterThanOrEqual(3);
+      expect(pins.map(pin => pin.plot.id)).toEqual(
+        placeLandmarks(landmarkCandidates(reordered, "Activity"), fit, size).map(pin => pin.plot.id));
+      for (const [index, pin] of pins.entries()) {
+        expect(pin.left).toBeGreaterThanOrEqual(0);
+        expect(pin.left + pin.width).toBeLessThanOrEqual(size.width);
+        expect(pin.top).toBeGreaterThanOrEqual(0);
+        expect(pin.top + 44).toBeLessThanOrEqual(size.height);
+        for (const other of pins.slice(index + 1)) {
+          expect(pin.left + pin.width <= other.left || other.left + other.width <= pin.left
+            || Math.abs(pin.top - other.top) >= 44).toBe(true);
+        }
+      }
+    }
+  });
+
   it("reserves surviving seats across vacancies, filtering and a new district without leaking filtered contacts", () => {
     const roster = Array.from({ length: 100 }, (_, i) => seed(i));
     const team = { id: "field", name: "Field", agentIds: ["0", "1", "2"] };
