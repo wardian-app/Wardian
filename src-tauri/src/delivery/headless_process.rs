@@ -17,6 +17,7 @@ use wardian_core::models::AgentConfig;
 use super::registered_process::{
     RegisteredProcessOwnership, RegisteredProcessStart, RegisteredStartTarget,
 };
+use crate::state::resource_admission::ResourceTicket;
 
 #[derive(Debug, Clone)]
 pub struct HeadlessProcessPromptRequest {
@@ -50,6 +51,25 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
     after_spawn: Option<&(dyn Fn() + Sync)>,
     registered_identity: Option<RegisteredStartTarget>,
+) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+    run_headless_process_prompt_with_admission(
+        state,
+        request,
+        client_send_authority,
+        after_spawn,
+        registered_identity,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn run_headless_process_prompt_with_admission(
+    state: &crate::state::AppState,
+    request: HeadlessProcessPromptRequest,
+    client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    after_spawn: Option<&(dyn Fn() + Sync)>,
+    registered_identity: Option<RegisteredStartTarget>,
+    temporary_capacity: Option<ResourceTicket>,
 ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
     let has_client_send_authority = client_send_authority.is_some();
     let interaction = match request.interaction_id.clone() {
@@ -161,6 +181,7 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
                 },
                 client_send_authority,
                 registered.as_ref(),
+                temporary_capacity.map(|ticket| (ticket, attempt.id.as_str())),
             )
             .await
         }

@@ -878,6 +878,49 @@ private app server starts. The delivery ID names the pending operation. Use
 the queued delivery in Wardian's care. A reply or positive turn receipt supplies
 provider evidence.
 
+### Provider-start capacity
+
+From a local owner terminal, inspect the host's provider-start queue and policy.
+Use the request key reported by the queue to inspect a single start or request
+its cancellation.
+
+```sh
+wardian delivery admission status
+wardian delivery admission status '<request-key>'
+wardian delivery admission cancel '<request-key>'
+wardian delivery admission set-policy '<policy-json-file>'
+```
+
+**PowerShell**
+
+```powershell
+wardian delivery admission status
+wardian delivery admission status '<request-key>'
+wardian delivery admission cancel '<request-key>'
+wardian delivery admission set-policy '<policy-json-file>'
+```
+
+`set-policy` replaces the policy. Omitted fields use their defaults. Start with
+the `policy` object from `status` when changing an existing policy. The default
+allows eight concurrent starts, with one slot reserved for interactive work,
+and 128 waiting or reserved entries in the shared queue. Interactive requests
+can use additional waiting room when the shared queue is full. Responses to
+approvals on an active provider connection use that existing connection.
+
+Limits include concurrent starts per owner, project, or provider. Host limits
+use available memory and workspace disk space in bytes and a machine process
+count. Provider start windows use seconds and a count of starts. Declared cost
+windows use seconds and operator-supplied microunit estimates. The queue reports
+actual provider charges as unavailable. Requests are refused if a required
+measurement or estimate is unavailable.
+
+The versioned output includes waiting reasons, retained age, dispatch order,
+and each request's `reservation_attempt` ordinal. Submitted records also include
+the canonical `dispatch_attempt_id`. `unknown` retains capacity until Wardian
+records exact closure.
+Cancelling a waiting request prevents it from starting. Cancellation of
+submitted work is a request whose outcome depends on verified provider closure.
+
 ## Common Automations
 
 Inspect your neighbors (default):

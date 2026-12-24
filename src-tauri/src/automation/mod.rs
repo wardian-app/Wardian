@@ -9,6 +9,7 @@ pub mod schedule;
 pub mod session_close;
 
 use crate::delivery::admission::AgentAdmission;
+use crate::state::resource_admission::{StartIdentity, WorkflowPhase};
 use resolve::{AgentBinding, PlannedAgentRoute};
 use runner::LiveAdmission;
 use runner::{AgentRunSpec, AgentRunner, InboxAgentDispatch, LiveAgentRunSpec, LiveAgentRunner};
@@ -25,6 +26,21 @@ use wardian_core::engine::{
 use wardian_core::models::{
     AgentConfig, AutomationAssignments, AutomationRoleAssignment, InvocationKind,
 };
+use wardian_core::resource_admission::AdmissionRequest;
+
+#[derive(Clone, Copy)]
+struct PromptSite<'a> {
+    node: &'a str,
+    loop_iteration: Option<u32>,
+    phase: WorkflowPhase,
+    interrupted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WorkflowStartRequest {
+    request: AdmissionRequest,
+    interrupted: bool,
+}
 
 /// The real StepExecutor: drives headless agents and local side effects for one
 /// automation run.
@@ -180,16 +196,57 @@ impl LiveStepExecutor {
         })
     }
 
+    fn start_request(
+        &self,
+        site: PromptSite<'_>,
+        cwd: &Path,
+        config: Option<&AgentConfig>,
+        provider: &str,
+        prompt: &str,
+    ) -> Result<Option<WorkflowStartRequest>, StepError> {
+        if self.notification_app.is_none() {
+            return Ok(None);
+        }
+        let (blueprint_id, run_id) = self
+            .automation_origin
+            .as_ref()
+            .ok_or_else(|| StepError::new("Provider start requires a durable automation run"))?;
+        let project_root = config
+            .and_then(|config| config.git_worktree_source.as_deref())
+            .map_or(cwd, Path::new);
+        StartIdentity::Workflow {
+            blueprint_id,
+            run_id,
+            node: site.node,
+            loop_iteration: site.loop_iteration,
+            phase: site.phase,
+        }
+        .request(
+            self.memory_principal.as_deref(),
+            project_root,
+            provider,
+            prompt.as_bytes(),
+        )
+        .map(|request| {
+            Some(WorkflowStartRequest {
+                request,
+                interrupted: site.interrupted,
+            })
+        })
+        .map_err(|error| StepError::new(error.to_string()))
+    }
+
     async fn run_prompt(
         &self,
-        node: &str,
+        site: PromptSite<'_>,
         agent_ref: &str,
         prompt: String,
     ) -> Result<String, StepError> {
+        let node = site.node;
         let role = assignment_role_name(agent_ref);
         if let Some(assignment) = self.assignments.get(&role) {
             return self
-                .run_assigned_prompt(node, agent_ref, &role, assignment, prompt)
+                .run_assigned_prompt(site, agent_ref, &role, assignment, prompt)
                 .await;
         }
 
@@ -242,6 +299,13 @@ impl LiveStepExecutor {
             &role
         };
         let inbox_agent = self.inbox_agent_dispatch(&session_id, resolved.config.as_ref(), name);
+        let start_request = self.start_request(
+            site,
+            &resolved.cwd,
+            resolved.config.as_ref(),
+            &resolved.provider,
+            &prompt,
+        )?;
 
         self.runner
             .run(AgentRunSpec {
@@ -256,6 +320,7 @@ impl LiveStepExecutor {
                 lease_owner: None,
                 temporary_origin: self.temporary_origin(node),
                 inbox_agent,
+                start_request,
             })
             .await
             .map_err(StepError::new)
@@ -263,12 +328,13 @@ impl LiveStepExecutor {
 
     async fn run_assigned_prompt(
         &self,
-        node: &str,
+        site: PromptSite<'_>,
         agent_ref: &str,
         role: &str,
         assignment: &AutomationRoleAssignment,
         prompt: String,
     ) -> Result<String, StepError> {
+        let node = site.node;
         match assignment {
             AutomationRoleAssignment::TemporaryProvider {
                 provider,
@@ -318,6 +384,8 @@ impl LiveStepExecutor {
                 };
                 let name = if role.is_empty() { provider } else { role };
                 let inbox_agent = self.inbox_agent_dispatch(&session_id, None, name);
+                let start_request =
+                    self.start_request(site, &cwd, Some(&config_override), provider, &prompt)?;
                 self.runner
                     .run(AgentRunSpec {
                         node: node.to_string(),
@@ -336,6 +404,7 @@ impl LiveStepExecutor {
                         lease_owner: None,
                         temporary_origin: self.temporary_origin(node),
                         inbox_agent,
+                        start_request,
                     })
                     .await
                     .map_err(StepError::new)
@@ -498,6 +567,7 @@ impl LiveStepExecutor {
                 config_override: agent.config.clone(),
                 lease_owner: Some(lease_guard.owner().clone()),
                 temporary_origin: None,
+                start_request: None,
                 inbox_agent: self.inbox_agent_dispatch(
                     &agent.session_id,
                     agent.config.as_ref(),
@@ -555,6 +625,7 @@ impl LiveStepExecutor {
                 config_override: agent.config.clone(),
                 lease_owner: Some(lease_guard.owner().clone()),
                 temporary_origin: None,
+                start_request: None,
                 inbox_agent: self.inbox_agent_dispatch(
                     &agent.session_id,
                     agent.config.as_ref(),
@@ -680,7 +751,13 @@ impl StepExecutor for LiveStepExecutor {
     {
         Box::pin(async move {
             let prompt = prompt_for_agent_task(req.prompt, req.output_schema.as_deref());
-            let response = self.run_prompt(&req.node, &req.agent, prompt).await?;
+            let site = PromptSite {
+                node: &req.node,
+                loop_iteration: req.loop_iteration,
+                phase: WorkflowPhase::Prompt,
+                interrupted: req.interrupted_visit,
+            };
+            let response = self.run_prompt(site, &req.agent, prompt).await?;
             output::extract_structured_output(&response, req.output_schema.as_deref())
                 .map(StepOutput)
                 .map_err(StepError::new)
@@ -700,12 +777,14 @@ impl StepExecutor for LiveStepExecutor {
                 "\n\nRespond with exactly one of: {}",
                 req.choices.join(", ")
             );
+            let site = PromptSite {
+                node: &req.node,
+                loop_iteration: req.loop_iteration,
+                phase: WorkflowPhase::Prompt,
+                interrupted: req.interrupted_visit,
+            };
             let response = self
-                .run_prompt(
-                    &req.node,
-                    &req.agent,
-                    format!("{}{}", req.prompt, choices_line),
-                )
+                .run_prompt(site, &req.agent, format!("{}{}", req.prompt, choices_line))
                 .await?;
 
             if let Some(port) = output::parse_decision_port(&response, &req.choices) {
@@ -717,7 +796,12 @@ impl StepExecutor for LiveStepExecutor {
                 req.prompt,
                 req.choices.join(", ")
             );
-            let response = self.run_prompt(&req.node, &req.agent, strict).await?;
+            let repair = PromptSite {
+                phase: WorkflowPhase::DecisionRepair,
+                interrupted: false,
+                ..site
+            };
+            let response = self.run_prompt(repair, &req.agent, strict).await?;
             output::parse_decision_port(&response, &req.choices)
                 .map(ChosenPort)
                 .ok_or_else(|| {
@@ -955,6 +1039,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "p".into(),
                 output_schema: None,
@@ -1182,6 +1268,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: Some(r#"{"decision":"string","reason":"string"}"#.into()),
@@ -1198,6 +1286,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: Some(r#"{"decision":"string","reason":"string"}"#.into()),
@@ -1237,6 +1327,8 @@ mod tests {
 
         exec.run_agent_task(AgentTaskRequest {
             node: "plan".into(),
+            loop_iteration: None,
+            interrupted_visit: false,
             agent: "role:Coder".into(),
             prompt: "analyze".into(),
             output_schema: Some(r#"{"decision":"string","reason":"string"}"#.into()),
@@ -1255,6 +1347,8 @@ mod tests {
         let port = exec
             .run_decision(DecisionRequest {
                 node: "router".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:x".into(),
                 prompt: "p".into(),
                 choices: vec!["approve".into(), "deny".into()],
@@ -1270,6 +1364,8 @@ mod tests {
         let res = exec
             .run_decision(DecisionRequest {
                 node: "router".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:x".into(),
                 prompt: "p".into(),
                 choices: vec!["approve".into(), "deny".into()],
@@ -1312,6 +1408,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1361,6 +1459,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1409,6 +1509,8 @@ mod tests {
         let error = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1475,6 +1577,8 @@ mod tests {
         let output = exec
             .run_agent_task(AgentTaskRequest {
                 node: "review".to_string(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Reviewer".to_string(),
                 prompt: "review the project".to_string(),
                 output_schema: None,
@@ -1516,6 +1620,8 @@ mod tests {
         let output = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".to_string(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Planner".to_string(),
                 prompt: "plan the project".to_string(),
                 output_schema: None,
@@ -1623,6 +1729,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1696,6 +1804,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1748,6 +1858,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1791,6 +1903,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,

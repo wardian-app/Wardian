@@ -10,6 +10,7 @@ use crate::engine::store::{
 };
 use crate::engine::{EngineError, StepError};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The async engine: drives a run by repeatedly consulting the pure core,
@@ -102,7 +103,7 @@ impl Engine {
         ensure_valid_blueprint(bp)?;
         ensure_blueprint_matches(bp, &s)?;
         let g = Graph::new(bp);
-        drive(&g, &mut s, run_root, exec).await?;
+        drive(&g, &mut s, run_root, exec, BTreeSet::new()).await?;
         Ok(s)
     }
 
@@ -114,28 +115,39 @@ impl Engine {
     ) -> crate::engine::Result<RunState> {
         ensure_valid_blueprint(bp)?;
         let g = Graph::new(bp);
-        let mut s = load_state(&g, run_root)?;
+        let (mut s, events) = load_state_with_events(&g, run_root)?;
         ensure_blueprint_matches(bp, &s)?;
         if s.status == RunStatus::AwaitingApproval {
             return Ok(s); // still needs a human; grant_approval drives it onward
         }
-        // Re-mark any mid-flight Running (non-loop) nodes back to Pending so they re-dispatch.
-        let running: Vec<String> = s
+        if s.nodes
+            .values()
+            .any(|status| *status == NodeStatus::Pending)
+        {
+            // Older drivers could checkpoint a temporary Pending reset while
+            // the durable event log still identified the visit as Running.
+            let mut replayed = RunState::new(&s.run_id, &s.blueprint_id);
+            fold_event_log(&g, &mut replayed, &events)?;
+            for (id, status) in &mut s.nodes {
+                if *status == NodeStatus::Pending
+                    && replayed.node_status(id) == Some(NodeStatus::Running)
+                {
+                    *status = NodeStatus::Running;
+                }
+            }
+        }
+        let interrupted: BTreeSet<String> = s
             .nodes
             .iter()
             .filter(|(_, st)| **st == NodeStatus::Running)
+            .filter(|(id, _)| {
+                g.blueprint()
+                    .find_node(id)
+                    .is_none_or(|node| node.r#type != "loop")
+            })
             .map(|(id, _)| id.clone())
             .collect();
-        for id in running {
-            if g.blueprint()
-                .find_node(&id)
-                .map(|n| n.r#type != "loop")
-                .unwrap_or(true)
-            {
-                s.set_node_status(&id, NodeStatus::Pending);
-            }
-        }
-        drive(&g, &mut s, run_root, exec).await?;
+        drive(&g, &mut s, run_root, exec, interrupted).await?;
         Ok(s)
     }
 
@@ -369,13 +381,20 @@ pub fn new_run_id() -> String {
 }
 
 fn load_state(g: &Graph<'_>, run_root: &Path) -> crate::engine::Result<RunState> {
+    load_state_with_events(g, run_root).map(|(state, _)| state)
+}
+
+fn load_state_with_events(
+    g: &Graph<'_>,
+    run_root: &Path,
+) -> crate::engine::Result<(RunState, Vec<Event>)> {
     let mut s = read_checkpoint(run_root)?.unwrap_or_else(|| {
         // No checkpoint: rebuild from the log.
         RunState::new("rebuilt", &g.blueprint().id)
     });
     let events = read_events(run_root)?;
     fold_event_log(g, &mut s, &events)?;
-    Ok(s)
+    Ok((s, events))
 }
 
 /// Stable hash of the parsed automation graph. The markdown body is skipped by
@@ -624,6 +643,7 @@ async fn drive(
     s: &mut RunState,
     run_root: &Path,
     exec: &dyn StepExecutor,
+    mut interrupted: BTreeSet<String>,
 ) -> crate::engine::Result<()> {
     s.normalize_legacy();
     if s.status == RunStatus::Running {
@@ -750,13 +770,23 @@ async fn drive(
             }
             return Ok(());
         }
-        let runnable = step(g, s);
+        let runnable = if interrupted.is_empty() {
+            step(g, s)
+        } else {
+            // Only scheduling may see the reset. Persisting it would erase
+            // the interruption if the host stopped before the next dispatch.
+            for id in &interrupted {
+                finalized.set_node_status(id, NodeStatus::Pending);
+            }
+            step(g, &finalized)
+        };
         if runnable.is_empty() {
             // No progress possible but not finalized: guard against a stuck graph.
             return Ok(());
         }
         for node_id in runnable {
-            dispatch(g, s, run_root, exec, &node_id).await?;
+            let interrupted_visit = interrupted.remove(&node_id);
+            dispatch(g, s, run_root, exec, &node_id, interrupted_visit).await?;
             if s.status == RunStatus::AwaitingApproval {
                 return Ok(());
             }
@@ -802,6 +832,7 @@ async fn dispatch(
     run_root: &Path,
     exec: &dyn StepExecutor,
     node_id: &str,
+    interrupted_visit: bool,
 ) -> crate::engine::Result<()> {
     let node = g
         .blueprint()
@@ -943,7 +974,7 @@ async fn dispatch(
             node: node.id.clone(),
         },
     )?;
-    let result = run_side_effect(g, s, exec, &node).await;
+    let result = run_side_effect(s, exec, &node, interrupted_visit).await;
     match result {
         Ok(step) => {
             if let Some(message) = step.notification {
@@ -1120,12 +1151,21 @@ fn execute_state(
 
 /// Interpolate the node's string fields and call the matching executor method.
 async fn run_side_effect(
-    g: &Graph<'_>,
     s: &RunState,
     exec: &dyn StepExecutor,
     node: &Node,
+    interrupted_visit: bool,
 ) -> Result<ExecutedStep, StepError> {
-    let _ = g;
+    let loop_iteration = || {
+        node.parent
+            .as_ref()
+            .map(|parent| {
+                s.loop_iter.get(parent).copied().ok_or_else(|| {
+                    StepError::new(format!("Missing durable loop iteration for {parent}"))
+                })
+            })
+            .transpose()
+    };
     let f = |key: &str| -> Result<String, StepError> {
         let raw = node.fields.get(key).and_then(|v| v.as_str()).unwrap_or("");
         resolve(raw, &s.registry).map_err(|p| StepError::new(format!("unresolved {{{{{p}}}}}")))
@@ -1134,6 +1174,8 @@ async fn run_side_effect(
         "task" => Ok(ExecutedStep::output(
             exec.run_agent_task(AgentTaskRequest {
                 node: node.id.clone(),
+                loop_iteration: loop_iteration()?,
+                interrupted_visit,
                 agent: f("agent")?,
                 prompt: f("prompt")?,
                 output_schema: node
@@ -1159,6 +1201,8 @@ async fn run_side_effect(
             let port = exec
                 .run_decision(DecisionRequest {
                     node: node.id.clone(),
+                    loop_iteration: loop_iteration()?,
+                    interrupted_visit,
                     agent: f("agent")?,
                     prompt: f("prompt")?,
                     choices: choices.clone(),
@@ -2062,6 +2106,34 @@ mod tests {
         assert_eq!(replayed.delivered, state.delivered);
         assert_eq!(replayed.skipped_edges, state.skipped_edges);
         assert_eq!(replayed.next_seq, state.next_seq);
+
+        let mut expected = vec![
+            ("body".to_string(), Some(0), false),
+            ("body".to_string(), Some(1), false),
+            ("ship".to_string(), None, false),
+        ];
+        assert_eq!(exec.task_visits(), expected);
+        let interrupted = tempfile::tempdir().unwrap();
+        let first_body_start = events
+            .iter()
+            .position(
+                |event| matches!(&event.kind, EventKind::NodeStarted { node } if node == "body"),
+            )
+            .unwrap();
+        for event in &events[..=first_body_start] {
+            append_event(interrupted.path(), event).unwrap();
+        }
+        let mut checkpoint = Engine::replay(&blueprint, interrupted.path()).unwrap();
+        assert_eq!(checkpoint.node_status("body"), Some(NodeStatus::Running));
+        checkpoint.set_node_status("body", NodeStatus::Pending);
+        write_checkpoint(interrupted.path(), &checkpoint).unwrap();
+        let exec = MockExecutor::new();
+        let resumed = Engine::resume(&blueprint, interrupted.path(), &exec)
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, RunStatus::Completed);
+        expected[0].2 = true;
+        assert_eq!(exec.task_visits(), expected);
     }
 
     #[tokio::test]

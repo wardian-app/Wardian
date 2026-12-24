@@ -13,6 +13,12 @@ pub(super) fn dispatch(command: &Command) -> Option<i32> {
     if let Command::Controller(args) = command {
         return Some(finish(controller::handle(args)));
     }
+    if let Command::Delivery(DeliveryArgs {
+        command: DeliveryCommand::Admission { command },
+    }) = command
+    {
+        return Some(finish(crate::delivery_admission::handle(command)));
+    }
     // Static discovery must work without a home, migrations, or running app.
     if let Command::Schema { path } = command {
         return Some(finish(schema::render(path)));

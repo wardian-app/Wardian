@@ -1,4 +1,5 @@
 use crate::delivery::admission::{AgentAdmission, AutomationTaskFence};
+use crate::state::resource_admission::ResourceTicket;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -54,6 +55,7 @@ pub struct AgentRunSpec {
     /// Structured automation ownership for an ephemeral worker. Registered
     /// agent conversations leave this unset.
     pub temporary_origin: Option<AutomationWorkerOrigin>,
+    pub(super) start_request: Option<super::WorkflowStartRequest>,
     pub(super) inbox_agent: Option<InboxAgentDispatch>,
 }
 
@@ -253,8 +255,36 @@ impl AgentRunner for TauriHeadlessAgentRunner {
             // The process boundary reacquires this gate and checks the same
             // incarnation after preparation, immediately before spawn.
             drop(lifecycle_guard);
-            let mut worker = begin_temporary_worker(&spec)?;
             let cancellation_marker = cancellation_marker(&spec);
+            let temporary_capacity = if spec.agent_session_id.is_none() {
+                let start = spec
+                    .start_request
+                    .as_ref()
+                    .ok_or("Temporary provider start requires durable admission identity")?;
+                let host = state
+                    .resource_admission_host()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5 * 60);
+                let mut ticket = if start.interrupted {
+                    ResourceTicket::reattach(host, &start.request, spec.cwd.clone(), deadline)
+                } else {
+                    ResourceTicket::enroll(host, &start.request, spec.cwd.clone(), Some(deadline))
+                }
+                .map_err(|error| error.to_string())?;
+                ticket
+                    .reserve(|| {
+                        cancellation_marker
+                            .as_ref()
+                            .is_some_and(|path| !matches!(path.try_exists(), Ok(false)))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Some(ticket)
+            } else {
+                None
+            };
+            let mut worker = begin_temporary_worker(&spec)?;
             let lease_owner = spec.lease_owner.clone();
             let after_spawn = || {
                 if let Some(agent) = &spec.inbox_agent {
@@ -262,7 +292,7 @@ impl AgentRunner for TauriHeadlessAgentRunner {
                 }
             };
             let result =
-                crate::delivery::headless_process::run_headless_process_prompt_with_authority(
+                crate::delivery::headless_process::run_headless_process_prompt_with_admission(
                     &state,
                     crate::delivery::HeadlessProcessPromptRequest {
                         node: spec.node,
@@ -281,6 +311,7 @@ impl AgentRunner for TauriHeadlessAgentRunner {
                     None,
                     Some(&after_spawn),
                     registered_identity,
+                    temporary_capacity,
                 )
                 .await
                 .map(|result| (result.response, result.provider_session_id));
@@ -948,6 +979,7 @@ mod tests {
             config_override: None,
             lease_owner: None,
             temporary_origin: None,
+            start_request: None,
             inbox_agent: None,
         };
         let out = runner.run(spec).await.unwrap();

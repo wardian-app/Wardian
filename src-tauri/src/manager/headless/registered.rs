@@ -1,14 +1,20 @@
 use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use wardian_core::automation_execution_lock::{
+    acquire_headless_execution_guard, HeadlessExecutionGuard,
+};
 use wardian_core::db::registered_dispatch::DispatchClosure;
+use wardian_core::resource_admission::{AdmissionError, CapacityClosure, Submission};
 
-use crate::delivery::registered_process::RegisteredProcessStart;
+use crate::delivery::registered_process::{RegisteredProcessOwnership, RegisteredProcessStart};
 use crate::remote::client_messages::ClientSendAuthority;
+use crate::state::resource_admission::{ResourceTicket, ResourceWaitError};
 
 use super::{
     observe_headless_child, HeadlessRunError, HeadlessRunOptions,
@@ -108,6 +114,188 @@ async fn read_stream(stream: Option<impl AsyncRead + Unpin>) -> std::io::Result<
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+struct TemporaryOwnership {
+    ticket: ResourceTicket,
+    workspace: Option<HeadlessExecutionGuard>,
+}
+
+impl TemporaryOwnership {
+    fn cancellation_requested(owner: &Mutex<Self>) -> Result<bool, HeadlessRunError> {
+        owner
+            .lock()
+            .map_err(|_| AdmissionError::Invalid("Provider capacity ownership is unavailable"))
+            .and_then(|owner| owner.ticket.cancellation_requested())
+            .map_err(|error| HeadlessRunError::uncertain(error.to_string()))
+    }
+
+    fn record_closure(
+        owner: &Mutex<Self>,
+        closure: CapacityClosure,
+        cancelled: bool,
+    ) -> Result<(), AdmissionError> {
+        let mut owner = owner
+            .lock()
+            .map_err(|_| AdmissionError::Invalid("Provider capacity ownership is unavailable"))?;
+        // The supervisor has exact closure even if the accounting write has
+        // to retry. The workspace is safe to release.
+        drop(owner.workspace.take());
+        owner.ticket.terminal(closure, cancelled)
+    }
+}
+
+#[derive(Clone)]
+enum ProcessOwnership {
+    Registered(Arc<RegisteredProcessOwnership>),
+    Temporary(Arc<Mutex<TemporaryOwnership>>),
+}
+
+impl ProcessOwnership {
+    fn validate_write(&self) -> Result<(), HeadlessRunError> {
+        match self {
+            Self::Registered(owner) => owner
+                .validate_write()
+                .map_err(|error| HeadlessRunError::uncertain(error.to_string())),
+            Self::Temporary(owner) if TemporaryOwnership::cancellation_requested(owner)? => Err(
+                HeadlessRunError::cancelled("Temporary provider start was cancelled"),
+            ),
+            Self::Temporary(_) => Ok(()),
+        }
+    }
+
+    async fn wait_for_stop(&self) -> HeadlessRunError {
+        match self {
+            Self::Registered(owner) => {
+                let _ = owner.wait_for_pause_stop().await;
+                HeadlessRunError::uncertain("Registered process stopped for Pause")
+            }
+            Self::Temporary(owner) => loop {
+                match TemporaryOwnership::cancellation_requested(owner) {
+                    Ok(false) => tokio::time::sleep(HEADLESS_PROCESS_POLL_INTERVAL).await,
+                    Ok(true) => {
+                        return HeadlessRunError::cancelled(
+                            "Temporary provider stopped by its owner",
+                        )
+                    }
+                    Err(error) => return error,
+                }
+            },
+        }
+    }
+
+    fn record_closure(
+        &self,
+        proof: DispatchClosure,
+        cancelled: bool,
+    ) -> Result<(), HeadlessRunError> {
+        match self {
+            Self::Registered(owner) => owner.record_closure(proof),
+            Self::Temporary(owner) => {
+                let closure = match proof {
+                    DispatchClosure::NoChild => CapacityClosure::NoProcess,
+                    DispatchClosure::ProcessClosed => CapacityClosure::ProcessClosed,
+                };
+                let result = TemporaryOwnership::record_closure(owner, closure, cancelled);
+                if matches!(result, Err(AdmissionError::Storage(_))) {
+                    crate::utils::logging::log_debug(
+                        "[delivery] Retrying accounting for a verified temporary provider closure",
+                    );
+                    let owner = owner.clone();
+                    tokio::spawn(async move {
+                        let mut delay = Duration::from_millis(250);
+                        loop {
+                            tokio::time::sleep(delay).await;
+                            match TemporaryOwnership::record_closure(&owner, closure, cancelled) {
+                                Ok(()) => return,
+                                Err(AdmissionError::Storage(_)) => {
+                                    delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+                                }
+                                Err(error) => {
+                                    crate::utils::logging::log_debug(&format!(
+                                        "[delivery] Temporary provider capacity remains fenced: {error}"
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    // The retry now owns the exact closure proof. The caller
+                    // can consume its independent provider result.
+                    return Ok(());
+                }
+                result.map_err(|error| HeadlessRunError::uncertain(error.to_string()))
+            }
+        }
+    }
+}
+
+pub(super) async fn execute_temporary(
+    mut command: Command,
+    options: &HeadlessRunOptions<'_>,
+    mut ticket: ResourceTicket,
+    attempt_id: &str,
+) -> Result<(ExitStatus, String, String), HeadlessRunError> {
+    let cancelled = || {
+        options
+            .cancellation_marker
+            .is_some_and(|path| !matches!(path.try_exists(), Ok(false)))
+    };
+    let workspace = loop {
+        let workspace = acquire_headless_execution_guard().map_err(HeadlessRunError::definite)?;
+        if cancelled() {
+            ticket
+                .cancel_unsubmitted()
+                .map_err(|error| HeadlessRunError::definite(error.to_string()))?;
+            return Err(HeadlessRunError::cancelled(
+                "Automation run cancelled before process start",
+            ));
+        }
+        match ticket.submit(attempt_id).map_err(admission_error)? {
+            Submission::Admitted(_) => break workspace,
+            Submission::Waiting(reason) => {
+                drop(workspace);
+                ticket.contended(reason).map_err(admission_error)?;
+                ticket.reserve(cancelled).await.map_err(admission_error)?;
+            }
+        }
+    };
+    let permitted = ticket.begin_temporary_effect();
+    let cancellation = ticket.cancellation_requested();
+    let was_cancelled = cancelled() || matches!(cancellation, Ok(true));
+    let ownership = ProcessOwnership::Temporary(Arc::new(Mutex::new(TemporaryOwnership {
+        ticket,
+        workspace: Some(workspace),
+    })));
+    if !matches!(permitted, Ok(true)) || cancellation.is_err() || was_cancelled {
+        settle_temporary_no_child(&ownership, was_cancelled);
+        return if was_cancelled {
+            Err(HeadlessRunError::cancelled(
+                "Temporary provider start was cancelled",
+            ))
+        } else {
+            Err(HeadlessRunError::definite(
+                "Temporary provider capacity could not authorize process start",
+            ))
+        };
+    }
+    let child = spawn_owned(&mut command, &ownership)?;
+    observe_completion(supervise(child, options, ownership), options).await
+}
+
+fn settle_temporary_no_child(ownership: &ProcessOwnership, cancelled: bool) {
+    if let Err(error) = ownership.record_closure(DispatchClosure::NoChild, cancelled) {
+        crate::utils::logging::log_debug(&format!(
+            "[delivery] Temporary provider capacity closure is pending: {error}"
+        ));
+    }
+}
+
+fn admission_error(error: ResourceWaitError) -> HeadlessRunError {
+    match error {
+        ResourceWaitError::Cancelled => HeadlessRunError::cancelled(error.to_string()),
+        _ => HeadlessRunError::definite(error.to_string()),
+    }
+}
+
 pub(super) async fn execute(
     mut command: Command,
     options: &HeadlessRunOptions<'_>,
@@ -144,28 +332,55 @@ pub(super) async fn execute(
             .record_closure(DispatchClosure::NoChild)?;
         return Err(error);
     }
+    let ownership = ProcessOwnership::Registered(registered.ownership.clone());
+    let child = spawn_owned(&mut command, &ownership)?;
+    let completion = supervise(child, options, ownership);
+    drop(permit);
+    drop(lifecycle);
+    observe_completion(completion, options).await
+}
+
+fn spawn_owned(
+    command: &mut Command,
+    ownership: &ProcessOwnership,
+) -> Result<OwnedProviderChild, HeadlessRunError> {
     let mut started = false;
-    let setup_ownership = registered.ownership.clone();
-    let mut child = match OwnedProviderChild::spawn(&mut command, &mut started, move || {
-        let _ = setup_ownership.record_closure(DispatchClosure::ProcessClosed);
+    let setup_ownership = ownership.clone();
+    match OwnedProviderChild::spawn(command, &mut started, move || {
+        let _ = setup_ownership.record_closure(DispatchClosure::ProcessClosed, false);
     }) {
-        Ok(child) => child,
+        Ok(child) => Ok(child),
         Err(error) => {
             if !started {
-                registered
-                    .ownership
-                    .record_closure(DispatchClosure::NoChild)?;
+                if matches!(ownership, ProcessOwnership::Temporary(_)) {
+                    settle_temporary_no_child(ownership, false);
+                    return Err(HeadlessRunError::definite(error));
+                }
+                ownership.record_closure(DispatchClosure::NoChild, false)?;
             }
-            return Err(HeadlessRunError::uncertain(error));
+            Err(HeadlessRunError::uncertain(error))
         }
-    };
+    }
+}
+
+type ProcessOutput = Result<(ExitStatus, String, String), HeadlessRunError>;
+
+struct CompletionObserver {
+    _caller: oneshot::Sender<()>,
+    done: oneshot::Receiver<ProcessOutput>,
+}
+
+fn supervise(
+    mut child: OwnedProviderChild,
+    options: &HeadlessRunOptions<'_>,
+    ownership: ProcessOwnership,
+) -> CompletionObserver {
     let provider = options.provider_name.to_string();
     let prompt = (provider == "opencode").then(|| options.prompt.to_string());
     let timeout = options.timeout;
     let deadline = Instant::now() + timeout;
     let lease = options.lease_owner.clone();
     let cancellation_marker = options.cancellation_marker.map(ToOwned::to_owned);
-    let ownership = registered.ownership.clone();
     let (caller, mut caller_gone) = oneshot::channel::<()>();
     let (result, done) = oneshot::channel();
     tokio::spawn(async move {
@@ -184,9 +399,7 @@ pub(super) async fn execute(
             );
             let input = async {
                 if let Some(prompt) = prompt {
-                    ownership
-                        .validate_write()
-                        .map_err(|error| HeadlessRunError::uncertain(error.to_string()))?;
+                    ownership.validate_write()?;
                     let mut stdin = stdin.ok_or_else(|| {
                         HeadlessRunError::uncertain("Registered OpenCode input pipe is unavailable")
                     })?;
@@ -201,10 +414,10 @@ pub(super) async fn execute(
                 }
                 Ok::<(), HeadlessRunError>(())
             };
-            let pause_stop = ownership.wait_for_pause_stop();
-            tokio::pin!(completion, input, pause_stop);
+            let stop = ownership.wait_for_stop();
+            tokio::pin!(completion, input, stop);
             tokio::select! {
-                _ = &mut pause_stop => Err(HeadlessRunError::uncertain("Registered process stopped for Pause")),
+                error = &mut stop => Err(error),
                 _ = &mut caller_gone => Err(HeadlessRunError::uncertain("Registered process caller left before completion")),
                 status = &mut completion => if provider == "opencode" && status.is_ok() {
                     Err(HeadlessRunError::uncertain("OpenCode exited before input completed"))
@@ -213,7 +426,7 @@ pub(super) async fn execute(
                 },
                 written = &mut input => match written {
                     Ok(()) => tokio::select! {
-                        _ = &mut pause_stop => Err(HeadlessRunError::uncertain("Registered process stopped for Pause")),
+                        error = &mut stop => Err(error),
                         _ = &mut caller_gone => Err(HeadlessRunError::uncertain("Registered process caller left before completion")),
                         status = &mut completion => status,
                     },
@@ -221,6 +434,9 @@ pub(super) async fn execute(
                 },
             }
         };
+        let cancelled = status
+            .as_ref()
+            .is_err_and(|error| error.kind() == crate::manager::HeadlessRunErrorKind::Cancelled);
         if let Err(error) = child.close().await {
             stdout.abort();
             stderr.abort();
@@ -230,12 +446,12 @@ pub(super) async fn execute(
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 if child.close().await.is_ok() {
-                    let _ = ownership.record_closure(DispatchClosure::ProcessClosed);
+                    let _ = ownership.record_closure(DispatchClosure::ProcessClosed, cancelled);
                     return;
                 }
             }
         }
-        let observed_closure = ownership.record_closure(DispatchClosure::ProcessClosed);
+        let observed_closure = ownership.record_closure(DispatchClosure::ProcessClosed, cancelled);
         let outcome = match status.and_then(|status| observed_closure.map(|()| status)) {
             Ok(status) => {
                 let mut stdout = stdout;
@@ -263,15 +479,22 @@ pub(super) async fn execute(
         };
         let _ = result.send(outcome);
     });
-    drop(permit);
-    drop(lifecycle);
+    CompletionObserver {
+        _caller: caller,
+        done,
+    }
+}
+
+async fn observe_completion(
+    completion: CompletionObserver,
+    options: &HeadlessRunOptions<'_>,
+) -> ProcessOutput {
     if let Some(after_spawn) = options.after_spawn {
         after_spawn();
     }
-    let outcome = done.await.map_err(|_| {
+    let outcome = completion.done.await.map_err(|_| {
         HeadlessRunError::uncertain("Registered process supervisor receipt was lost")
     })?;
-    drop(caller);
     outcome.map_err(HeadlessRunError::with_started_process)
 }
 
@@ -279,7 +502,9 @@ pub(super) async fn execute(
 mod tests {
     use super::*;
     use crate::control::{test_support::TestWardianHome, tests::test_agent};
+    use std::process::Stdio;
     use wardian_core::conversation_lease::{acquire_lease, load_leases_checked, ConversationLease};
+    use wardian_core::resource_admission::{admission_db_path, AdmissionState, AdmissionStore};
 
     use crate::delivery::registered_process::RegisteredStartTarget;
     use wardian_core::agent_lifecycle_intent::{
@@ -384,25 +609,7 @@ mod tests {
         )
         .await
         .unwrap();
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("powershell.exe");
-            command.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ]);
-            command.creation_flags(0x08000000);
-            command
-        };
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 30"]);
-            command
-        };
-        command.current_dir(home.path());
+        let command = sleeping_process(home.path());
         let started = tokio::sync::Notify::new();
         let after_spawn = || started.notify_one();
         let options = HeadlessRunOptions {
@@ -457,6 +664,223 @@ mod tests {
             .unwrap()
             .iter()
             .all(|entry| entry.owner() != lease.owner()));
+    }
+
+    fn sleeping_process(cwd: &std::path::Path) -> Command {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+            command.creation_flags(0x08000000);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        };
+        command.current_dir(cwd);
+        command
+    }
+
+    async fn reserved_temporary_ticket(
+        state: &crate::state::AppState,
+        workspace: &std::path::Path,
+        provider: &str,
+    ) -> (ResourceTicket, String) {
+        use crate::state::resource_admission::{StartIdentity, WorkflowPhase};
+
+        let host = state.resource_admission_host().await.unwrap();
+        let request = StartIdentity::Workflow {
+            blueprint_id: "synthetic-blueprint",
+            run_id: "synthetic-run",
+            node: "task",
+            loop_iteration: None,
+            phase: WorkflowPhase::Prompt,
+        }
+        .request(None, workspace, provider, b"synthetic prompt")
+        .unwrap();
+        let mut ticket =
+            ResourceTicket::enroll(host, &request, workspace.to_owned(), None).unwrap();
+        ticket.reserve(|| false).await.unwrap();
+        (ticket, request.key)
+    }
+
+    #[tokio::test]
+    async fn temporary_start_keeps_capacity_charged_until_its_exact_process_closes() {
+        let home = TestWardianHome::new_async().await;
+        let state = crate::state::AppState::new();
+        let (ticket, key) = reserved_temporary_ticket(&state, home.path(), "opencode").await;
+        let started = tokio::sync::Notify::new();
+        let after_spawn = || started.notify_one();
+        let options = HeadlessRunOptions {
+            cwd: home.path(),
+            prompt: "synthetic prompt",
+            wardian_session_id: "temporary-worker",
+            memory_agent_id: None,
+            resume_session: None,
+            output_format: "json",
+            provider_name: "opencode",
+            config_override: None,
+            timeout: Duration::from_secs(10),
+            lease_owner: None,
+            cancellation_marker: None,
+            after_spawn: Some(&after_spawn),
+        };
+        let mut operator = AdmissionStore::open(&admission_db_path(home.path())).unwrap();
+        assert_eq!(
+            operator.entry(&key).unwrap().unwrap().state,
+            AdmissionState::Reserved
+        );
+        let mut command = sleeping_process(home.path());
+        command.stdin(Stdio::piped());
+        let mut run = Box::pin(execute_temporary(
+            command,
+            &options,
+            ticket,
+            "synthetic-process-attempt",
+        ));
+        tokio::select! {
+            _ = started.notified() => {}
+            result = &mut run => panic!("temporary process failed before cancellation: {result:?}"),
+        }
+        let entry = operator.entry(&key).unwrap().unwrap();
+        assert_eq!(
+            entry.dispatch_attempt_id.as_deref(),
+            Some("synthetic-process-attempt")
+        );
+        assert_eq!(entry.state, AdmissionState::Submitted);
+        assert!(entry.temporary_effect_possible_at_ms.is_some());
+        assert_eq!(operator.cancel(&key).unwrap(), AdmissionState::Submitted);
+        assert_eq!(operator.entry(&key).unwrap().unwrap().closure, None);
+        let error = run.await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::manager::HeadlessRunErrorKind::Cancelled
+        );
+        let closed = operator.entry(&key).unwrap().unwrap();
+        assert_eq!(closed.state, AdmissionState::Cancelled);
+        assert_eq!(closed.closure, Some(CapacityClosure::ProcessClosed));
+        assert!(load_leases_checked().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn temporary_spawn_failure_keeps_no_child_proof_across_a_busy_ledger() {
+        use wardian_core::automation_execution_lock::try_acquire_worktree_mutation_guard;
+
+        let home = TestWardianHome::new_async().await;
+        let state = crate::state::AppState::new();
+        let (mut ticket, key) = reserved_temporary_ticket(&state, home.path(), "mock").await;
+        assert!(matches!(
+            ticket.submit("synthetic-no-child-attempt").unwrap(),
+            Submission::Admitted(_)
+        ));
+        assert!(ticket.begin_temporary_effect().unwrap());
+        let owner = ProcessOwnership::Temporary(Arc::new(Mutex::new(TemporaryOwnership {
+            ticket,
+            workspace: Some(acquire_headless_execution_guard().unwrap()),
+        })));
+        let path = admission_db_path(home.path());
+        let operator = AdmissionStore::open_read_only(&path).unwrap();
+        let writer = rusqlite::Connection::open(path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut missing = Command::new(home.path().join("missing-synthetic-provider"));
+        let Err(error) = spawn_owned(&mut missing, &owner) else {
+            panic!("nonexistent executable produced a child");
+        };
+        assert!(error.failed_before_submit());
+        drop(owner);
+        assert!(try_acquire_worktree_mutation_guard().unwrap().is_some());
+        assert_eq!(
+            operator.entry(&key).unwrap().unwrap().state,
+            AdmissionState::Submitted
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        wait_for_capacity_closure(&operator, &key, CapacityClosure::NoProcess).await;
+    }
+
+    #[tokio::test]
+    async fn temporary_provider_result_survives_a_busy_capacity_ledger() {
+        let home = TestWardianHome::new_async().await;
+        let state = crate::state::AppState::new();
+        let (ticket, key) = reserved_temporary_ticket(&state, home.path(), "mock").await;
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/d", "/c", "echo synthetic-result"]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "printf synthetic-result"]);
+            command
+        };
+        command.current_dir(home.path()).stdout(Stdio::piped());
+        let started = tokio::sync::Notify::new();
+        let after_spawn = || started.notify_one();
+        let options = HeadlessRunOptions {
+            cwd: home.path(),
+            prompt: "synthetic prompt",
+            wardian_session_id: "temporary-worker",
+            memory_agent_id: None,
+            resume_session: None,
+            output_format: "json",
+            provider_name: "mock",
+            config_override: None,
+            timeout: Duration::from_secs(10),
+            lease_owner: None,
+            cancellation_marker: None,
+            after_spawn: Some(&after_spawn),
+        };
+        let path = admission_db_path(home.path());
+        let operator = AdmissionStore::open_read_only(&path).unwrap();
+        let writer = rusqlite::Connection::open(path).unwrap();
+        let mut run = Box::pin(execute_temporary(
+            command,
+            &options,
+            ticket,
+            "synthetic-success",
+        ));
+        tokio::select! {
+            _ = started.notified() => {}
+            result = &mut run => panic!("temporary provider returned before its spawn notification: {result:?}"),
+        }
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (status, stdout, _) = run.await.unwrap();
+        assert!(status.success());
+        assert_eq!(stdout.trim(), "synthetic-result");
+        assert_eq!(
+            operator.entry(&key).unwrap().unwrap().state,
+            AdmissionState::Submitted
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        wait_for_capacity_closure(&operator, &key, CapacityClosure::ProcessClosed).await;
+    }
+
+    async fn wait_for_capacity_closure(
+        operator: &AdmissionStore,
+        key: &str,
+        closure: CapacityClosure,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let record = operator.entry(key).unwrap().unwrap();
+                if record.state == AdmissionState::Completed {
+                    assert_eq!(record.closure, Some(closure));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]

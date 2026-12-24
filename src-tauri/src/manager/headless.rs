@@ -496,15 +496,25 @@ pub(crate) fn headless_provider_args(
 pub async fn run_headless_with_options(
     options: HeadlessRunOptions<'_>,
 ) -> Result<serde_json::Value, HeadlessRunError> {
-    run_headless_with_client_authority(options, None, None).await
+    run_headless_with_client_authority(options, None, None, None).await
 }
 
 pub(crate) async fn run_headless_with_client_authority(
     options: HeadlessRunOptions<'_>,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
     registered: Option<&crate::delivery::registered_process::RegisteredProcessStart>,
+    temporary: Option<(crate::state::resource_admission::ResourceTicket, &str)>,
 ) -> Result<serde_json::Value, HeadlessRunError> {
     use tokio::io::{AsyncBufReadExt, BufReader};
+    if temporary.is_some()
+        && (registered.is_some()
+            || options.lease_owner.is_some()
+            || client_send_authority.is_some())
+    {
+        return Err(HeadlessRunError::definite(
+            "Temporary provider capacity requires an independently owned process",
+        ));
+    }
     super::validate_session_values_for_launch(options.wardian_session_id, options.resume_session)?;
     let cwd = options.cwd;
     let prompt = options.prompt;
@@ -762,8 +772,10 @@ pub(crate) async fn run_headless_with_client_authority(
 
     let (status, output, err_output) = if let Some(registered) = registered {
         registered::execute(cmd, &options, client_send_authority.as_ref(), registered).await?
+    } else if let Some((ticket, attempt_id)) = temporary {
+        registered::execute_temporary(cmd, &options, ticket, attempt_id).await?
     } else {
-        // Ephemeral workers keep their existing process-tree cancellation path.
+        // Standalone runs without a desktop admission host.
         cmd.kill_on_drop(true);
         let mut child = spawn_headless_process(
             &mut cmd,
