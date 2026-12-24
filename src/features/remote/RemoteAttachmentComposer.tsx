@@ -16,11 +16,16 @@ interface FrozenSubmission {
   attachment_ids: string[];
 }
 
-export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAccepted, activation, conversationId, sourceEpoch, inactive }: {
+export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAccepted, activation, conversationId, sourceEpoch, inactive, parked, canSubmit, onDraftChange, automaticDeliveryBlocked, submissionLocked }: {
   activation?: number;
   conversationId?: string | null;
   sourceEpoch?: string | null;
   inactive?: boolean;
+  parked?: boolean;
+  automaticDeliveryBlocked?: boolean;
+  submissionLocked?: boolean;
+  canSubmit?: () => boolean;
+  onDraftChange?: (dirty: boolean) => void;
   agent: RemoteAgentSummary;
   disabledReason: string | null;
   sendText: (text: string, mode: "message" | "command") => Promise<void>;
@@ -39,11 +44,19 @@ export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAc
   const textarea = useRef<HTMLTextAreaElement>(null);
   const revision = useRef(0);
   const [pending, setPending] = useState<FrozenSubmission | null>(null);
+  const dirty = prompt.length > 0 || attachments.chips.length > 0 || busy || uncertain !== null;
+  useLayoutEffect(() => { onDraftChange?.(dirty); }, [dirty, onDraftChange]);
   const followUp = useChatFollowUp<FrozenSubmission>(
     { session_id: agent.session_id, activation, conversation_id: conversationId, source_epoch: sourceEpoch },
-    agent.status, Boolean(disabledReason || busy || uncertain || inactive), (item) => void deliver(item),
+    agent.status, Boolean(disabledReason || busy || uncertain || inactive || automaticDeliveryBlocked || submissionLocked), (item) => void deliver(item),
   );
-  const frozen = busy || Boolean(uncertain || inactive || followUp.queued);
+  const cancelFollowUp = followUp.cancel;
+  useLayoutEffect(() => {
+    if (!parked) return;
+    cancelFollowUp();
+    setMenu(false);
+  }, [parked, cancelFollowUp]);
+  const frozen = busy || Boolean(uncertain || inactive || followUp.queued || submissionLocked);
   const reserved = pending ?? uncertain ?? followUp.queued;
   useLayoutEffect(() => {
     const input = textarea.current;
@@ -84,7 +97,7 @@ export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAc
     else void deliver(item);
   };
   const deliver = async (item: FrozenSubmission, retry = false) => {
-    if (locked.current || disabledReason || inactive || (uncertain && (!retryMissing || item !== uncertain))) return;
+    if (canSubmit?.() === false || locked.current || disabledReason || inactive || (uncertain && (!retryMissing || item !== uncertain))) return;
     const current = followUp.captureScope();
     locked.current = true;
     setPending(item);
@@ -116,7 +129,7 @@ export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAc
     } finally { setPending(null); setBusy(false); locked.current = false; }
   };
   const recover = async () => {
-    if (!uncertain || locked.current) return;
+    if (canSubmit?.() === false || !uncertain || locked.current) return;
     const current = followUp.captureScope();
     locked.current = true; setBusy(true); setRetryMissing(false);
     try {
@@ -166,7 +179,7 @@ export function RemoteAttachmentComposer({ agent, disabledReason, sendText, onAc
         <input ref={camera} hidden type="file" disabled={Boolean(disabledReason || uncertain)} accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" capture="environment" aria-label="Take photo" onChange={(event) => { attachments.add(Array.from(event.target.files ?? [])); event.target.value = ""; }} />
         <textarea ref={textarea} aria-label={`Prompt ${agent.session_name}`} value={prompt} onKeyDown={selectComposerText} onChange={(event) => { revision.current++; setPrompt(event.target.value); }} disabled={Boolean(disabledReason || uncertain)} rows={1}
           className="max-h-40 min-h-11 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2.5 text-base leading-6 text-primary outline-none disabled:opacity-70" placeholder={disabledReason ?? "Prompt agent"} />
-        <button type="submit" aria-label={followUp.working ? "Queue prompt" : "Send prompt"} disabled={frozen || Boolean(disabledReason) || (!prompt.trim() && !attachments.chips.length) || attachments.chips.some((chip) => chip.state !== "ready")}
+        <button type="submit" aria-label={followUp.working ? "Queue prompt" : "Send prompt"} disabled={frozen || Boolean(disabledReason) || (!followUp.working && canSubmit?.() === false) || (!prompt.trim() && !attachments.chips.length) || attachments.chips.some((chip) => chip.state !== "ready")}
           className={`${composerControl} bg-[var(--color-wardian-accent)] text-[var(--color-wardian-accent-contrast)] disabled:bg-wardian-card-bg-muted disabled:text-[var(--color-wardian-text-muted)]`}><Send aria-hidden="true" className="h-5 w-5" /></button>
       </div>
     </div>

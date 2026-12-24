@@ -101,8 +101,12 @@ interface RemoteState {
   chatPresentationPage: AgentChatPage | null;
   chatError: string;
   sending: boolean;
-  /** Invalidate pending composer work even when both sides of New Session have no page yet. */
-  composerActivation: number;
+  /** Separate the current browser authorization from earlier composer work. */
+  composerSession: number;
+  composerScopes: Record<string, {
+    clearAttempt?: number; clearing?: boolean; verifyAfterClear?: boolean; revision?: number;
+    denied?: boolean; conversation?: string | null; sourceEpoch?: string | null;
+  }>;
   load: () => Promise<void>;
   refresh: () => Promise<void>;
   refreshInbox: () => Promise<boolean>;
@@ -141,9 +145,10 @@ const remoteChatPresentationFields = (page: AgentChatPage, previous?: AgentChatP
 });
 
 /** Both detail formats use the same request and conversation/privacy fences. */
-async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string, step = false, signal?: AbortSignal): Promise<AgentChatPage> {
+async function loadActiveRemoteChatDetailPage(set: RemoteSet, get: RemoteGet, reference: string, step = false, signal?: AbortSignal): Promise<AgentChatPage> {
   signal?.throwIfAborted();
   const agentId = get().activeAgentId;
+  const auth = get().composerSession;
   const serial = chatRefreshRequestSerial;
   const requestedWindow = chatWindowRequestSerial;
   const previous = get().chatPage;
@@ -153,7 +158,7 @@ async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string,
   if (!agentId) throw new Error("Conversation is closed");
   const currentScope = () => {
     const current = get().chatPage;
-    return serial === chatRefreshRequestSerial && requestedWindow === chatWindowRequestSerial
+    return auth === get().composerSession && serial === chatRefreshRequestSerial && requestedWindow === chatWindowRequestSerial
       && get().activeAgentId === agentId && current?.generation === previous?.generation
       && current?.conversation_id === previous?.conversation_id && current?.source_epoch === previous?.source_epoch
       && current?.recent_admission === previous?.recent_admission
@@ -191,6 +196,9 @@ async function loadActiveRemoteChatDetailPage(get: RemoteGet, reference: string,
       }
     }
     return page;
+  } catch (error) {
+    if (currentScope() && isChatAccessDenied(error)) denyActiveChat(set, agentId, error);
+    throw error;
   } finally {
     if (chatDetailReadsInFlight.get(agentId) === done) chatDetailReadsInFlight.delete(agentId);
     releaseRead();
@@ -333,6 +341,7 @@ let statusStreamReconnectAttempts = 0;
 let lastActiveAgentRefreshKey: string | null = null;
 let terminalRefreshRequestSerial = 0;
 let chatRefreshRequestSerial = 0;
+let chatPromptSerial = 0;
 let chatForegroundRefreshDemandSerial = 0;
 let blockedSelectedChatRefreshSerial: number | null = null;
 const isSelectedChatRefreshBlocked = () => blockedSelectedChatRefreshSerial === chatRefreshRequestSerial;
@@ -624,6 +633,18 @@ const pruneActiveAgentViewModes = (
   liveAgentIds: Set<string>,
 ) => Object.fromEntries(Object.entries(modesById).filter(([agentId]) => liveAgentIds.has(agentId)));
 
+const retireRemovedComposerScopes = (state: RemoteState, liveAgentIds: Set<string>) => {
+  const removed = state.agents.filter(({ session_id }) => !liveAgentIds.has(session_id));
+  if (!removed.length) return state.composerScopes;
+  const scopes = { ...state.composerScopes };
+  for (const { session_id } of removed) {
+    const scope = scopes[session_id];
+    scopes[session_id] = { ...scope, clearing: false, verifyAfterClear: false, conversation: null, sourceEpoch: null,
+      revision: (scope?.revision ?? 0) + 1 };
+  }
+  return scopes;
+};
+
 const scheduleStatusStreamReconnect = (set: RemoteSet, get: RemoteGet) => {
   if (
     statusStreamReconnectTimer !== null ||
@@ -684,6 +705,7 @@ const ensureStatusStream = async (set: RemoteSet, get: RemoteGet) => {
         set((state) => ({
           agents,
           status: "ready",
+          composerScopes: retireRemovedComposerScopes(state, liveAgentIds),
           activeAgentViewModesById: pruneActiveAgentViewModes(state.activeAgentViewModesById, liveAgentIds),
           ...(activeAgent
             ? {}
@@ -887,15 +909,69 @@ const pairFromUrl = async (set: RemoteSet) => {
   return true;
 };
 
+const invalidateComposerSession = (set: RemoteSet) => {
+  retireActiveChatReads();
+  closeStatusStream();
+  chatRefreshRequestSerial += 1;
+  chatWindowRefreshQueued = false;
+  chatForceRecentRead = false;
+  chatOlderCursor = null;
+  set((state) => ({
+    composerSession: state.composerSession + 1, composerScopes: {}, sending: false,
+    chatPage: null, chatPresentationPage: null, chatEvents: [], chatBrowsingOlder: false,
+    chatNextBefore: null, chatHasOlder: false, chatLoading: false, chatLoadingOlder: false, chatError: "",
+  }));
+};
+
+const denyActiveChat = (set: RemoteSet, agentId: string, error: RemoteRequestError) => {
+  retireActiveChatReads();
+  clearBackgroundChatRefresh();
+  chatRefreshRequestSerial += 1;
+  chatWindowRefreshQueued = false;
+  chatOlderCursor = null;
+  blockedSelectedChatRefreshSerial = chatRefreshRequestSerial;
+  set((state) => {
+    const scope = state.composerScopes[agentId];
+    return {
+      composerScopes: { ...state.composerScopes, [agentId]: { ...scope, denied: true, clearing: false, verifyAfterClear: false,
+        conversation: null, sourceEpoch: null, revision: (scope?.revision ?? 0) + 1 } },
+      chatPage: null, chatPresentationPage: null, chatEvents: [], chatBrowsingOlder: false,
+      chatNextBefore: null, chatHasOlder: false, chatLoading: false, chatLoadingOlder: false,
+      sending: false, chatError: chatErrorMessage(error),
+    };
+  });
+};
+
+const isChatAccessDenied = (error: unknown): error is RemoteRequestError =>
+  error instanceof RemoteRequestError && [403, 404].includes(error.status) && statusFromError(error) === "unreachable";
+
+const rememberAuthorizedComposerScope = (set: RemoteSet, state: RemoteState, agentId: string, verifiedPage?: AgentChatPage) => {
+  const adopted = state.chatPage;
+  const scope = state.composerScopes[agentId];
+  if (adopted?.session_id !== agentId) return;
+  const confirmed = scope?.verifyAfterClear === true && verifiedPage !== undefined
+    && Boolean(adopted.conversation_id || adopted.source_epoch)
+    && adopted.conversation_id === verifiedPage.conversation_id && adopted.source_epoch === verifiedPage.source_epoch;
+  if (!confirmed && !scope?.denied
+    && adopted.conversation_id === (scope?.conversation ?? null) && adopted.source_epoch === (scope?.sourceEpoch ?? null)) return;
+  set({ composerScopes: { ...state.composerScopes, [agentId]: {
+    ...scope, denied: false, conversation: adopted.conversation_id, sourceEpoch: adopted.source_epoch,
+    ...(confirmed ? { clearing: false, verifyAfterClear: false } : {}),
+  } } });
+};
+
 const ensureAuthenticatedSession = async (set: RemoteSet) => {
+  const previousNonce = remoteClient.getCsrfNonce();
   try {
     await remoteClient.loadSession();
+    if (previousNonce !== null && previousNonce !== remoteClient.getCsrfNonce()) invalidateComposerSession(set);
     return;
   } catch (error) {
     if (!(error instanceof RemoteRequestError) || error.status !== 401) {
       throw error;
     }
   }
+  invalidateComposerSession(set);
   const identity = await loadStoredRemoteIdentity();
   if (!identity) {
     throw new RemoteRequestError("Remote session expired", 401);
@@ -908,7 +984,8 @@ const ensureAuthenticatedSession = async (set: RemoteSet) => {
 };
 
 const loadRemoteShellData = async (set: RemoteSet, get: RemoteGet) => {
-  const [agents, remoteWatchlists] = await Promise.all([
+  const auth = get().composerSession;
+  const data = await Promise.all([
     remoteClient.listAgents(),
     remoteClient.loadWatchlists().catch((error: unknown) => {
       if (error instanceof RemoteRequestError && error.status === 404) {
@@ -916,7 +993,12 @@ const loadRemoteShellData = async (set: RemoteSet, get: RemoteGet) => {
       }
       throw error;
     }),
-  ]);
+  ]).catch((error: unknown) => {
+    if (get().composerSession !== auth) return null;
+    throw error;
+  });
+  if (!data || get().composerSession !== auth) return;
+  const [agents, remoteWatchlists] = data;
   const watchlistState = normalizeWatchlistState({
     version: 2,
     watchlists: remoteWatchlists.watchlists,
@@ -939,6 +1021,7 @@ const loadRemoteShellData = async (set: RemoteSet, get: RemoteGet) => {
     return {
       agents,
       remoteQueueError: "",
+      composerScopes: retireRemovedComposerScopes(state, liveAgentIds),
       activeAgentViewModesById: pruneActiveAgentViewModes(state.activeAgentViewModesById, liveAgentIds),
       watchlists: watchlistState.watchlists,
       teams: watchlistState.teams,
@@ -968,9 +1051,12 @@ const loadRemoteShellData = async (set: RemoteSet, get: RemoteGet) => {
   // Neither surface is needed to render the watchlist. Keep a slow or
   // temporarily unavailable optional endpoint from holding the whole remote
   // shell in its initial loading state.
+  if (get().activeAgentId && get().activeAgentViewMode === "chat" && get().chatPage === null) {
+    void get().refreshActiveAgentChat();
+  }
   void remoteClient.listAutomations()
     .catch(() => [])
-    .then((automations) => set({ automations }));
+    .then((automations) => { if (get().composerSession === auth) set({ automations }); });
   void refreshRemoteQueue(set);
   void ensureStatusStream(set, get).catch((error: unknown) => handleStatusStreamOpenFailure(set, get, error));
 };
@@ -1007,7 +1093,8 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
   chatPresentationPage: null,
   chatError: "",
   sending: false,
-  composerActivation: 0,
+  composerSession: 0,
+  composerScopes: {},
   async load() {
     set({ status: "loading" });
     try {
@@ -1184,7 +1271,6 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     // A renderer switch keeps the same rows. Keep their scope and browsing
     // position together until a new page replaces the window.
     set((state) => ({
-      composerActivation: state.composerActivation + 1,
       sending: false,
       chatLoading: false,
       chatLoadingOlder: false,
@@ -1194,7 +1280,8 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
         : state.activeAgentViewModesById,
     }));
     if (mode === "terminal") clearBackgroundChatRefresh();
-    if (mode === "chat" && get().chatEvents.length === 0) {
+    const selected = get().activeAgentId;
+    if (mode === "chat" && (get().chatEvents.length === 0 || (selected && get().composerScopes[selected]?.verifyAfterClear))) {
       activeChatOpenedAt = Date.now();
       await get().refreshActiveAgentChat();
       return;
@@ -1211,12 +1298,13 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
   async refreshActiveAgentChat(options) {
     const activeAgentId = get().activeAgentId;
     if (!activeAgentId) return;
+    const auth = get().composerSession;
     const detailRead = chatDetailReadsInFlight.get(activeAgentId);
     if (detailRead) {
       const serial = chatRefreshRequestSerial;
       const requestedWindow = chatWindowRequestSerial;
       await detailRead;
-      if (get().activeAgentId !== activeAgentId || serial !== chatRefreshRequestSerial
+      if (get().composerSession !== auth || get().activeAgentId !== activeAgentId || serial !== chatRefreshRequestSerial
         || requestedWindow !== chatWindowRequestSerial) return;
       return get().refreshActiveAgentChat(options);
     }
@@ -1247,6 +1335,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     }
     const controller = new AbortController();
     const read = async () => {
+    let verifiedPage: AgentChatPage | undefined;
     if (!options?.background) {
       set({ chatLoading: true, chatError: "" });
     }
@@ -1262,7 +1351,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
         !chatForceRecentRead && canReuseRevision ? previous.revision : undefined,
         undefined, controller.signal, undefined, !browsingOlder,
         browsingOlder ? undefined : previewBackingIdsForWindow(previous, startingEvents));
-      if (requestSerial !== chatRefreshRequestSerial || requestedWindow !== chatWindowRequestSerial
+      if (get().composerSession !== auth || requestSerial !== chatRefreshRequestSerial || requestedWindow !== chatWindowRequestSerial
         || get().activeAgentId !== activeAgentId || page.session_id !== activeAgentId) return;
       if (holdsBoundChatWindow(previous, page, startingEvents)) {
         set({ chatLoading: false, chatError: "" });
@@ -1284,6 +1373,7 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
       if (previous && scopeRelation === "unknown") {
         throw new ChatRevalidationError("Chat source scope is incomplete. The current window and history position were kept; retry Chat.");
       }
+      verifiedPage = page;
       if (previous && (scopeRelation === "changed" || isPositionedArchiveReset(page))) {
         olderDemand?.settle();
         failedChatRevalidationKey = null;
@@ -1378,9 +1468,13 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
         };
       });
     } catch (error) {
-      if (requestSerial !== chatRefreshRequestSerial || requestedWindow !== chatWindowRequestSerial) return;
+      if (get().composerSession !== auth || requestSerial !== chatRefreshRequestSerial || requestedWindow !== chatWindowRequestSerial) return;
       const current = get();
       if (current.activeAgentId !== activeAgentId) return;
+      if (isChatAccessDenied(error)) {
+        denyActiveChat(set, activeAgentId, error);
+        return;
+      }
       if (isChatReadBackpressure(error) && current.chatPage?.session_id === activeAgentId
         && current.chatEvents.some((event) => event.kind !== "status"
           && (event.kind !== "message" || Boolean(event.text?.trim())) && shouldShowChatEvent(event))) {
@@ -1418,6 +1512,11 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
         ...(connectionStatus ? { status: connectionStatus } : {}),
       });
     } finally {
+      const state = get();
+      if (state.composerSession === auth && requestSerial === chatRefreshRequestSerial
+        && requestedWindow === chatWindowRequestSerial && state.activeAgentId === activeAgentId) {
+        rememberAuthorizedComposerScope(set, state, activeAgentId, verifiedPage);
+      }
       if (chatReadInFlight?.serial === requestSerial && chatReadInFlight.agentId === activeAgentId
         && chatReadInFlight.window === requestedWindow) chatReadInFlight = null;
       if (chatWindowRefreshQueued && requestSerial === chatRefreshRequestSerial && get().activeAgentId === activeAgentId) {
@@ -1602,6 +1701,10 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
         } catch (error) {
           if (requestSerial !== chatRefreshRequestSerial || requestedWindow !== chatWindowRequestSerial) return;
           if (get().activeAgentId !== activeAgentId) return;
+          if (isChatAccessDenied(error)) {
+            denyActiveChat(set, activeAgentId, error);
+            return;
+          }
           if (error instanceof ChatRevalidationError && error.scopeChanged) {
             chatWindowRequestSerial += 1;
             chatForceRecentRead = true;
@@ -1626,6 +1729,8 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
           });
           read.settle();
         } finally {
+          if (requestSerial === chatRefreshRequestSerial && requestedWindow === chatWindowRequestSerial
+            && get().activeAgentId === activeAgentId) rememberAuthorizedComposerScope(set, get(), activeAgentId);
           read.physical = null;
           if (!settled) {
             const status = get().status;
@@ -1666,12 +1771,12 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     }
   },
   async loadActiveAgentChatDetail(reference, signal) {
-    const page = await loadActiveRemoteChatDetailPage(get, reference, false, signal);
+    const page = await loadActiveRemoteChatDetailPage(set, get, reference, false, signal);
     if (!page.detail) throw new Error("Conversation changed during detail read");
     return page.detail;
   },
   async loadActiveAgentChatStepDetail(reference) {
-    const page = await loadActiveRemoteChatDetailPage(get, reference, true);
+    const page = await loadActiveRemoteChatDetailPage(set, get, reference, true);
     const presentation = chatPresentationV1(page);
     if (!presentation?.detail || presentation.detail.revision !== page.revision) {
       throw new Error("Conversation changed during detail read");
@@ -1683,11 +1788,19 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
     if (!trimmed) return;
     const activeAgentId = get().activeAgentId;
     if (!activeAgentId) return;
+    if (get().composerScopes[activeAgentId]?.denied) throw new RemoteRequestError("Chat access is unavailable", 403);
+    if (get().composerScopes[activeAgentId]?.clearing) throw new RemoteRequestError("A new session is starting", 409);
     if (get().chatBrowsingOlder) get().jumpToLatestActiveAgentChat();
+    const auth = get().composerSession;
+    const requestId = ++chatPromptSerial;
     const submissionScope = chatRefreshRequestSerial;
+    const scope = get().composerScopes[activeAgentId];
     const submissionPage = get().chatPage;
-    const isCurrentSubmission = (state: RemoteState) => submissionScope === chatRefreshRequestSerial
-      && state.activeAgentId === activeAgentId
+    const ownsSending = (state: RemoteState) => requestId === chatPromptSerial
+      && auth === state.composerSession && submissionScope === chatRefreshRequestSerial
+      && state.activeAgentId === activeAgentId;
+    const isCurrentSubmission = (state: RemoteState) => ownsSending(state)
+      && state.composerScopes[activeAgentId] === scope
       && (!submissionPage?.conversation_id || !state.chatPage?.conversation_id
         || submissionPage.conversation_id === state.chatPage.conversation_id)
       && (!submissionPage?.source_epoch || !state.chatPage?.source_epoch
@@ -1706,18 +1819,65 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
       if (isCurrentSubmission(get())) set({ status: statusFromError(error) });
       throw error;
     } finally {
-      if (submissionScope === chatRefreshRequestSerial) set({ sending: false });
+      if (ownsSending(get())) set({ sending: false });
     }
   },
   async sendPromptToAgent(sessionId, prompt, inboxItemId) {
     await remoteClient.sendPrompt(sessionId, prompt, "message", inboxItemId);
   },
   async runAgentAction(action, target) {
-    if (action === "clear" && get().activeAgentId === target) {
-      set({ composerActivation: get().composerActivation + 1 });
+    const auth = get().composerSession;
+    const predecessor = get().composerScopes[target];
+    const predecessorPage = get().chatPage;
+    const predecessorConversation = predecessorPage?.session_id === target
+      ? predecessorPage.conversation_id ?? predecessor?.conversation : predecessor?.conversation;
+    const clearAttempt = (predecessor?.clearAttempt ?? 0) + 1;
+    if (action === "clear") {
+      if (predecessor?.clearing) return;
+      set((state) => {
+        return { composerScopes: { ...state.composerScopes, [target]: { ...predecessor, clearAttempt, clearing: true } } };
+      });
     }
+    const ownsClearAttempt = () => {
+      const live = get().composerScopes[target];
+      return get().composerSession === auth && live?.clearing && live.clearAttempt === clearAttempt
+        && live.revision === predecessor?.revision;
+    };
+    const successorWasRead = () => {
+      const current = get().composerScopes[target]?.conversation;
+      return Boolean(predecessorConversation && current && current !== predecessorConversation);
+    };
     try {
       await remoteClient.runAgentAction(action, target);
+      if (get().composerSession !== auth) return;
+      if (action === "clear") {
+        if (!ownsClearAttempt()) return;
+        const successor = successorWasRead();
+        const observed = get().composerScopes[target];
+        if (!predecessorConversation && (observed?.conversation || observed?.sourceEpoch)) {
+          // Without a predecessor, a pre-acknowledgement read cannot tell
+          // whether it saw the clear. Preserve the draft for a fresh read.
+          set((state) => ({ composerScopes: { ...state.composerScopes,
+            [target]: { ...state.composerScopes[target], verifyAfterClear: true } } }));
+          if (get().activeAgentId === target) {
+            retireActiveChatReads();
+            chatRefreshRequestSerial += 1;
+            chatWindowRequestSerial += 1;
+            chatForceRecentRead = true;
+            chatWindowRefreshQueued = false;
+            set({ chatLoading: false, chatLoadingOlder: false, sending: false });
+            if (get().activeAgentViewMode === "chat") await get().refreshActiveAgentChat();
+          }
+          return;
+        }
+        set((state) => {
+          const scope = state.composerScopes[target];
+          return { composerScopes: { ...state.composerScopes, [target]: successor
+            ? { ...scope, clearing: false }
+            : { ...scope, clearing: false, conversation: null, sourceEpoch: null, revision: (scope?.revision ?? 0) + 1 } } };
+        });
+        if (successor) return;
+      }
       if (get().activeAgentId === target) {
         if (action === "clear") {
           retireActiveChatReads();
@@ -1729,7 +1889,6 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
             chatPage: null,
             chatPresentationPage: null,
             chatBrowsingOlder: false,
-            composerActivation: get().composerActivation + 1,
             sending: false,
             terminalSnapshot: null,
             terminalLoading: false,
@@ -1749,6 +1908,14 @@ export const useRemoteStore = create<RemoteState>((set, get) => ({
         }
       }
     } catch (error) {
+      if (get().composerSession !== auth) return;
+      if (action === "clear") {
+        if (!ownsClearAttempt()) return;
+        const successor = successorWasRead();
+        set((state) => ({ composerScopes: { ...state.composerScopes,
+          [target]: { ...state.composerScopes[target], clearing: false } } }));
+        if (successor) return;
+      }
       set({ status: statusFromError(error) });
       throw error;
     }
