@@ -209,6 +209,94 @@ fn counter(process: &sysinfo::Process) -> Option<Counter> {
     })
 }
 
+/// sysinfo stops on *any* Process32NextW failure. Capture an independent
+/// snapshot before discovery and check exhaustion before changing ownership.
+#[cfg(windows)]
+fn process_walk() -> Option<impl FnMut() -> Result<(u32, u32), u32>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::tlhelp32::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: the process snapshot takes no pointers. On success the handle
+    // is uniquely owned and closed even if either walk fails.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    // SAFETY: PROCESSENTRY32W is plain integer data. Initialize its size
+    // before the first call and keep the buffer and snapshot alive throughout.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut read: unsafe extern "system" fn(_, _) -> _ = Process32FirstW;
+    Some(move || {
+        let ok = unsafe { read(snapshot.as_raw_handle().cast(), &mut entry) };
+        if ok == 0 {
+            // Read immediately, before any other Windows call.
+            return Err(unsafe { GetLastError() });
+        }
+        read = Process32NextW;
+        Ok((entry.th32ProcessID, entry.th32ParentProcessID))
+    })
+}
+
+/// Require a complete native walk and coverage of every owned PID and edge.
+/// Include the prior tracked set independently of current ancestry to protect
+/// reparented survivors. Unrelated processes can exit between snapshots.
+#[cfg(windows)]
+fn verify_walk(
+    system: &System,
+    previous: Option<&Inventory>,
+    key: &[AgentRoot],
+    markers: &Markers,
+    mut next: impl FnMut() -> Result<(u32, u32), u32>,
+    definitely_gone: impl Fn(u32) -> bool,
+) -> Option<()> {
+    use winapi::shared::winerror::ERROR_NO_MORE_FILES;
+    let app = std::process::id();
+    let mut saw_app = false;
+    let mut children = HashMap::<u32, Vec<u32>>::new();
+    let mut gaps = BTreeSet::new();
+    loop {
+        match next() {
+            Ok((pid, parent)) => {
+                saw_app |= pid == app;
+                if parent != 0 {
+                    children.entry(parent).or_default().push(pid);
+                }
+                let row = system.process(Pid::from_u32(pid));
+                if row.is_none_or(|p| p.parent().map_or(0, |id| id.as_u32()) != parent) {
+                    gaps.insert(pid);
+                }
+            }
+            Err(ERROR_NO_MORE_FILES) if saw_app => break,
+            Err(_) => return None,
+        }
+    }
+    if gaps.is_empty() {
+        return Some(());
+    }
+    let mut owned = BTreeSet::new();
+    let prior = previous
+        .into_iter()
+        .flat_map(|old| &old.tracked)
+        .map(|p| p.as_u32());
+    for pid in std::iter::once(app)
+        .chain(key.iter().filter_map(|root| root.pid))
+        .chain(prior)
+        .chain(markers.roots.values().flatten().copied())
+    {
+        collect_descendant_pids(pid, &children, &mut owned);
+    }
+    // An omitted live or unreadable process could be a previously unseen
+    // detached session marker. Only forgive positively exited, unrelated PIDs.
+    (owned.is_disjoint(&gaps) && gaps.into_iter().all(definitely_gone)).then_some(())
+}
+
 impl Collector {
     /// An absent row (or an unreadable start time) cannot establish a binding.
     /// Keep known identities over observation gaps, scoped to the same runtime.
@@ -359,6 +447,8 @@ impl Collector {
         };
         #[cfg(not(windows))]
         let _ = (sessions, discover);
+        #[cfg(windows)]
+        let walk = process_walk()?;
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         let app = std::process::id();
         system.process(Pid::from_u32(app))?;
@@ -367,12 +457,24 @@ impl Collector {
             self.logical_cpus = system.cpus().len().max(1);
         }
         #[cfg(windows)]
-        if discover {
-            self.markers = Some(Markers {
+        {
+            let fresh = discover.then(|| Markers {
                 sessions: sessions.to_vec(),
                 refreshed: Instant::now(),
                 roots: discover_markers(&system, sessions),
             });
+            let markers = fresh.as_ref().or(self.markers.as_ref())?;
+            verify_walk(
+                &system,
+                self.inventory.as_ref(),
+                &key,
+                markers,
+                walk,
+                crate::utils::process::process_is_definitely_gone,
+            )?;
+            if fresh.is_some() {
+                self.markers = fresh;
+            }
         }
         let mut children = HashMap::<u32, Vec<u32>>::new();
         let start = |pid| {
@@ -517,8 +619,36 @@ mod tests {
         assert!(collector.bind_roots(&root, |_| Some(43)).is_empty());
     }
 
+    #[derive(Clone, Copy)]
+    enum Walk {
+        #[cfg(windows)]
+        Interrupted,
+        #[cfg(windows)]
+        MissingChild,
+        #[cfg(windows)]
+        Reparented,
+        #[cfg(windows)]
+        WrongParent,
+        #[cfg(windows)]
+        DetachedMarker,
+        Complete,
+    }
+
     #[tokio::test]
     async fn warm_empty_trees_share_one_check_before_persisting_off() {
+        #[cfg(windows)]
+        {
+            check_warm_status(Walk::Interrupted).await;
+            check_warm_status(Walk::MissingChild).await;
+            check_warm_status(Walk::Reparented).await;
+            check_warm_status(Walk::WrongParent).await;
+            check_warm_status(Walk::DetachedMarker).await;
+        }
+        check_warm_status(Walk::Complete).await;
+    }
+
+    async fn check_warm_status(walk: Walk) {
+        let complete = matches!(walk, Walk::Complete);
         let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
         let state = AppState::new();
         let late = u32::MAX;
@@ -581,18 +711,70 @@ mod tests {
                         roots: HashMap::new(),
                     });
                 }
+                #[cfg(windows)]
+                if matches!(walk, Walk::Reparented) {
+                    let old = collector.inventory.as_mut().unwrap();
+                    old.children = Arc::new(HashMap::from([(empty, vec![empty - 1])]));
+                    old.tracked.push(Pid::from_u32(empty - 1));
+                    old.starts.insert(empty - 1, 1);
+                }
+                #[cfg(windows)]
+                let discover = matches!(walk, Walk::DetachedMarker);
+                #[cfg(not(windows))]
+                let discover = false;
+                #[cfg(windows)]
+                if discover {
+                    collector.markers.as_mut().unwrap().refreshed -= SESSION_ROOT_DISCOVERY_TTL;
+                }
                 let mut walks = 0;
                 let sample =
                     collector.refresh_with(&sessions, &roots, |collector, _, _, markers| {
-                        assert!(!markers);
+                        assert_eq!(markers, discover);
                         walks += 1;
+                        #[cfg(windows)]
+                        {
+                            use winapi::shared::winerror::{ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES};
+                            let parent = system.process(app)?.parent().map_or(0, |p| p.as_u32());
+                            // Both views include the app. The walk can still fail
+                            // before a child, or sysinfo can omit that child.
+                            let mut rows = [
+                                Ok((
+                                    app.as_u32(),
+                                    parent ^ u32::from(matches!(walk, Walk::WrongParent)),
+                                )),
+                                match walk {
+                                    Walk::Interrupted => Err(ERROR_BAD_LENGTH),
+                                    Walk::MissingChild => Ok((empty - 1, empty)),
+                                    Walk::WrongParent => Err(ERROR_NO_MORE_FILES),
+                                    // Only an exited PID outside the owned trees is benign.
+                                    Walk::Complete | Walk::Reparented | Walk::DetachedMarker => {
+                                        Ok((empty - 1, 1))
+                                    }
+                                },
+                                Err(ERROR_NO_MORE_FILES),
+                            ]
+                            .into_iter();
+                            verify_walk(
+                                &system,
+                                collector.inventory.as_ref(),
+                                &roots,
+                                collector.markers.as_ref()?,
+                                || rows.next().unwrap(),
+                                |_| !matches!(walk, Walk::DetachedMarker),
+                            )?;
+                        }
                         let inventory = collector.inventory.as_mut()?;
                         inventory.starts.retain(|&pid, _| pid == app.as_u32());
                         inventory.children = Arc::new(HashMap::from([(late, vec![app.as_u32()])]));
                         Some(())
                     });
                 assert_eq!(walks, 1);
-                assert!(sample.as_ref().unwrap().uncertain.is_empty());
+                if complete {
+                    assert!(sample.as_ref().unwrap().uncertain.is_empty());
+                } else {
+                    assert!(sample.is_none());
+                    assert_eq!(collector.inventory.as_ref().unwrap().starts[&empty], 1);
+                }
                 sample
             })
             .await;
@@ -602,7 +784,11 @@ mod tests {
         assert!(follow_up.deferred.is_empty());
         for (session, status, pid) in [
             ("late", "Processing...", Some(i64::from(late))),
-            ("empty", "Off", None),
+            if complete {
+                ("empty", "Off", None)
+            } else {
+                ("empty", "Processing...", Some(i64::from(empty)))
+            },
         ] {
             assert_eq!(
                 metrics

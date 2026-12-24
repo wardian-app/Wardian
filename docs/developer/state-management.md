@@ -39,7 +39,14 @@ and invalidates on session membership changes.
 When a cached tree loses its last sampled process, one structural refresh
 checks all such trees for surviving children before publishing Off. It shares
 the original time budget and leaves Windows marker discovery on its own
-schedule. A previously empty tree cannot repeat a negative from cache.
+schedule. On Windows a separate Tool Help snapshot must reach normal
+exhaustion. Discovery must cover its PIDs and parent edges for current
+trees and previously tracked processes, including reparented descendants.
+Only confirmed exits outside these trees may be missing, since an unobserved
+process could carry a session marker. An interrupted walk or unresolved
+disagreement leaves liveness unknown and preserves
+the previous inventory, status and last PID. A previously empty tree cannot
+repeat a negative from cache.
 The managed child must confirm the root PID before its first observed start
 time can establish ownership. Unconfirmed or incomplete samples cannot
 establish inactivity.
