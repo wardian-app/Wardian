@@ -9,22 +9,44 @@ pub mod schedule;
 pub mod session_close;
 
 use crate::delivery::admission::AgentAdmission;
+use crate::state::resource_admission::{StartIdentity, WorkflowPhase};
 use resolve::{AgentBinding, PlannedAgentRoute};
 use runner::LiveAdmission;
-use runner::{AgentRunSpec, AgentRunner, InboxAgentDispatch, LiveAgentRunSpec, LiveAgentRunner};
+use runner::{
+    AgentRunSpec, AgentRunner, InboxAgentDispatch, LiveAgentRunSpec, LiveAgentRunner,
+    TauriHeadlessAgentRunner,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tauri::Manager;
+use wardian_core::conversation_lease::{
+    acquire_lease, ConversationLease, PersistedConversationLeaseGuard,
+};
 use wardian_core::engine::{
     AgentTaskRequest, ChosenPort, DecisionRequest, MemoryCommitRequest, MessageSendRequest,
     NotifyRequest, ScriptRequest, ShellRequest, StepError, StepExecutor, StepOutput,
 };
 use wardian_core::models::{
-    AgentConfig, AutomationAssignments, AutomationRoleAssignment, InvocationKind,
+    AgentConfig, AutomationAssignments, AutomationRoleAssignment, BusyPolicy, InvocationKind,
 };
+use wardian_core::resource_admission::AdmissionRequest;
+
+#[derive(Clone, Copy)]
+struct PromptSite<'a> {
+    node: &'a str,
+    loop_iteration: Option<u32>,
+    phase: WorkflowPhase,
+    interrupted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WorkflowStartRequest {
+    request: AdmissionRequest,
+    interrupted: bool,
+}
 
 /// The real StepExecutor: drives headless agents and local side effects for one
 /// automation run.
@@ -180,16 +202,57 @@ impl LiveStepExecutor {
         })
     }
 
+    fn start_request(
+        &self,
+        site: PromptSite<'_>,
+        cwd: &Path,
+        config: Option<&AgentConfig>,
+        provider: &str,
+        prompt: &str,
+    ) -> Result<Option<WorkflowStartRequest>, StepError> {
+        if self.notification_app.is_none() {
+            return Ok(None);
+        }
+        let (blueprint_id, run_id) = self
+            .automation_origin
+            .as_ref()
+            .ok_or_else(|| StepError::new("Provider start requires a durable automation run"))?;
+        let project_root = config
+            .and_then(|config| config.git_worktree_source.as_deref())
+            .map_or(cwd, Path::new);
+        StartIdentity::Workflow {
+            blueprint_id,
+            run_id,
+            node: site.node,
+            loop_iteration: site.loop_iteration,
+            phase: site.phase,
+        }
+        .request(
+            self.memory_principal.as_deref(),
+            project_root,
+            provider,
+            prompt.as_bytes(),
+        )
+        .map(|request| {
+            Some(WorkflowStartRequest {
+                request,
+                interrupted: site.interrupted,
+            })
+        })
+        .map_err(|error| StepError::new(error.to_string()))
+    }
+
     async fn run_prompt(
         &self,
-        node: &str,
+        site: PromptSite<'_>,
         agent_ref: &str,
         prompt: String,
     ) -> Result<String, StepError> {
+        let node = site.node;
         let role = assignment_role_name(agent_ref);
         if let Some(assignment) = self.assignments.get(&role) {
             return self
-                .run_assigned_prompt(node, agent_ref, &role, assignment, prompt)
+                .run_assigned_prompt(site, agent_ref, &role, assignment, prompt)
                 .await;
         }
 
@@ -217,7 +280,7 @@ impl LiveStepExecutor {
             };
             return self
                 .run_agent_binding_prompt(
-                    node,
+                    site,
                     agent_ref,
                     agent_ref,
                     &resolved.session_id,
@@ -242,6 +305,13 @@ impl LiveStepExecutor {
             &role
         };
         let inbox_agent = self.inbox_agent_dispatch(&session_id, resolved.config.as_ref(), name);
+        let start_request = self.start_request(
+            site,
+            &resolved.cwd,
+            resolved.config.as_ref(),
+            &resolved.provider,
+            &prompt,
+        )?;
 
         self.runner
             .run(AgentRunSpec {
@@ -256,6 +326,7 @@ impl LiveStepExecutor {
                 lease_owner: None,
                 temporary_origin: self.temporary_origin(node),
                 inbox_agent,
+                start_request,
             })
             .await
             .map_err(StepError::new)
@@ -263,12 +334,13 @@ impl LiveStepExecutor {
 
     async fn run_assigned_prompt(
         &self,
-        node: &str,
+        site: PromptSite<'_>,
         agent_ref: &str,
         role: &str,
         assignment: &AutomationRoleAssignment,
         prompt: String,
     ) -> Result<String, StepError> {
+        let node = site.node;
         match assignment {
             AutomationRoleAssignment::TemporaryProvider {
                 provider,
@@ -318,6 +390,8 @@ impl LiveStepExecutor {
                 };
                 let name = if role.is_empty() { provider } else { role };
                 let inbox_agent = self.inbox_agent_dispatch(&session_id, None, name);
+                let start_request =
+                    self.start_request(site, &cwd, Some(&config_override), provider, &prompt)?;
                 self.runner
                     .run(AgentRunSpec {
                         node: node.to_string(),
@@ -336,6 +410,7 @@ impl LiveStepExecutor {
                         lease_owner: None,
                         temporary_origin: self.temporary_origin(node),
                         inbox_agent,
+                        start_request,
                     })
                     .await
                     .map_err(StepError::new)
@@ -351,7 +426,7 @@ impl LiveStepExecutor {
                     ))
                 })?;
                 self.run_agent_binding_prompt(
-                    node,
+                    site,
                     agent_ref,
                     role,
                     agent_id,
@@ -368,15 +443,16 @@ impl LiveStepExecutor {
     #[allow(clippy::too_many_arguments)]
     async fn run_agent_binding_prompt(
         &self,
-        node: &str,
+        site: PromptSite<'_>,
         agent_ref: &str,
         role: &str,
         agent_id: &str,
         agent: &AgentBinding,
         conversation: wardian_core::models::AgentConversationMode,
-        busy_policy: wardian_core::models::BusyPolicy,
+        busy_policy: BusyPolicy,
         prompt: String,
     ) -> Result<String, StepError> {
+        let node = site.node;
         let admission = if let Some(app) = &self.notification_app {
             crate::control::registered_agent_admission(&app.state(), &agent.session_id)
                 .await
@@ -436,13 +512,25 @@ impl LiveStepExecutor {
                 crate::utils::logging::log_debug(&format!(
                     "[automation] node {node}: background-resuming assigned agent {agent_id}"
                 ));
-                self.run_background_resume(node, agent, prompt).await
+                let resume_session = agent
+                    .resume_session
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        StepError::new(format!(
+                            "agent {} has no saved provider conversation for background resume",
+                            agent.session_id
+                        ))
+                    })?;
+                self.run_background(site, agent, Some(resume_session), busy_policy, prompt)
+                    .await
             }
             PlannedAgentRoute::BackgroundFresh => {
                 crate::utils::logging::log_debug(&format!(
                     "[automation] node {node}: running assigned agent {agent_id} as a fresh background conversation"
                 ));
-                self.run_background_fresh(node, agent, prompt).await
+                self.run_background(site, agent, None, busy_policy, prompt)
+                    .await
             }
             PlannedAgentRoute::Rejected(reason) => Err(StepError::new(format!(
                 "automation role {role} cannot run on {agent_id}: {}",
@@ -457,117 +545,75 @@ impl LiveStepExecutor {
         }
     }
 
-    async fn run_background_resume(
+    async fn run_background(
         &self,
-        node: &str,
+        site: PromptSite<'_>,
         agent: &AgentBinding,
+        resume_session: Option<String>,
+        busy_policy: BusyPolicy,
         prompt: String,
     ) -> Result<String, StepError> {
-        let resume_session = agent
-            .resume_session
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| {
-                StepError::new(format!(
-                    "agent {} has no saved provider conversation for background resume",
-                    agent.session_id
-                ))
-            })?;
-        let lease = acquire_background_agent_lease(
+        let node = site.node;
+        let start_request = self.start_request(
+            site,
+            &agent.cwd,
+            agent.config.as_ref(),
+            &agent.provider,
+            &prompt,
+        )?;
+        let invocation = start_request.as_ref().map_or_else(
+            || format!("{}/{node}", self.owner_id),
+            |start| start.request.key.clone(),
+        );
+        let lease = background_agent_lease(
             agent,
-            &resume_session,
-            &format!("{}/{}", self.owner_id, node),
+            resume_session.as_deref().unwrap_or_default(),
+            &invocation,
             node,
-            "background_resume",
-        )
-        .map_err(StepError::new)?;
-        let mut lease_guard =
-            wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
-        lease_guard.retain_on_drop();
-
-        let result = self
-            .runner
-            .run(AgentRunSpec {
-                node: node.to_string(),
-                provider: agent.provider.clone(),
-                cwd: agent.cwd.clone(),
-                prompt,
-                session_id: agent.session_id.clone(),
-                agent_session_id: Some(agent.session_id.clone()),
-                resume_session: Some(resume_session),
-                config_override: agent.config.clone(),
-                lease_owner: Some(lease_guard.owner().clone()),
-                temporary_origin: None,
-                inbox_agent: self.inbox_agent_dispatch(
-                    &agent.session_id,
-                    agent.config.as_ref(),
-                    &agent.session_id,
-                ),
-            })
-            .await;
-
-        let release_result = lease_guard.release();
-        match (result, release_result) {
-            (Ok(response), Err(error)) => {
-                crate::utils::logging::log_debug(&format!(
-                    "[automation] background resume completed but lease cleanup remains pending until the guard retries it or the lease expires: {error}"
-                ));
-                Ok(response)
-            }
-            (Err(run_error), Err(release_error)) => Err(StepError::new(format!(
-                "{run_error}; additionally failed to release conversation lease: {release_error}"
-            ))),
-            (result, Ok(())) => result.map_err(StepError::new),
+            if resume_session.is_some() {
+                "background_resume"
+            } else {
+                "background_fresh"
+            },
+        );
+        let mut spec = AgentRunSpec {
+            node: node.to_string(),
+            provider: agent.provider.clone(),
+            cwd: agent.cwd.clone(),
+            prompt,
+            // A fresh provider conversation has a synthetic session; the real
+            // agent still owns the invocation and the conversation lease.
+            session_id: if resume_session.is_some() {
+                agent.session_id.clone()
+            } else {
+                fresh_background_session_id(&self.owner_id, node)
+            },
+            agent_session_id: Some(agent.session_id.clone()),
+            resume_session,
+            config_override: agent.config.clone(),
+            lease_owner: None,
+            temporary_origin: None,
+            start_request,
+            inbox_agent: self.inbox_agent_dispatch(
+                &agent.session_id,
+                agent.config.as_ref(),
+                &agent.session_id,
+            ),
+        };
+        if let Some(app) = &self.notification_app {
+            return TauriHeadlessAgentRunner::run_registered(app, spec, lease, busy_policy).await;
         }
-    }
 
-    async fn run_background_fresh(
-        &self,
-        node: &str,
-        agent: &AgentBinding,
-        prompt: String,
-    ) -> Result<String, StepError> {
-        let lease = acquire_background_agent_lease(
-            agent,
-            "",
-            &format!("{}/{}", self.owner_id, node),
-            node,
-            "background_fresh",
-        )
-        .map_err(StepError::new)?;
-        let mut lease_guard =
-            wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
+        // App-less executors inject a runner and exercise the standalone lease contract.
+        acquire_lease(lease.clone(), &lease.started_at).map_err(StepError::new)?;
+        let mut lease_guard = PersistedConversationLeaseGuard::new(&lease);
         lease_guard.retain_on_drop();
-
-        let result = self
-            .runner
-            .run(AgentRunSpec {
-                node: node.to_string(),
-                provider: agent.provider.clone(),
-                cwd: agent.cwd.clone(),
-                prompt,
-                // Keep the provider conversation distinct from the registered
-                // agent while the lease and lifecycle gate remain attached to
-                // that agent's real session id.
-                session_id: fresh_background_session_id(&self.owner_id, node),
-                agent_session_id: Some(agent.session_id.clone()),
-                resume_session: None,
-                config_override: agent.config.clone(),
-                lease_owner: Some(lease_guard.owner().clone()),
-                temporary_origin: None,
-                inbox_agent: self.inbox_agent_dispatch(
-                    &agent.session_id,
-                    agent.config.as_ref(),
-                    &agent.session_id,
-                ),
-            })
-            .await;
-
-        let release_result = lease_guard.release();
-        match (result, release_result) {
+        spec.lease_owner = Some(lease_guard.owner().clone());
+        let result = self.runner.run(spec).await;
+        match (result, lease_guard.release()) {
             (Ok(response), Err(error)) => {
                 crate::utils::logging::log_debug(&format!(
-                    "[automation] fresh background run completed but lease cleanup remains pending until the guard retries it or the lease expires: {error}"
+                    "[automation] background run completed but lease cleanup remains pending until the guard retries it or the lease expires: {error}"
                 ));
                 Ok(response)
             }
@@ -642,17 +688,17 @@ fn sanitize_session_component(value: &str) -> String {
     }
 }
 
-fn acquire_background_agent_lease(
+fn background_agent_lease(
     agent: &AgentBinding,
     resume_session: &str,
     owner_id: &str,
     node: &str,
     mode: &str,
-) -> Result<wardian_core::conversation_lease::ConversationLease, String> {
+) -> ConversationLease {
     let now = chrono::Utc::now();
     let now_rfc3339 = now.to_rfc3339();
     let expires_at = (now + chrono::Duration::minutes(20)).to_rfc3339();
-    let lease = wardian_core::conversation_lease::ConversationLease {
+    ConversationLease {
         agent_id: agent.session_id.clone(),
         provider: agent.provider.clone(),
         resume_session: resume_session.to_string(),
@@ -664,9 +710,7 @@ fn acquire_background_agent_lease(
         started_at: now_rfc3339.clone(),
         heartbeat_at: now_rfc3339,
         expires_at,
-    };
-    wardian_core::conversation_lease::acquire_lease(lease.clone(), &lease.started_at)?;
-    Ok(lease)
+    }
 }
 
 impl StepExecutor for LiveStepExecutor {
@@ -680,7 +724,13 @@ impl StepExecutor for LiveStepExecutor {
     {
         Box::pin(async move {
             let prompt = prompt_for_agent_task(req.prompt, req.output_schema.as_deref());
-            let response = self.run_prompt(&req.node, &req.agent, prompt).await?;
+            let site = PromptSite {
+                node: &req.node,
+                loop_iteration: req.loop_iteration,
+                phase: WorkflowPhase::Prompt,
+                interrupted: req.interrupted_visit,
+            };
+            let response = self.run_prompt(site, &req.agent, prompt).await?;
             output::extract_structured_output(&response, req.output_schema.as_deref())
                 .map(StepOutput)
                 .map_err(StepError::new)
@@ -700,12 +750,14 @@ impl StepExecutor for LiveStepExecutor {
                 "\n\nRespond with exactly one of: {}",
                 req.choices.join(", ")
             );
+            let site = PromptSite {
+                node: &req.node,
+                loop_iteration: req.loop_iteration,
+                phase: WorkflowPhase::Prompt,
+                interrupted: req.interrupted_visit,
+            };
             let response = self
-                .run_prompt(
-                    &req.node,
-                    &req.agent,
-                    format!("{}{}", req.prompt, choices_line),
-                )
+                .run_prompt(site, &req.agent, format!("{}{}", req.prompt, choices_line))
                 .await?;
 
             if let Some(port) = output::parse_decision_port(&response, &req.choices) {
@@ -717,7 +769,12 @@ impl StepExecutor for LiveStepExecutor {
                 req.prompt,
                 req.choices.join(", ")
             );
-            let response = self.run_prompt(&req.node, &req.agent, strict).await?;
+            let repair = PromptSite {
+                phase: WorkflowPhase::DecisionRepair,
+                interrupted: false,
+                ..site
+            };
+            let response = self.run_prompt(repair, &req.agent, strict).await?;
             output::parse_decision_port(&response, &req.choices)
                 .map(ChosenPort)
                 .ok_or_else(|| {
@@ -955,6 +1012,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "p".into(),
                 output_schema: None,
@@ -1182,6 +1241,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: Some(r#"{"decision":"string","reason":"string"}"#.into()),
@@ -1198,6 +1259,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: Some(r#"{"decision":"string","reason":"string"}"#.into()),
@@ -1237,6 +1300,8 @@ mod tests {
 
         exec.run_agent_task(AgentTaskRequest {
             node: "plan".into(),
+            loop_iteration: None,
+            interrupted_visit: false,
             agent: "role:Coder".into(),
             prompt: "analyze".into(),
             output_schema: Some(r#"{"decision":"string","reason":"string"}"#.into()),
@@ -1255,6 +1320,8 @@ mod tests {
         let port = exec
             .run_decision(DecisionRequest {
                 node: "router".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:x".into(),
                 prompt: "p".into(),
                 choices: vec!["approve".into(), "deny".into()],
@@ -1270,6 +1337,8 @@ mod tests {
         let res = exec
             .run_decision(DecisionRequest {
                 node: "router".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:x".into(),
                 prompt: "p".into(),
                 choices: vec!["approve".into(), "deny".into()],
@@ -1312,6 +1381,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1361,6 +1432,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1409,6 +1482,8 @@ mod tests {
         let error = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1475,6 +1550,8 @@ mod tests {
         let output = exec
             .run_agent_task(AgentTaskRequest {
                 node: "review".to_string(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Reviewer".to_string(),
                 prompt: "review the project".to_string(),
                 output_schema: None,
@@ -1516,6 +1593,8 @@ mod tests {
         let output = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".to_string(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Planner".to_string(),
                 prompt: "plan the project".to_string(),
                 output_schema: None,
@@ -1623,6 +1702,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1696,6 +1777,8 @@ mod tests {
         let out = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1748,6 +1831,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,
@@ -1791,6 +1876,8 @@ mod tests {
         let err = exec
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:Coder".into(),
                 prompt: "return json".into(),
                 output_schema: None,

@@ -14,9 +14,10 @@ use wardian_core::control::{
 use wardian_core::conversation_lease::ConversationLeaseOwner;
 use wardian_core::models::AgentConfig;
 
-use super::registered_process::{
-    RegisteredProcessOwnership, RegisteredProcessStart, RegisteredStartTarget,
-};
+#[cfg(test)]
+use super::registered_process::RegisteredStartTarget;
+use super::registered_process::{RegisteredProcessOwnership, RegisteredProcessStart};
+use crate::state::resource_admission::ResourceTicket;
 
 #[derive(Debug, Clone)]
 pub struct HeadlessProcessPromptRequest {
@@ -44,12 +45,52 @@ pub struct HeadlessProcessPromptResult {
     _ownership: Option<Arc<RegisteredProcessOwnership>>,
 }
 
-pub(crate) async fn run_headless_process_prompt_with_authority(
+enum ProcessAdmission {
+    Temporary(Box<ResourceTicket>),
+    Registered(Box<RegisteredProcessStart>),
+    #[cfg(test)]
+    Fixture(Option<RegisteredStartTarget>),
+}
+
+pub(crate) async fn run_temporary_headless_process_prompt(
+    state: &crate::state::AppState,
+    request: HeadlessProcessPromptRequest,
+    after_spawn: Option<&(dyn Fn() + Sync)>,
+    capacity: ResourceTicket,
+) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+    run_headless_process_prompt(
+        state,
+        request,
+        None,
+        after_spawn,
+        ProcessAdmission::Temporary(Box::new(capacity)),
+    )
+    .await
+}
+
+pub(crate) async fn run_headless_process_prompt_with_capacity(
     state: &crate::state::AppState,
     request: HeadlessProcessPromptRequest,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
     after_spawn: Option<&(dyn Fn() + Sync)>,
-    registered_identity: Option<RegisteredStartTarget>,
+    registered: RegisteredProcessStart,
+) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+    run_headless_process_prompt(
+        state,
+        request,
+        client_send_authority,
+        after_spawn,
+        ProcessAdmission::Registered(Box::new(registered)),
+    )
+    .await
+}
+
+async fn run_headless_process_prompt(
+    state: &crate::state::AppState,
+    request: HeadlessProcessPromptRequest,
+    client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    after_spawn: Option<&(dyn Fn() + Sync)>,
+    admission: ProcessAdmission,
 ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
     let has_client_send_authority = client_send_authority.is_some();
     let interaction = match request.interaction_id.clone() {
@@ -71,11 +112,26 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
             .map_err(|error| error.to_string())?,
     };
 
+    let coupled = match &admission {
+        ProcessAdmission::Registered(registered) => Some(registered.as_ref()),
+        _ => None,
+    };
     let now = chrono::Utc::now().to_rfc3339();
     let mut attempt = InteractionDeliveryAttemptRecord {
-        id: format!("att_{}", uuid::Uuid::new_v4().simple()),
+        id: coupled
+            .and_then(RegisteredProcessStart::coupled_attempt_id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("att_{}", uuid::Uuid::new_v4().simple())),
         interaction_id: interaction.id.clone(),
-        target_session_id: request.session_id.clone(),
+        target_session_id: if coupled.is_some() {
+            request
+                .memory_agent_id
+                .as_ref()
+                .unwrap_or(&request.session_id)
+        } else {
+            &request.session_id
+        }
+        .clone(),
         transport: DeliveryTransportKind::HeadlessProcess,
         generation: 0,
         runtime_state: "headless_process".into(),
@@ -106,20 +162,25 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
             after_spawn();
         }
     };
+    let mut temporary_capacity = None;
     let registered = match (
-        registered_identity,
+        admission,
         request.config_override.as_ref(),
         request.lease_owner.as_ref(),
     ) {
-        (Some(identity), Some(config), Some(lease))
-            if request.provider == config.provider
-                && request.memory_agent_id.as_deref() == Some(config.session_id.as_str())
-                && request.cwd
-                    == crate::utils::fs::resolve_cwd(&config.folder, &config.session_id)
-                && request.resume_session.as_deref().is_none_or(|resume| {
-                    request.session_id == config.session_id
-                        && config.resume_session.as_deref() == Some(resume)
-                }) =>
+        (ProcessAdmission::Registered(start), Some(config), Some(lease))
+            if start.coupled_matches(&interaction.id, config, lease)
+                && registered_request_matches(&request, config) =>
+        {
+            Ok(Some(*start))
+        }
+        (ProcessAdmission::Temporary(ticket), _, None) => {
+            temporary_capacity = Some(*ticket);
+            Ok(None)
+        }
+        #[cfg(test)]
+        (ProcessAdmission::Fixture(Some(identity)), Some(config), Some(lease))
+            if registered_request_matches(&request, config) =>
         {
             RegisteredProcessStart::prepare(
                 state,
@@ -132,7 +193,8 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
             .await
             .map(Some)
         }
-        (None, _, None) => Ok(None),
+        #[cfg(test)]
+        (ProcessAdmission::Fixture(None), _, None) => Ok(None),
         _ => Err(crate::manager::HeadlessRunError::definite(
             "Registered process start requires exact identity, settings and lease ownership",
         )),
@@ -161,12 +223,19 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
                 },
                 client_send_authority,
                 registered.as_ref(),
+                temporary_capacity.map(|ticket| (ticket, attempt.id.as_str())),
             )
             .await
         }
         Err(error) => Err(error),
     };
 
+    let value = value.and_then(|value| {
+        if let Some(owner) = &ownership {
+            owner.record_provider_acceptance()?;
+        }
+        Ok(value)
+    });
     match value {
         Ok(value) => {
             let provider_session_id = value
@@ -243,6 +312,19 @@ pub(crate) async fn run_headless_process_prompt_with_authority(
     }
 }
 
+fn registered_request_matches(
+    request: &HeadlessProcessPromptRequest,
+    config: &AgentConfig,
+) -> bool {
+    request.provider == config.provider
+        && request.memory_agent_id.as_deref() == Some(config.session_id.as_str())
+        && request.cwd == crate::utils::fs::resolve_cwd(&config.folder, &config.session_id)
+        && request.resume_session.as_deref().is_none_or(|resume| {
+            request.session_id == config.session_id
+                && config.resume_session.as_deref() == Some(resume)
+        })
+}
+
 pub(crate) fn sanitize_headless_error(error: &str, prompt: &str) -> String {
     let mut diagnostic = error.replace(['\r', '\n'], " ");
     let trimmed_prompt = prompt.trim();
@@ -267,9 +349,26 @@ pub(crate) fn sanitize_headless_error(error: &str, prompt: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use wardian_core::control::{DeliveryTransportKind, InteractionBodyRef};
+
+    pub(crate) async fn run_headless_process_prompt_with_authority(
+        state: &crate::state::AppState,
+        request: HeadlessProcessPromptRequest,
+        client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+        after_spawn: Option<&(dyn Fn() + Sync)>,
+        registered_identity: Option<RegisteredStartTarget>,
+    ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+        super::run_headless_process_prompt(
+            state,
+            request,
+            client_send_authority,
+            after_spawn,
+            ProcessAdmission::Fixture(registered_identity),
+        )
+        .await
+    }
 
     async fn run_headless_process_prompt(
         state: &crate::state::AppState,

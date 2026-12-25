@@ -912,7 +912,7 @@ console.log(JSON.stringify({ response: 'headless completed' }));
         {
             let _mock = MockScriptEnv(std::env::var_os("WARDIAN_MOCK_SCRIPT"));
             std::env::set_var("WARDIAN_MOCK_SCRIPT", &script);
-            crate::delivery::headless_process::run_headless_process_prompt_with_authority(
+            crate::delivery::headless_process::tests::run_headless_process_prompt_with_authority(
                 &app_state,
                 crate::delivery::HeadlessProcessPromptRequest {
                     node: "remote".into(),

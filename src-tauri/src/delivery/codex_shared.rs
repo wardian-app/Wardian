@@ -1290,6 +1290,16 @@ impl CodexSharedClient {
             })?;
         receipt.provider_turn_id = Some(turn_id.to_owned());
         receipt.message_id = Some(message_id.to_owned());
+        if let Some(ownership) = self.registered_writer.get() {
+            let ownership = ownership.upgrade().ok_or_else(|| {
+                CodexSharedError::uncertain(
+                    "Registered Codex ownership disappeared before acceptance publication",
+                )
+            })?;
+            ownership
+                .record_acceptance_for_interaction(message_id)
+                .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
+        }
         Ok(receipt)
     }
 

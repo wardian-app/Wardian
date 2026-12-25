@@ -153,6 +153,36 @@ impl InteractionState {
         live: bool,
     ) -> Result<Option<store::TaskClaim>, AgentMessagingError> {
         let _mutation = self.mutation_lock.lock().await;
+        self.require_current_task_generation(recipient, expected_generation)
+            .await?;
+        let fences = self.host_task_fences.lock().await;
+        store::with_db(|conn| {
+            store::claim_next_task_matching(conn, recipient, expected_generation, |id, _| {
+                live && fences.get(id).is_some_and(AutomationTaskFence::is_open)
+            })
+        })
+    }
+
+    /// Commit exactly the task the offline route reserved resources to start.
+    pub(crate) async fn claim_exact_background_task(
+        &self,
+        recipient: &str,
+        expected_generation: u64,
+        expected_id: &str,
+    ) -> Result<Option<store::TaskClaim>, AgentMessagingError> {
+        let _mutation = self.mutation_lock.lock().await;
+        self.require_current_task_generation(recipient, expected_generation)
+            .await?;
+        store::with_db(|conn| {
+            store::claim_exact_background_task(conn, recipient, expected_generation, expected_id)
+        })
+    }
+
+    async fn require_current_task_generation(
+        &self,
+        recipient: &str,
+        expected_generation: u64,
+    ) -> Result<(), AgentMessagingError> {
         if self.deleted_sessions.lock().await.contains(recipient)
             || self
                 .current_provider_input_generation(recipient)
@@ -165,12 +195,7 @@ impl InteractionState {
                 "Runtime generation changed before delivery.",
             ));
         }
-        let fences = self.host_task_fences.lock().await;
-        store::with_db(|conn| {
-            store::claim_next_task_matching(conn, recipient, expected_generation, |id, _| {
-                live && fences.get(id).is_some_and(AutomationTaskFence::is_open)
-            })
-        })
+        Ok(())
     }
 
     pub(crate) async fn automation_task_fence(

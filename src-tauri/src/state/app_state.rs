@@ -78,6 +78,8 @@ pub struct AppState {
     pub agent_name_reservations: Mutex<HashSet<String>>,
     /// Durable spawn workers run independently of control-client lifetimes.
     pub spawn_operation_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) resource_admission:
+        Arc<once_cell::sync::OnceCell<Arc<super::resource_admission::ResourceAdmission>>>,
     pub agent_lifecycle_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub delivery_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// One durable attachment index per desktop runtime; opened lazily off-thread.
@@ -573,6 +575,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             workbench_io_lock: Arc::new(Mutex::new(())),
+            resource_admission: Arc::new(once_cell::sync::OnceCell::new()),
             queue_io_lock: Mutex::new(()),
             queue_loaded_snapshot: Mutex::new(None),
             agents: Arc::new(Mutex::new(HashMap::new())),

@@ -1153,11 +1153,34 @@ pub fn claim_next_task_matching(
     generation: u64,
     host_eligible: impl Fn(&str, u64) -> bool,
 ) -> Result<Option<TaskClaim>> {
+    claim_selected_task(conn, recipient, generation, None, host_eligible)
+}
+
+/// Claim the head only when it is still the task selected before admission.
+pub fn claim_exact_background_task(
+    conn: &Connection,
+    recipient: &str,
+    generation: u64,
+    expected_id: &str,
+) -> Result<Option<TaskClaim>> {
+    claim_selected_task(conn, recipient, generation, Some(expected_id), |_, _| false)
+}
+
+fn claim_selected_task(
+    conn: &Connection,
+    recipient: &str,
+    generation: u64,
+    expected_id: Option<&str>,
+    host_eligible: impl Fn(&str, u64) -> bool,
+) -> Result<Option<TaskClaim>> {
     let tx = conn.unchecked_transaction()?;
     let id = next_claimable_task_id(&tx, recipient, generation, host_eligible)?;
     let Some(id) = id else {
         return Ok(None);
     };
+    if expected_id.is_some_and(|expected| expected != id) {
+        return Ok(None);
+    }
     let token = new_id("claim");
     let changed = tx.execute(
         "UPDATE agent_message_delivery SET owner='dispatching',generation=?2,claim_token=?3,

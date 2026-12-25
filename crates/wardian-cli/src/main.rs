@@ -5,6 +5,7 @@ mod artifact;
 mod automation_invoker;
 mod automation_replay;
 mod browser;
+mod delivery_admission;
 mod disk;
 pub(crate) mod early_commands;
 mod errors;
@@ -79,7 +80,7 @@ fn run() -> i32 {
         Command::Telemetry(args) => telemetry::handle_telemetry(args),
         Command::Graph(args) => graph::handle_graph(args),
         Command::Message(_) => unreachable!("messaging runs without local migrations"),
-        Command::Delivery(args) => handle_delivery(args),
+        Command::Delivery(args) => delivery_admission::handle_delivery(args),
         Command::Notify(args) => handle_notify(args),
         Command::Remote(_) => unreachable!("remote control runs without local migrations"),
     };
@@ -1422,26 +1423,6 @@ fn handle_notify(args: NotifyArgs) -> Result<String, CliError> {
         created
     };
     serde_json::to_string(&response)
-        .map(|json| format!("{json}\n"))
-        .map_err(|error| CliError::generic(error.to_string()))
-}
-
-fn handle_delivery(args: DeliveryArgs) -> Result<String, CliError> {
-    let value = match args.command {
-        DeliveryCommand::Show {
-            interaction_id,
-            evidence_limit,
-        } => live::delivery_get(&interaction_id, evidence_limit)
-            .and_then(|response| serde_json::to_value(response).map_err(std::io::Error::other)),
-        DeliveryCommand::Cancel { interaction_id } => live::delivery_cancel(&interaction_id)
-            .and_then(|response| serde_json::to_value(response).map_err(std::io::Error::other)),
-        DeliveryCommand::Withdraw { interaction_id } => live::delivery_withdraw(&interaction_id)
-            .and_then(|response| serde_json::to_value(response).map_err(std::io::Error::other)),
-        DeliveryCommand::Capabilities { target } => live::delivery_capabilities(&target)
-            .and_then(|response| serde_json::to_value(response).map_err(std::io::Error::other)),
-    }
-    .map_err(control_error)?;
-    serde_json::to_string(&value)
         .map(|json| format!("{json}\n"))
         .map_err(|error| CliError::generic(error.to_string()))
 }

@@ -1,5 +1,11 @@
 //! Leased background message execution and native Codex dispatch.
 use super::*;
+use crate::delivery::registered_process::{
+    capacity::{CapacityStartError, CapacityStartRequest},
+    RegisteredProcessStart,
+};
+use crate::state::resource_admission::{ResourceWaitError, StartIdentity};
+use wardian_core::resource_admission::WaitingReason;
 
 /// Records the lease-derived status that the roster, telemetry, and CLI
 /// snapshots expose during a headless run. The underlying persisted status is
@@ -104,22 +110,82 @@ pub(super) async fn deliver_headless_message(
         parent_interaction_id,
         client_send_authority,
     } = request;
-    // Direct offline delivery runs a provider against the target agent's
-    // workspace. Hold the same home-wide shared guard as automation drives
-    // before taking a conversation lease, so a managed-worktree deletion
-    // cannot remove that workspace before or during provider execution.
-    let _headless_execution =
-        match wardian_core::automation_execution_lock::acquire_headless_execution_guard() {
-            Ok(guard) => guard,
-            Err(error) => {
-                let detail = headless_message_failure_detail(
-                    info,
-                    interaction_id,
-                    input_mode,
-                    queue_policy,
-                    "headless_execution_blocked",
-                    error,
-                );
+    drop(lifecycle_guard);
+    let deadline = match codex_background::startup_deadline(
+        orchestration.and_then(|options| options.deadline_at.as_deref()),
+        timeout,
+    ) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            return HeadlessMessageDelivery::Completed(Box::new(native_delivery_failure_detail(
+                info,
+                interaction_id,
+                input_mode,
+                queue_policy,
+                &error,
+            )))
+        }
+    };
+    let admission = direct_start_request(info, interaction_id, origin, prompt.as_bytes());
+    let start = match admission {
+        Ok(admission) => {
+            RegisteredProcessStart::claim_capacity(
+                state,
+                info.registered_start_target(),
+                &info.config,
+                CapacityStartRequest {
+                    admission,
+                    interaction_id: interaction_id.to_owned(),
+                    attempt_id: None,
+                    lease: draft_headless_message_lease(info, interaction_id),
+                    workspace: info.cwd.clone(),
+                    deadline: queue_policy.is_queue_if_busy().then_some(deadline.0),
+                    interrupted: false,
+                },
+                || false,
+            )
+            .await
+        }
+        Err(error) => Err(CapacityStartError::from(ResourceWaitError::from(error))),
+    };
+    let (start, lifecycle_guard) = match start {
+        Ok(start) => start,
+        Err(CapacityStartError::Wait(ResourceWaitError::Waiting(
+            WaitingReason::ConversationBusy,
+        ))) => {
+            return HeadlessMessageDelivery::Rejected(
+                Box::new(
+                    delivery_target_info(state, &info.uuid)
+                        .await
+                        .unwrap_or_else(|_| info.clone()),
+                ),
+                "conversation_leased",
+            );
+        }
+        Err(error) => {
+            let existing_admission = matches!(
+                &error,
+                CapacityStartError::Wait(ResourceWaitError::Existing(_))
+            );
+            let error = error.into_headless();
+            let mut detail = headless_message_failure_detail(
+                info,
+                interaction_id,
+                input_mode,
+                queue_policy,
+                "resource_admission",
+                error.message(),
+            );
+            if error.kind() == crate::manager::HeadlessRunErrorKind::Uncertain {
+                detail.delivery_state = "submitted_unconfirmed".into();
+                detail.delivery_phase = Some("submitted_unconfirmed".into());
+            } else if error.kind() == crate::manager::HeadlessRunErrorKind::Cancelled {
+                detail.delivery_state = "cancelled".into();
+                detail.delivery_phase = Some("cancelled_before_submit".into());
+            }
+            // A duplicate observer cannot reserve the original attempt's
+            // delivery key. Only persist a new definite admission failure.
+            if !existing_admission && error.failed_before_submit() {
                 persist_interaction_delivery_attempt(
                     state,
                     interaction_id,
@@ -128,65 +194,15 @@ pub(super) async fn deliver_headless_message(
                     &detail,
                 )
                 .await;
-                record_delivery_attempt(state, &detail).await;
-                return HeadlessMessageDelivery::Completed(Box::new(detail));
             }
-        };
-    // Every headless path claims the persisted lease before the in-process
-    // lifecycle gate. Automations and lifecycle mutations use the same order, so
-    // a local waiter never holds the gate while another Wardian process holds
-    // the lease it needs to finish.
-    let lease = match acquire_headless_message_lease(info, interaction_id) {
-        Ok(lease) => lease,
-        Err(HeadlessMessageLeaseError::Busy) => {
-            return HeadlessMessageDelivery::Rejected(
-                Box::new(
-                    delivery_target_info(state, &info.uuid)
-                        .await
-                        .unwrap_or_else(|_| info.clone()),
-                ),
-                "conversation_leased",
-            )
-        }
-        Err(HeadlessMessageLeaseError::Failed(error)) => {
-            let detail = headless_message_failure_detail(
-                info,
-                interaction_id,
-                input_mode,
-                queue_policy,
-                "lease_unavailable",
-                error,
-            );
-            persist_interaction_delivery_attempt(
-                state,
-                interaction_id,
-                &info.uuid,
-                DeliveryTransportKind::HeadlessProcess,
-                &detail,
-            )
-            .await;
             record_delivery_attempt(state, &detail).await;
             return HeadlessMessageDelivery::Completed(Box::new(detail));
         }
     };
-    let mut lease_guard =
-        wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
-    let lifecycle_guard = match lifecycle_guard {
-        Some(guard) => guard,
-        None => match state.try_lock_agent_lifecycle(&info.uuid).await {
-            Some(guard) => guard,
-            None => {
-                return HeadlessMessageDelivery::Rejected(
-                    Box::new(
-                        delivery_target_info(state, &info.uuid)
-                            .await
-                            .unwrap_or_else(|_| info.clone()),
-                    ),
-                    "lifecycle_busy",
-                );
-            }
-        },
-    };
+    let lease_owner = start
+        .coupled_lease_owner()
+        .expect("coupled registered start")
+        .clone();
     let current_info = match delivery_target_info(state, &info.uuid).await {
         Ok(current_info) => current_info,
         Err(error) => {
@@ -236,7 +252,7 @@ pub(super) async fn deliver_headless_message(
         let local = match state.native_delivery.register_queued_codex_delivery(
             &current_info.uuid,
             generation,
-            lease_guard.owner(),
+            &lease_owner,
         ) {
             Ok(local) => local,
             Err(error) => {
@@ -268,18 +284,15 @@ pub(super) async fn deliver_headless_message(
                 parent_interaction_id,
                 client_send_authority,
             },
-            lease_guard,
+            start,
             local,
-            _headless_execution,
+            deadline,
         )
         .await;
     }
     drop(lifecycle_guard);
 
-    // Dropping the request schedules process termination. Keep ownership until
-    // the runner has returned from its process cleanup or the lease expires.
-    lease_guard.retain_on_drop();
-    let result = crate::delivery::headless_process::run_headless_process_prompt_with_authority(
+    let result = crate::delivery::headless_process::run_headless_process_prompt_with_capacity(
         state,
         crate::delivery::HeadlessProcessPromptRequest {
             node: "message_delivery".to_string(),
@@ -292,12 +305,12 @@ pub(super) async fn deliver_headless_message(
             config_override: Some(current_info.config.clone()),
             interaction_id: Some(interaction_id.to_string()),
             timeout,
-            lease_owner: Some(lease_guard.owner().clone()),
+            lease_owner: Some(lease_owner),
             cancellation_marker: None,
         },
         client_send_authority.clone(),
         None,
-        Some(current_info.registered_start_target()),
+        start,
     )
     .await;
 
@@ -325,7 +338,7 @@ pub(super) async fn deliver_headless_message(
                 origin,
             )
             .await;
-            let mut detail = DeliveryDetail {
+            let detail = DeliveryDetail {
                 uuid: current_info.uuid.clone(),
                 name: current_info.name.clone(),
                 provider: current_info.provider.clone(),
@@ -345,14 +358,7 @@ pub(super) async fn deliver_headless_message(
             };
             record_delivery_attempt(state, &detail).await;
             drop(result);
-            let release_error = lease_guard.release().err();
-            if let Some(error) = release_error {
-                detail.reason = Some(format!(
-                    "target was not live; ran provider headlessly (lease cleanup is pending until it can be released or expires: {error})"
-                ));
-            } else {
-                record_headless_status_observation(app, state, &current_info).await;
-            }
+            record_headless_status_observation(app, state, &current_info).await;
             HeadlessMessageDelivery::Completed(Box::new(detail))
         }
         Err(error) => {
@@ -394,17 +400,101 @@ pub(super) async fn deliver_headless_message(
             // The process runner already persisted this attempt. This watch
             // record is intentionally not another durable delivery attempt.
             record_delivery_attempt(state, &detail).await;
-            let release_error = lease_guard.release().err();
-            if let Some(release_error) = release_error {
-                if let Some(error) = detail.error.as_mut() {
-                    error.message.push_str(&format!(
-                        "; additionally failed to release the conversation lease: {release_error}"
-                    ));
-                }
-            } else {
-                record_headless_status_observation(app, state, &current_info).await;
-            }
+            record_headless_status_observation(app, state, &current_info).await;
             HeadlessMessageDelivery::Completed(Box::new(detail))
         }
+    }
+}
+
+pub(super) fn direct_start_request(
+    info: &DeliveryTargetInfo,
+    interaction_id: &str,
+    origin: Option<&MessageOrigin>,
+    input: &[u8],
+) -> Result<
+    wardian_core::resource_admission::AdmissionRequest,
+    wardian_core::resource_admission::AdmissionError,
+> {
+    let project = info
+        .config
+        .git_worktree_source
+        .as_deref()
+        .map(std::path::Path::new)
+        .unwrap_or(&info.cwd);
+    StartIdentity::Direct {
+        interaction_id,
+        target_id: &info.uuid,
+    }
+    .request(
+        origin.map(|MessageOrigin::WardianAgent { session_id, .. }| session_id.as_str()),
+        project,
+        &info.provider,
+        input,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::resource_admission::ResourceTicket;
+
+    #[tokio::test]
+    async fn duplicate_observer_does_not_reserve_the_original_launch_receipt() {
+        let home = super::super::test_support::TestWardianHome::new_async().await;
+        let state = AppState::new();
+        let agent = super::super::tests::test_agent("receiver", "Receiver", "Test");
+        {
+            let mut config = agent.config.lock().unwrap();
+            config.provider = "mock".into();
+            config.is_off = true;
+            config.folder = home.path().to_string_lossy().into_owned();
+        }
+        *agent.current_status.lock().unwrap() = "Off".into();
+        state.agents.lock().await.insert("receiver".into(), agent);
+        let info = delivery_target_info(&state, "receiver").await.unwrap();
+        let interaction = state
+            .interactions
+            .create_message_durable(
+                None,
+                vec!["receiver".into()],
+                wardian_core::control::InteractionBodyRef::Inline {
+                    body: "synthetic".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let request = direct_start_request(&info, &interaction.id, None, b"synthetic").unwrap();
+        let host = state.resource_admission_host().await.unwrap();
+        let _original = ResourceTicket::enroll(host, &request, info.cwd.clone(), None).unwrap();
+        let observed = deliver_headless_message(
+            &state,
+            HeadlessMessageDeliveryRequest {
+                app: None,
+                info: &info,
+                interaction_id: &interaction.id,
+                prompt: "synthetic",
+                input_mode: MessageInputMode::Message,
+                queue_policy: QueuePolicy::QueueIfBusy,
+                origin: None,
+                timeout: std::time::Duration::from_secs(5),
+                lifecycle_guard: None,
+                orchestration: None,
+                parent_interaction_id: None,
+                client_send_authority: None,
+            },
+        )
+        .await;
+        let HeadlessMessageDelivery::Completed(detail) = observed else {
+            panic!("duplicate must return the observed pending ownership")
+        };
+        assert_eq!(
+            detail.delivery_phase.as_deref(),
+            Some("submitted_unconfirmed")
+        );
+        assert!(
+            wardian_core::db::list_interaction_delivery_attempts(&interaction.id)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

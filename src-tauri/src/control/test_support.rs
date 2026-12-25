@@ -3,6 +3,15 @@ use rusqlite::OptionalExtension;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub(super) fn acquire_headless_message_lease(
+    info: &DeliveryTargetInfo,
+    interaction_id: &str,
+) -> Result<wardian_core::conversation_lease::ConversationLease, String> {
+    let lease = draft_headless_message_lease(info, interaction_id);
+    wardian_core::conversation_lease::acquire_lease(lease.clone(), &lease.started_at)?;
+    Ok(lease)
+}
+
 /// Read the raw pending queue, including tasks blocked from provider dispatch.
 pub(crate) fn next_pending_task_id(
     recipient: &str,

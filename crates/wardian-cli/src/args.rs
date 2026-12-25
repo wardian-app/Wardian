@@ -1254,6 +1254,11 @@ pub struct DeliveryArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DeliveryCommand {
+    /// Inspect and manage provider-start capacity as the local owner.
+    Admission {
+        #[command(subcommand)]
+        command: crate::delivery_admission::Command,
+    },
     /// Show the durable delivery projection and bounded evidence history.
     Show {
         interaction_id: String,

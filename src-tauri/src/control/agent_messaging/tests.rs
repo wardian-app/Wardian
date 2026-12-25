@@ -1,5 +1,7 @@
 //! Messaging authorization, ownership, correlation, and queue progression tests.
-use super::super::test_support::{next_pending_task_id, TestWardianHome};
+use super::super::test_support::{
+    acquire_headless_message_lease, next_pending_task_id, TestWardianHome,
+};
 use super::*;
 use crate::control::tests::install_test_terminal_runtime;
 use std::sync::{
@@ -2096,12 +2098,13 @@ async fn replacement_rejects_stale_claim_and_late_receipt_without_replay() {
 
 #[tokio::test]
 async fn paused_off_codex_start_settles_the_claim_with_one_failure_reply() {
+    use crate::delivery::registered_process::{
+        capacity::CapacityStartRequest, RegisteredProcessStart,
+    };
     use wardian_core::agent_lifecycle_intent::{
         record_agent_pause_with_vacant_roster, PauseTarget,
     };
-    use wardian_core::conversation_lease::PersistedConversationLeaseGuard;
-
-    let fixture = TestWardianHome::in_memory_async().await;
+    let fixture = TestWardianHome::new_async().await;
     let state = AppState::new();
     state.native_delivery.refuse_codex_owner_start_for_test();
     agent(&state, "sender", "Sender").await;
@@ -2120,7 +2123,6 @@ async fn paused_off_codex_start_settles_the_claim_with_one_failure_reply() {
         .await
         .insert("receiver".into(), recipient);
 
-    let lifecycle = state.lock_agent_lifecycle("receiver").await;
     let info = delivery_target_info(&state, "receiver").await.unwrap();
     let generation = state
         .interactions
@@ -2140,11 +2142,39 @@ async fn paused_off_codex_start_settles_the_claim_with_one_failure_reply() {
         .await
         .unwrap();
     let id = task.record.id;
-    let lease = acquire_headless_message_lease(&info, &id).unwrap();
-    let lease = PersistedConversationLeaseGuard::new(&lease);
+    let origin = MessageOrigin::wardian_agent("sender");
+    let admission = super::super::headless_delivery::direct_start_request(
+        &info,
+        &id,
+        Some(&origin),
+        b"do not submit",
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (start, lifecycle) = RegisteredProcessStart::claim_capacity(
+        &state,
+        info.registered_start_target(),
+        &info.config,
+        CapacityStartRequest {
+            admission,
+            interaction_id: id.clone(),
+            attempt_id: None,
+            lease: draft_headless_message_lease(&info, &id),
+            workspace: info.cwd.clone(),
+            deadline: Some(deadline),
+            interrupted: false,
+        },
+        || false,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.into_headless()));
     let local = state
         .native_delivery
-        .register_queued_codex_delivery("receiver", generation, lease.owner())
+        .register_queued_codex_delivery(
+            "receiver",
+            generation,
+            start.coupled_lease_owner().unwrap(),
+        )
         .unwrap();
     let claim = state
         .interactions
@@ -2165,7 +2195,7 @@ async fn paused_off_codex_start_settles_the_claim_with_one_failure_reply() {
     drop(lifecycle);
     assert!(!local.is_cancelled());
 
-    native::dispatch_background(None, &state, &info, claim, lease, local)
+    native::dispatch_background(None, &state, &info, claim, start, local, deadline)
         .await
         .expect_err("Pause must refuse the captured start before it can write");
     assert_eq!(owner(&id), "failed_before_submit");
@@ -2916,6 +2946,13 @@ async fn off_codex_status_drift_dispatches_second_task_after_lease_without_repla
     let before = snapshot();
     assert_eq!(owner(&first.record.id), "provider_completed");
     assert_eq!(owner(&second.record.id), "pending");
+    assert!(state
+        .interactions
+        .claim_exact_background_task(RECEIVER, first_generation, &first.record.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(snapshot(), before);
     for drift in ["Processing...", "Idle"] {
         *status.lock().unwrap() = drift.into();
         let current = delivery_target_info(&state, RECEIVER).await.unwrap();
@@ -3012,6 +3049,20 @@ async fn off_codex_status_drift_dispatches_second_task_after_lease_without_repla
     );
     assert_eq!(count("structured_replies"), 2);
     assert!(wardian_core::conversation_lease::load_leases().is_empty());
+    let origin = MessageOrigin::wardian_agent("sender");
+    let admission = super::super::headless_delivery::direct_start_request(
+        &info,
+        &second.record.id,
+        Some(&origin),
+        b"second distinct task",
+    )
+    .unwrap();
+    let host = state.resource_admission_host().await.unwrap();
+    let entry = host.entry(&admission.key).unwrap().unwrap();
+    assert_eq!(
+        entry.closure,
+        Some(wardian_core::resource_admission::CapacityClosure::NoProcess)
+    );
     assert!(state
         .native_delivery
         .codex_binding(RECEIVER, next_generation)
@@ -3035,6 +3086,91 @@ async fn off_codex_status_drift_dispatches_second_task_after_lease_without_repla
         );
         assert_eq!(count("structured_replies"), 2);
     }
+    let mut pending = Vec::new();
+    for message in [
+        "cancel before capacity",
+        "close before task claim",
+        "run after cancelled head",
+    ] {
+        let task = state
+            .interactions
+            .admit_agent_message(store::Admission {
+                sender: "sender",
+                recipient: RECEIVER,
+                message,
+                idempotency_key: None,
+                task: true,
+                generation: next_generation,
+            })
+            .await
+            .unwrap();
+        pending.push(task.record.id);
+    }
+    let admission = super::super::headless_delivery::direct_start_request(
+        &info,
+        &pending[0],
+        Some(&origin),
+        b"cancel before capacity",
+    )
+    .unwrap();
+    let mut cancelled = crate::state::resource_admission::ResourceTicket::enroll(
+        host,
+        &admission,
+        info.cwd.clone(),
+        None,
+    )
+    .unwrap();
+    cancelled.cancel_unsubmitted().unwrap();
+    let admission = super::super::headless_delivery::direct_start_request(
+        &info,
+        &pending[1],
+        Some(&origin),
+        b"close before task claim",
+    )
+    .unwrap();
+    let (closed, lifecycle) =
+        crate::delivery::registered_process::RegisteredProcessStart::claim_capacity(
+            &state,
+            info.registered_start_target(),
+            &info.config,
+            crate::delivery::registered_process::capacity::CapacityStartRequest {
+                admission,
+                interaction_id: pending[1].clone(),
+                attempt_id: None,
+                lease: draft_headless_message_lease(&info, &pending[1]),
+                workspace: info.cwd.clone(),
+                deadline: None,
+                interrupted: false,
+            },
+            || false,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.into_headless()));
+    drop(lifecycle);
+    drop(closed);
+
+    dispatch_pending_queue(None, &state, RECEIVER)
+        .await
+        .unwrap();
+    for id in pending {
+        assert_eq!(owner(&id), "failed_before_submit");
+        assert_eq!(
+            state
+                .interactions
+                .structured_reply(&id)
+                .await
+                .unwrap()
+                .status,
+            ReplyStatus::Failed
+        );
+    }
+    assert_eq!(
+        state
+            .interactions
+            .current_provider_input_generation(RECEIVER)
+            .await,
+        Some(next_generation + 1)
+    );
 }
 
 #[tokio::test]

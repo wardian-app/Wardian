@@ -1650,16 +1650,10 @@ enum HeadlessMessageDelivery {
     Rejected(Box<DeliveryTargetInfo>, &'static str),
 }
 
-#[derive(Debug)]
-enum HeadlessMessageLeaseError {
-    Busy,
-    Failed(String),
-}
-
-fn acquire_headless_message_lease(
+fn draft_headless_message_lease(
     info: &DeliveryTargetInfo,
     interaction_id: &str,
-) -> Result<wardian_core::conversation_lease::ConversationLease, HeadlessMessageLeaseError> {
+) -> wardian_core::conversation_lease::ConversationLease {
     let now = chrono::Utc::now();
     let now_rfc3339 = now.to_rfc3339();
     let resume_session = info
@@ -1669,7 +1663,7 @@ fn acquire_headless_message_lease(
         .filter(|session| !session.is_empty())
         .unwrap_or_default()
         .to_string();
-    let lease = wardian_core::conversation_lease::ConversationLease {
+    wardian_core::conversation_lease::ConversationLease {
         agent_id: info.uuid.clone(),
         provider: info.provider.clone(),
         resume_session: resume_session.clone(),
@@ -1685,15 +1679,6 @@ fn acquire_headless_message_lease(
         started_at: now_rfc3339.clone(),
         heartbeat_at: now_rfc3339.clone(),
         expires_at: (now + chrono::Duration::minutes(20)).to_rfc3339(),
-    };
-    match wardian_core::conversation_lease::try_acquire_lease(lease.clone(), &now_rfc3339) {
-        Ok(wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Acquired) => {
-            Ok(lease)
-        }
-        Ok(wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Conflict(_)) => {
-            Err(HeadlessMessageLeaseError::Busy)
-        }
-        Err(error) => Err(HeadlessMessageLeaseError::Failed(error)),
     }
 }
 
@@ -3573,7 +3558,7 @@ pub(crate) mod tests {
         AgentConfig, AgentConversationMode, AutomationRoleAssignment, BusyPolicy,
     };
 
-    use super::test_support::TestWardianHome;
+    use super::test_support::{acquire_headless_message_lease, TestWardianHome};
 
     #[test]
     fn agent_description_update_does_not_require_restart() {
@@ -4390,40 +4375,6 @@ pub(crate) mod tests {
             .conversation_archive
             .active_conversation_id_for_test("agent-1")
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn ordinary_prompt_entry_starts_headless_execution_for_offline_agent() {
-        if !node_available() {
-            return;
-        }
-        let _home = TestWardianHome::new_async().await;
-        let _scenario = ScopedEnvVar::set("WARDIAN_MOCK_SCENARIO", "headless");
-        let workspace = tempfile::tempdir().expect("workspace");
-        let state = AppState::new();
-        insert_test_agent(&state, "agent-1", "CoderOne", "Coder").await;
-        {
-            let agents = state.agents.lock().await;
-            let agent = agents.get("agent-1").expect("agent");
-            let mut config = agent.config.lock().expect("config");
-            config.provider = "mock".to_string();
-            config.folder = workspace.path().to_string_lossy().to_string();
-            *agent.current_status.lock().expect("status") = "Off".to_string();
-        }
-
-        let detail = deliver_prompt_to_agent(
-            None,
-            &state,
-            "CoderOne",
-            "run offline",
-            MessageInputMode::Message,
-        )
-        .await
-        .expect("offline prompt delivery");
-
-        assert_eq!(detail.runtime_state, "headless_process");
-        assert_eq!(detail.delivery_state, "provider_applied");
-        assert_eq!(detail.queue_policy, QueuePolicy::QueueIfBusy);
     }
 
     #[tokio::test]

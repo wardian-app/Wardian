@@ -871,7 +871,7 @@ impl CodexSharedOwner {
                     };
                     registered
                         .ownership
-                        .record_closure(closure)
+                        .record_closure_and_retry(closure)
                         .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;
                 }
                 return Err(CodexSharedError::unsupported(format!(
@@ -1113,7 +1113,7 @@ impl CodexSharedOwner {
                 if let Some(registered) = registered {
                     registered
                         .ownership
-                        .record_closure(
+                        .record_closure_and_retry(
                             wardian_core::db::registered_dispatch::DispatchClosure::ProcessClosed,
                         )
                         .map_err(|error| CodexSharedError::uncertain(error.to_string()))?;

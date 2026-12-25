@@ -13,6 +13,10 @@ pub struct ChosenPort(pub String);
 #[derive(Debug, Clone)]
 pub struct AgentTaskRequest {
     pub node: String,
+    /// Durable iteration of the enclosing loop, or None outside a loop.
+    pub loop_iteration: Option<u32>,
+    /// The persisted visit was already running when the engine loaded it.
+    pub interrupted_visit: bool,
     pub agent: String,
     pub prompt: String,
     pub output_schema: Option<String>,
@@ -21,6 +25,10 @@ pub struct AgentTaskRequest {
 #[derive(Debug, Clone)]
 pub struct DecisionRequest {
     pub node: String,
+    /// Durable iteration of the enclosing loop, or None outside a loop.
+    pub loop_iteration: Option<u32>,
+    /// The persisted visit was already running when the engine loaded it.
+    pub interrupted_visit: bool,
     pub agent: String,
     pub prompt: String,
     pub choices: Vec<String>,
@@ -106,6 +114,8 @@ pub struct MockExecutor {
     fail_nodes: HashMap<String, String>,
     skip_nodes: HashMap<String, String>,
     calls: Mutex<Vec<String>>,
+    #[cfg(test)]
+    task_visits: Mutex<Vec<(String, Option<u32>, bool)>>,
 }
 
 impl MockExecutor {
@@ -150,6 +160,12 @@ impl MockExecutor {
 #[async_trait]
 impl StepExecutor for MockExecutor {
     async fn run_agent_task(&self, req: AgentTaskRequest) -> Result<StepOutput, StepError> {
+        #[cfg(test)]
+        self.task_visits.lock().unwrap().push((
+            req.node.clone(),
+            req.loop_iteration,
+            req.interrupted_visit,
+        ));
         self.record(format!("task:{}", req.node));
         self.check_fail(&req.node)?;
         Ok(StepOutput(
@@ -216,6 +232,12 @@ impl StepExecutor for MockExecutor {
 mod tests {
     use super::*;
 
+    impl MockExecutor {
+        pub(in crate::engine) fn task_visits(&self) -> Vec<(String, Option<u32>, bool)> {
+            self.task_visits.lock().unwrap().clone()
+        }
+    }
+
     #[tokio::test]
     async fn mock_returns_scripted_task_output_and_records_calls() {
         let mock =
@@ -223,6 +245,8 @@ mod tests {
         let out = mock
             .run_agent_task(AgentTaskRequest {
                 node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:x".into(),
                 prompt: "do it".into(),
                 output_schema: None,
@@ -239,6 +263,8 @@ mod tests {
         let port = mock
             .run_decision(DecisionRequest {
                 node: "router".into(),
+                loop_iteration: None,
+                interrupted_visit: false,
                 agent: "role:x".into(),
                 prompt: "p".into(),
                 choices: vec!["approve".into(), "deny".into()],

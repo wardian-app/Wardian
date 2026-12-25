@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
     io::Read,
-    sync::Mutex,
+    sync::{Mutex, TryLockError},
 };
 
 static LEASE_FILE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
@@ -474,6 +474,31 @@ pub fn try_acquire_lease(
     try_acquire_lease_inner(lease, now_rfc3339, None, |_| false)
 }
 
+/// Try the local and persisted lease locks without waiting. `None` means a
+/// writer had the store lock. A conflict identifies a current lease owner.
+/// Both outcomes let admission callers return their reservation and park.
+pub fn try_acquire_lease_for_admission(
+    lease: ConversationLease,
+    now_rfc3339: &str,
+) -> Result<Option<ConversationLeaseAcquireOutcome>, String> {
+    validate_acquisition(&lease)?;
+    let _process_guard = match LEASE_FILE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Poisoned(_)) => return Err("conversation lease lock poisoned".into()),
+    };
+    let file = open_lease_lock_file()?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("failed to lock conversation leases: {error}")),
+    }
+    let _file_guard = ConversationLeaseFileLock { file };
+    acquire_lease_locked(lease, now_rfc3339, None, |_| false).map(Some)
+}
+
 /// Acquires a startup restore lease, reclaiming only a structurally valid
 /// provider-spawn transition for the same agent whose owning Wardian process
 /// is confirmed gone. The liveness callback runs while both lease locks are
@@ -556,19 +581,22 @@ fn try_acquire_lease_inner(
     lease: ConversationLease,
     now_rfc3339: &str,
     expected_transition: Option<&ConversationLease>,
-    mut process_is_gone: impl FnMut(u32) -> bool,
+    process_is_gone: impl FnMut(u32) -> bool,
 ) -> Result<ConversationLeaseAcquireOutcome, String> {
-    if lease.mode == REGISTERED_DISPATCH_MODE {
-        return Err("registered dispatch leases require exact prepared ownership".into());
-    }
-    if lease.acquisition_id.trim().is_empty() {
-        return Err("conversation lease acquisition id is required".to_string());
-    }
-    validate_lease(&lease, 0)?;
+    validate_acquisition(&lease)?;
     let _process_guard = LEASE_FILE_LOCK
         .lock()
         .map_err(|_| "conversation lease lock poisoned".to_string())?;
     let _file_guard = acquire_lease_file_lock()?;
+    acquire_lease_locked(lease, now_rfc3339, expected_transition, process_is_gone)
+}
+
+fn acquire_lease_locked(
+    lease: ConversationLease,
+    now_rfc3339: &str,
+    expected_transition: Option<&ConversationLease>,
+    mut process_is_gone: impl FnMut(u32) -> bool,
+) -> Result<ConversationLeaseAcquireOutcome, String> {
     let mut leases = load_leases_checked()?;
     let now = parse_rfc3339_utc(now_rfc3339).unwrap_or_else(chrono::Utc::now);
     let mut changed = prune_expired_lease_records(&mut leases, now) > 0;
@@ -625,6 +653,16 @@ fn try_acquire_lease_inner(
     add_or_replace_owner(&mut leases, lease);
     save_leases(&leases).map_err(|error| format!("failed to save conversation lease: {error}"))?;
     Ok(ConversationLeaseAcquireOutcome::Acquired)
+}
+
+fn validate_acquisition(lease: &ConversationLease) -> Result<(), String> {
+    if lease.mode == REGISTERED_DISPATCH_MODE {
+        return Err("registered dispatch leases require exact prepared ownership".into());
+    }
+    if lease.acquisition_id.trim().is_empty() {
+        return Err("conversation lease acquisition id is required".to_string());
+    }
+    validate_lease(lease, 0)
 }
 
 fn reclaimable_provider_spawn_pid(lease: &ConversationLease) -> Option<u32> {
@@ -1076,31 +1114,38 @@ mod tests {
         let later = "2026-06-01T00:11:00Z";
         let first = lease("target", "saved-conversation");
         acquire_lease(first.clone(), now).unwrap();
-        let prepared = StandaloneDispatch::prepare(
-            "pre-spawn".into(),
-            "request",
-            first.clone(),
-            [1; 16],
-            None,
-        )
+        let prepared =
+            StandaloneDispatch::prepare("pre-spawn".into(), "request", &first, [1; 16], None)
+                .unwrap();
+        // Rows written before host incarnations were introduced can still
+        // release their exact acquisition when startup proves the fence.
+        crate::db::get_db_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE registered_dispatch_attempts SET owner_incarnation = NULL WHERE id = ?1",
+                ["pre-spawn"],
+            )?)
+        })
         .unwrap();
         recover_standalone_dispatches().unwrap();
-        assert!(prepared.begin_effect(now).is_err());
+        assert!(crate::db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT released FROM registered_dispatch_attempts WHERE id = ?1",
+                ["pre-spawn"],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap());
+        assert!(prepared.begin_effect(&first, now).is_err());
 
         let mut second = first.clone();
         second.acquisition_id = "second-acquisition".into();
         acquire_lease(second.clone(), now).unwrap();
-        let admitted = StandaloneDispatch::prepare(
-            "at-spawn".into(),
-            "request",
-            second.clone(),
-            [1; 16],
-            None,
-        )
-        .unwrap();
-        assert!(admitted.begin_effect(now).unwrap());
+        let admitted =
+            StandaloneDispatch::prepare("at-spawn".into(), "request", &second, [1; 16], None)
+                .unwrap();
+        assert!(admitted.begin_effect(&second, now).unwrap());
         assert!(
-            admitted.begin_effect(now).is_err(),
+            admitted.begin_effect(&second, now).is_err(),
             "the same attempt cannot start twice"
         );
         assert!(release_lease_owner_persisted(&second.owner()).is_err());
@@ -1127,10 +1172,10 @@ mod tests {
         stale.owner_id = "stale-revision-owner".into();
         stale.acquisition_id = "stale-revision-acquisition".into();
         acquire_lease(stale.clone(), now).unwrap();
-        let stale = StandaloneDispatch::prepare(
+        let stale_dispatch = StandaloneDispatch::prepare(
             "stale-revision".into(),
             "stale-request",
-            stale,
+            &stale,
             [1; 16],
             None,
         )
@@ -1146,8 +1191,11 @@ mod tests {
             AgentLifecycleIntent::Active,
         )
         .unwrap();
-        assert!(!stale.begin_effect(now).unwrap());
-        assert_eq!(stale.pause_stop_state().unwrap(), DispatchStopState::Closed);
+        assert!(!stale_dispatch.begin_effect(&stale, now).unwrap());
+        assert_eq!(
+            stale_dispatch.pause_stop_state().unwrap(),
+            DispatchStopState::Closed
+        );
         recover_standalone_dispatches().unwrap();
         assert!(load_leases_checked().unwrap().is_empty());
 
@@ -1158,7 +1206,7 @@ mod tests {
         let pending = StandaloneDispatch::prepare(
             "pending-pause".into(),
             "pending-request",
-            pending,
+            &pending,
             [1; 16],
             Some(active.revision),
         )
@@ -1413,6 +1461,128 @@ mod tests {
             ConversationLeaseAcquireOutcome::Conflict(ref conflict)
                 if conflict.owner_id == "wf/run-1"
         ));
+        std::env::remove_var("WARDIAN_HOME");
+    }
+
+    #[test]
+    fn admission_reports_busy_without_taking_a_lease() {
+        let _guard = crate::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WARDIAN_HOME", dir.path());
+        let try_once = || {
+            try_acquire_lease_for_admission(lease("agent-1", "resume-1"), "2026-06-01T00:05:00Z")
+                .unwrap()
+        };
+
+        let file_lock = acquire_lease_file_lock().unwrap();
+        assert!(try_once().is_none());
+        drop(file_lock);
+        assert!(load_leases_checked().unwrap().is_empty());
+
+        let process_lock = LEASE_FILE_LOCK.lock().unwrap();
+        assert!(try_once().is_none());
+        drop(process_lock);
+        assert!(matches!(
+            try_once(),
+            Some(ConversationLeaseAcquireOutcome::Acquired)
+        ));
+        assert!(matches!(
+            try_once(),
+            Some(ConversationLeaseAcquireOutcome::Conflict(_))
+        ));
+        std::env::remove_var("WARDIAN_HOME");
+    }
+
+    #[test]
+    fn admission_saturated_background_starts_leave_the_conversation_available_to_foreground() {
+        use crate::resource_admission::{
+            admission_db_path, AdmissionRequest, AdmissionStore, CapacityClosure, Lane,
+            Measurements, ResourcePolicy, Selection, Submission, WaitingReason,
+        };
+
+        const NOW: &str = "2026-06-01T00:05:00Z";
+        let _guard = crate::tests::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WARDIAN_HOME", dir.path());
+        let mut store = AdmissionStore::open(&admission_db_path(dir.path())).unwrap();
+        store
+            .set_policy(&ResourcePolicy {
+                max_active: 2,
+                ..ResourcePolicy::default()
+            })
+            .unwrap();
+        for (key, lane, queued_at) in [
+            ("temporary", Lane::Background, 0),
+            ("registered", Lane::Background, 0),
+            ("foreground", Lane::Interactive, 1),
+        ] {
+            store
+                .enroll(
+                    &AdmissionRequest {
+                        key: key.into(),
+                        owner: "local_owner".into(),
+                        project: "fixture".into(),
+                        provider: "codex".into(),
+                        input_digest: "a".repeat(64),
+                        lane,
+                    },
+                    queued_at,
+                )
+                .unwrap();
+        }
+        let sample = Measurements::default();
+        let Selection::Reserved(temporary) = store.select("temporary", 0, sample).unwrap() else {
+            panic!("temporary should take the background slot");
+        };
+        let Submission::Admitted(temporary) = store
+            .submit(&temporary, "temporary-dispatch", 0, sample)
+            .unwrap()
+        else {
+            panic!("temporary start must bind its dispatch");
+        };
+        assert_eq!(
+            store.select("registered", 1, sample).unwrap(),
+            Selection::Waiting(WaitingReason::InteractiveReserve)
+        );
+        assert!(load_leases_checked().unwrap().is_empty());
+        let Selection::Reserved(foreground) = store.select("foreground", 1, sample).unwrap() else {
+            panic!("foreground should have the reserved slot");
+        };
+
+        let conversation = lease("agent-1", "resume-1");
+        assert_eq!(
+            try_acquire_lease_for_admission(conversation.clone(), NOW).unwrap(),
+            Some(ConversationLeaseAcquireOutcome::Acquired)
+        );
+        let Submission::Admitted(foreground) = store
+            .submit(&foreground, "foreground-dispatch", 2, sample)
+            .unwrap()
+        else {
+            panic!("foreground start must bind its dispatch");
+        };
+        store
+            .reconcile_terminal(&temporary, CapacityClosure::ProcessClosed, false)
+            .unwrap();
+        let Selection::Reserved(registered) = store.select("registered", 3, sample).unwrap() else {
+            panic!("registering should now have capacity to try the lease");
+        };
+        assert!(matches!(
+            try_acquire_lease_for_admission(lease("agent-1", "resume-1"), NOW).unwrap(),
+            Some(ConversationLeaseAcquireOutcome::Conflict(_))
+        ));
+        store
+            .park(&registered, WaitingReason::ConversationBusy, 3)
+            .unwrap();
+        assert_eq!(load_leases_checked().unwrap(), vec![conversation.clone()]);
+        release_lease_owner_persisted(&conversation.owner()).unwrap();
+        store
+            .reconcile_terminal(&foreground, CapacityClosure::ProcessClosed, false)
+            .unwrap();
+        assert_eq!(
+            store.select("registered", 4, sample).unwrap(),
+            Selection::Waiting(WaitingReason::ConversationBusy)
+        );
+        assert!(load_leases_checked().unwrap().is_empty());
         std::env::remove_var("WARDIAN_HOME");
     }
 

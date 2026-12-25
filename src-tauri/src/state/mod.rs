@@ -9,6 +9,7 @@ pub mod change_snapshot_runtime;
 pub mod conversation_archive;
 pub mod file_resources;
 pub mod interactions;
+pub(crate) mod resource_admission;
 pub mod telemetry_ingest;
 pub mod telemetry_maintenance;
 pub mod terminal_session;

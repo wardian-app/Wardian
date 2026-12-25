@@ -1,15 +1,16 @@
 //! Native execution for ordinary messages to retained Off Codex agents.
 //!
-//! The caller owns the workspace execution guard. This module keeps the
-//! conversation lease until the exact shared owner exits, on every outcome.
+//! The registered admission transfers capacity, workspace and conversation
+//! ownership to the exact shared owner before provider startup.
 use super::*;
 use crate::delivery::native_broker::{
     CodexBackgroundPreparation, CodexBackgroundStart, NativeBrokerError, NativeSessionSpec,
 };
 use crate::delivery::registered_process::{CodexDispatchCleanup, RegisteredProcessStart};
 use tokio::time::Instant;
-use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
-use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
+use wardian_core::conversation_lease::ConversationLeaseOwner;
+#[cfg(test)]
+use wardian_core::conversation_lease::PersistedConversationLeaseGuard;
 use wardian_core::native_transport::{
     NativeDeliveryErrorCode, NativeDeliveryPhase, NativeDeliveryRecord,
 };
@@ -124,9 +125,9 @@ pub(crate) async fn join_queued_codex_for_pause(
 pub(super) async fn admit(
     state: &AppState,
     request: HeadlessMessageDeliveryRequest<'_>,
-    mut lease: PersistedConversationLeaseGuard,
+    registered: RegisteredProcessStart,
     local: Arc<CodexBackgroundStart>,
-    execution: HeadlessExecutionGuard,
+    (deadline, effective_deadline_at): (Instant, String),
 ) -> HeadlessMessageDelivery {
     let info = request.info;
     let generation = local.generation;
@@ -148,9 +149,10 @@ pub(super) async fn admit(
                 provider_boundary_crossed: false,
             });
         }
-        let (deadline, effective_deadline_at) =
-            startup_deadline(options.deadline_at.as_deref(), request.timeout)?;
         let _publication = local.publication.lock().await;
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
         if local.is_cancelled() {
             return Err(failure("Codex background startup was stopped", false));
         }
@@ -208,8 +210,6 @@ pub(super) async fn admit(
         profile: Some("codex".into()),
         error: None,
     }));
-    // A dropped worker cannot prove that the captured provider tree exited.
-    lease.retain_on_drop();
     let job = BackgroundDelivery {
         info: info.clone(),
         record,
@@ -218,9 +218,8 @@ pub(super) async fn admit(
         input_mode: request.input_mode,
         queue_policy: request.queue_policy,
         client_send_authority: request.client_send_authority,
-        lease,
+        ownership: BackgroundOwnership::Capacity(Box::new(registered)),
         local,
-        _execution: execution,
     };
     let Some(app) = request.app.cloned() else {
         // Embedded callers without a desktop runtime are explicit observers.
@@ -250,7 +249,7 @@ pub(super) async fn admit(
     queued
 }
 
-fn startup_deadline(
+pub(super) fn startup_deadline(
     deadline_at: Option<&str>,
     timeout: Duration,
 ) -> Result<(Instant, String), NativeBrokerError> {
@@ -295,9 +294,17 @@ struct BackgroundDelivery {
     input_mode: MessageInputMode,
     queue_policy: QueuePolicy,
     client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
-    lease: PersistedConversationLeaseGuard,
+    ownership: BackgroundOwnership,
     local: Arc<CodexBackgroundStart>,
-    _execution: HeadlessExecutionGuard,
+}
+
+enum BackgroundOwnership {
+    Capacity(Box<RegisteredProcessStart>),
+    #[cfg(test)]
+    Fixture {
+        lease: PersistedConversationLeaseGuard,
+        _execution: wardian_core::automation_execution_lock::HeadlessExecutionGuard,
+    },
 }
 
 impl BackgroundDelivery {
@@ -305,18 +312,30 @@ impl BackgroundDelivery {
         let info = &self.info;
         let id = &self.record.envelope.interaction_id;
         let generation = self.record.envelope.generation;
-        let mut lease = self.lease;
-        let owner = lease.owner().clone();
-        let registered = RegisteredProcessStart::prepare(
-            state,
-            info.registered_start_target(),
-            &info.config,
-            &owner,
-            uuid::Uuid::new_v4().to_string(),
-            id,
-        )
-        .await
-        .map(|start| start.with_client_authority(self.client_send_authority.clone()));
+        let (owner, registered) = match &self.ownership {
+            BackgroundOwnership::Capacity(start) => (
+                start
+                    .coupled_lease_owner()
+                    .expect("coupled registered start")
+                    .clone(),
+                Ok(start.as_ref().clone()),
+            ),
+            #[cfg(test)]
+            BackgroundOwnership::Fixture { lease, .. } => (
+                lease.owner().clone(),
+                RegisteredProcessStart::prepare(
+                    state,
+                    info.registered_start_target(),
+                    &info.config,
+                    lease.owner(),
+                    uuid::Uuid::new_v4().to_string(),
+                    id,
+                )
+                .await,
+            ),
+        };
+        let registered =
+            registered.map(|start| start.with_client_authority(self.client_send_authority.clone()));
         let mut cleanup = registered.as_ref().ok().map(|start| {
             CodexDispatchCleanup::new(
                 state.native_delivery.clone(),
@@ -456,7 +475,7 @@ impl BackgroundDelivery {
         if let Some(cleanup) = &mut cleanup {
             cleanup.joined();
         }
-        let mut detail = match result {
+        let detail = match result {
             Ok((detail, answer)) => {
                 record_headless_message_response(state, info, id, &answer).await;
                 detail
@@ -496,20 +515,34 @@ impl BackgroundDelivery {
         )
         .await;
         record_delivery_attempt(state, &detail).await;
-        drop(registered);
-        if let Err(error) = lease.release() {
-            detail.reason = Some(format!(
-                "Native owner exited; conversation lease cleanup pending: {error}"
-            ));
-        } else {
-            record_headless_status_observation(app, state, info).await;
+        if let Ok(start) = &registered {
+            start.ownership.finish_publication();
         }
+        drop(registered);
+        let detail = match self.ownership {
+            BackgroundOwnership::Capacity(start) => {
+                drop(start);
+                detail
+            }
+            #[cfg(test)]
+            BackgroundOwnership::Fixture { mut lease, .. } => {
+                let mut detail = detail;
+                if let Err(error) = lease.release() {
+                    detail.reason = Some(format!(
+                        "Native owner exited; conversation lease cleanup pending: {error}"
+                    ));
+                }
+                detail
+            }
+        };
+        record_headless_status_observation(app, state, info).await;
         HeadlessMessageDelivery::Completed(Box::new(detail))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::acquire_headless_message_lease;
     use super::*;
 
     #[tokio::test]
@@ -590,9 +623,11 @@ mod tests {
             input_mode: MessageInputMode::Message,
             queue_policy: QueuePolicy::QueueIfBusy,
             client_send_authority: None,
-            lease,
+            ownership: BackgroundOwnership::Fixture {
+                lease,
+                _execution: execution,
+            },
             local,
-            _execution: execution,
         }
         .run(None, &state)
         .await;
@@ -777,6 +812,32 @@ mod tests {
             )?)
         })
         .unwrap();
-        assert_eq!(dispatch, ("standalone".into(), "fenced".into(), None, true));
+        assert_eq!(
+            dispatch,
+            (
+                "coupled".into(),
+                "fenced".into(),
+                Some("no_child".into()),
+                true
+            )
+        );
+        let admission = super::super::headless_delivery::direct_start_request(
+            &delivery_target_info(&state, id).await.unwrap(),
+            interaction_id,
+            None,
+            b"Do not launch a model",
+        )
+        .unwrap();
+        let entry = state
+            .resource_admission_host()
+            .await
+            .unwrap()
+            .entry(&admission.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.closure,
+            Some(wardian_core::resource_admission::CapacityClosure::NoProcess)
+        );
     }
 }

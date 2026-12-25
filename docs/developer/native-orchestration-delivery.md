@@ -85,6 +85,57 @@ Job and child must be verified closed before lease release or replacement.
 Delayed startup cannot select a fallback. Cold catalog latency is tracked
 separately in [#1214](https://github.com/wardian-app/Wardian/issues/1214).
 
+## Host provider-start admission
+
+The desktop host owns provider-start capacity for its Wardian home. The durable
+admission ledger belongs to that home. The local owner CLI reads the ledger,
+replaces policy, and records cancellation requests. Provider implementations
+keep authority over process ownership, acceptance, and closure.
+
+Reserve capacity before taking a conversation lease. Once selected, try the
+lease and lifecycle gate without waiting. On contention, return capacity and
+park with the same request key and arrival age. Keep the shared headless
+execution guard around actual work to exclude destructive workspace mutations.
+Automation Skip and Fail settle immediately when their start cannot be admitted.
+Waiting policies keep the original pre-effect deadline across reattachment.
+Check transport, identity, intent, workspace, authority, and cancellation at
+the actual start boundary. A native-to-headless fallback can proceed only on
+proof that the abandoned route could have no effect.
+
+The ledger distinguishes pending, reserved, submitted, and unknown attempts.
+Persist submission intent before a provider effect. On host restart, reattach
+a pre-effect request under its original key and deadline. When the caller
+omits a deadline, the ledger bounds recovery to five minutes from the original
+enrolment. Owner rotation spans projects, and project rotation orders requests
+within an owner. If a required workspace measurement is unavailable, the host
+refuses that start and leaves healthy candidates eligible.
+
+A registered invocation has an exact dispatch attempt before capacity can claim
+its conversation. Direct messages use the interaction and recipient. Queued
+tasks must still be the same pending task when the host claims their delivery.
+After acquiring the conversation, the host commits the reservation ordinal
+against that dispatch attempt. The provider effect has its own conditional
+journal transition under the capacity cancellation gate.
+
+The exact headless child or native owner keeps the submitted capacity and lease
+through verified process closure and publication of any retained conversation
+identity. Pause and owner cancellation address that attempt. Restart can finish
+accounting for recorded exact closure. It can also fence a prepared start when
+the journals and exact lease establish its pre-effect state. A start that never
+received a reservation can reattach under a new attempt. Expiry, cancellation
+requests, and generic delivery failures provide
+no closure proof. Closure releases the capacity once. The estimate remains in
+the provider budget window, and terminal keys remain available for duplicate
+detection.
+
+An automation run keys each provider start to the node, its durable enclosing
+loop iteration, and the prompt phase. Resuming the same visit keeps its
+admission record. An interrupted visit with no admission record remains held.
+A later loop visit or decision repair prompt has its own record. A temporary
+worker uses the same process
+containment for closure as a registered one-shot worker. Its provider outcome
+can still be uncertain after the process closes.
+
 Automatic dispatch uses durable claim ownership. If a native connection is
 unavailable, an existing idle surface route is used only with a provider turn
 receipt. An uncertain submission is never replayed through another route.

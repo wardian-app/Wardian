@@ -35,6 +35,7 @@ pub mod paths;
 pub mod provider_instructions;
 pub mod queue;
 pub mod registry_reconciliation;
+pub mod resource_admission;
 pub mod schedule;
 pub mod session_close;
 pub mod telemetry;
