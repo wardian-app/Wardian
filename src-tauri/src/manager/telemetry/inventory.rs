@@ -209,41 +209,6 @@ fn counter(process: &sysinfo::Process) -> Option<Counter> {
     })
 }
 
-/// sysinfo stops on *any* Process32NextW failure. Capture an independent
-/// snapshot before discovery and check exhaustion before changing ownership.
-#[cfg(windows)]
-fn process_walk() -> Option<impl FnMut() -> Result<(u32, u32), u32>> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use winapi::um::errhandlingapi::GetLastError;
-    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
-    use winapi::um::tlhelp32::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    // SAFETY: the process snapshot takes no pointers. On success the handle
-    // is uniquely owned and closed even if either walk fails.
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if raw == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    // SAFETY: PROCESSENTRY32W is plain integer data. Initialize its size
-    // before the first call and keep the buffer and snapshot alive throughout.
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut read: unsafe extern "system" fn(_, _) -> _ = Process32FirstW;
-    Some(move || {
-        let ok = unsafe { read(snapshot.as_raw_handle().cast(), &mut entry) };
-        if ok == 0 {
-            // Read immediately, before any other Windows call.
-            return Err(unsafe { GetLastError() });
-        }
-        read = Process32NextW;
-        Ok((entry.th32ProcessID, entry.th32ParentProcessID))
-    })
-}
-
 /// Require a complete native walk and coverage of every owned PID and edge.
 /// Include the prior tracked set independently of current ancestry to protect
 /// reparented survivors. Unrelated processes can exit between snapshots.
@@ -253,29 +218,25 @@ fn verify_walk(
     previous: Option<&Inventory>,
     key: &[AgentRoot],
     markers: &Markers,
-    mut next: impl FnMut() -> Result<(u32, u32), u32>,
+    topology: Vec<(u32, u32)>,
     definitely_gone: impl Fn(u32) -> bool,
 ) -> Option<()> {
-    use winapi::shared::winerror::ERROR_NO_MORE_FILES;
     let app = std::process::id();
-    let mut saw_app = false;
     let mut children = HashMap::<u32, Vec<u32>>::new();
     let mut gaps = BTreeSet::new();
-    loop {
-        match next() {
-            Ok((pid, parent)) => {
-                saw_app |= pid == app;
-                if parent != 0 {
-                    children.entry(parent).or_default().push(pid);
-                }
-                let row = system.process(Pid::from_u32(pid));
-                if row.is_none_or(|p| p.parent().map_or(0, |id| id.as_u32()) != parent) {
-                    gaps.insert(pid);
-                }
-            }
-            Err(ERROR_NO_MORE_FILES) if saw_app => break,
-            Err(_) => return None,
+    let mut saw_app = false;
+    for (pid, parent) in topology {
+        saw_app |= pid == app;
+        if parent != 0 {
+            children.entry(parent).or_default().push(pid);
         }
+        let row = system.process(Pid::from_u32(pid));
+        if row.is_none_or(|p| p.parent().map_or(0, |id| id.as_u32()) != parent) {
+            gaps.insert(pid);
+        }
+    }
+    if !saw_app {
+        return None;
     }
     if gaps.is_empty() {
         return Some(());
@@ -448,7 +409,7 @@ impl Collector {
         #[cfg(not(windows))]
         let _ = (sessions, discover);
         #[cfg(windows)]
-        let walk = process_walk()?;
+        let topology = crate::utils::process::complete_process_topology()?;
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         let app = std::process::id();
         system.process(Pid::from_u32(app))?;
@@ -469,7 +430,7 @@ impl Collector {
                 self.inventory.as_ref(),
                 &key,
                 markers,
-                walk,
+                topology,
                 crate::utils::process::process_is_definitely_gone,
             )?;
             if fresh.is_some() {
@@ -759,7 +720,9 @@ mod tests {
                                 collector.inventory.as_ref(),
                                 &roots,
                                 collector.markers.as_ref()?,
-                                || rows.next().unwrap(),
+                                crate::utils::process::collect_process_topology(|| {
+                                    rows.next().unwrap()
+                                })?,
                                 |_| !matches!(walk, Walk::DetachedMarker),
                             )?;
                         }
