@@ -133,7 +133,18 @@ async fn fresh_background_codex_exposes_only_the_selected_profiles_allowed_tools
     );
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        executor.run_background_fresh("fixture", &agent, "Respond with fixture complete".into()),
+        executor.run_background(
+            PromptSite {
+                node: "fixture",
+                loop_iteration: None,
+                phase: WorkflowPhase::Prompt,
+                interrupted: false,
+            },
+            &agent,
+            None,
+            BusyPolicy::Fail,
+            "Respond with fixture complete".into(),
+        ),
     )
     .await;
     server.abort();

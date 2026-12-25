@@ -164,10 +164,17 @@ impl ProcessOwnership {
 
     async fn wait_for_stop(&self) -> HeadlessRunError {
         match self {
-            Self::Registered(owner) => {
-                let _ = owner.wait_for_pause_stop().await;
-                HeadlessRunError::uncertain("Registered process stopped for Pause")
-            }
+            Self::Registered(owner) => match owner.wait_for_stop().await {
+                Ok(true) => {
+                    HeadlessRunError::uncertain("Registered process stopped before completion")
+                }
+                Ok(false) => {
+                    HeadlessRunError::uncertain("Registered process ownership already closed")
+                }
+                Err(error) => HeadlessRunError::uncertain(format!(
+                    "Registered process stop authority could not be verified: {error}"
+                )),
+            },
             Self::Temporary(owner) => loop {
                 match TemporaryOwnership::cancellation_requested(owner) {
                     Ok(false) => tokio::time::sleep(HEADLESS_PROCESS_POLL_INTERVAL).await,
@@ -188,7 +195,7 @@ impl ProcessOwnership {
         cancelled: bool,
     ) -> Result<(), HeadlessRunError> {
         match self {
-            Self::Registered(owner) => owner.record_closure(proof),
+            Self::Registered(owner) => owner.record_closure_and_retry(proof),
             Self::Temporary(owner) => {
                 let closure = match proof {
                     DispatchClosure::NoChild => CapacityClosure::NoProcess,
@@ -329,7 +336,7 @@ pub(super) async fn execute(
     if let Err(error) = check_cancellation() {
         registered
             .ownership
-            .record_closure(DispatchClosure::NoChild)?;
+            .record_closure_and_retry(DispatchClosure::NoChild)?;
         return Err(error);
     }
     let ownership = ProcessOwnership::Registered(registered.ownership.clone());
@@ -357,6 +364,7 @@ fn spawn_owned(
                     return Err(HeadlessRunError::definite(error));
                 }
                 ownership.record_closure(DispatchClosure::NoChild, false)?;
+                return Err(HeadlessRunError::definite(error));
             }
             Err(HeadlessRunError::uncertain(error))
         }
@@ -543,7 +551,6 @@ mod tests {
             heartbeat_at: now.to_rfc3339(),
             expires_at: (now + chrono::Duration::minutes(1)).to_rfc3339(),
         };
-        acquire_lease(lease.clone(), &now.to_rfc3339()).unwrap();
         (agent, config, lease)
     }
 
@@ -553,6 +560,7 @@ mod tests {
         let state = crate::state::AppState::new();
         for (agent_id, outside_native_broker) in [("headless", true), ("codex", false)] {
             let (agent, config, lease) = registered_fixture(agent_id, home.path());
+            acquire_lease(lease.clone(), &lease.started_at).unwrap();
             let identity = agent.config.clone();
             state.agents.lock().await.insert(agent_id.into(), agent);
             let start = RegisteredProcessStart::prepare(
@@ -594,21 +602,49 @@ mod tests {
 
     #[tokio::test]
     async fn durable_pause_stops_the_exact_owned_headless_child() {
-        let home = TestWardianHome::in_memory_async().await;
+        use crate::delivery::registered_process::capacity::CapacityStartRequest;
+        use crate::state::resource_admission::StartIdentity;
+        use wardian_core::resource_admission::{AdmissionState, CapacityClosure};
+
+        let home = TestWardianHome::new_async().await;
         let state = crate::state::AppState::new();
         let (agent, config, lease) = registered_fixture("headless", home.path());
         let identity = agent.config.clone();
         state.agents.lock().await.insert("headless".into(), agent);
-        let start = RegisteredProcessStart::prepare(
+        let admission = StartIdentity::Direct {
+            interaction_id: &lease.owner_id,
+            target_id: "headless",
+        }
+        .request(None, home.path(), &config.provider, b"synthetic prompt")
+        .unwrap();
+        let key = admission.key.clone();
+        let interaction_id = lease.owner_id.clone();
+        let (start, lifecycle) = RegisteredProcessStart::claim_capacity(
             &state,
             RegisteredStartTarget::capture("headless", identity),
             &config,
-            &lease.owner(),
-            "headless-attempt".into(),
-            &lease.owner_id,
+            CapacityStartRequest {
+                admission,
+                interaction_id,
+                attempt_id: Some("headless-attempt".into()),
+                lease,
+                workspace: home.path().to_owned(),
+                deadline: None,
+                interrupted: false,
+            },
+            || false,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{}", error.into_headless()));
+        let owner = start.coupled_lease_owner().unwrap().clone();
+        let host = state.resource_admission_host().await.unwrap();
+        let submitted = host.entry(&key).unwrap().unwrap();
+        assert_eq!(submitted.state, AdmissionState::Submitted);
+        assert_eq!(
+            submitted.dispatch_attempt_id.as_deref(),
+            Some("headless-attempt")
+        );
+        drop(lifecycle);
         let command = sleeping_process(home.path());
         let started = tokio::sync::Notify::new();
         let after_spawn = || started.notify_one();
@@ -622,7 +658,7 @@ mod tests {
             provider_name: &config.provider,
             config_override: Some(&config),
             timeout: Duration::from_secs(10),
-            lease_owner: Some(lease.owner()),
+            lease_owner: Some(owner.clone()),
             cancellation_marker: None,
             after_spawn: Some(&after_spawn),
         };
@@ -651,19 +687,26 @@ mod tests {
 
         let result = run.as_mut().await.unwrap_err();
         assert!(!result.failed_before_submit());
-        assert!(result.to_string().contains("stopped for Pause"));
+        assert!(result.to_string().contains("stopped before completion"));
         assert!(
             load_agent_lifecycle_intent("headless")
                 .unwrap()
                 .unwrap()
                 .pause_stop_confirmed
         );
-        drop(run);
-        drop(start);
         assert!(load_leases_checked()
             .unwrap()
             .iter()
-            .all(|entry| entry.owner() != lease.owner()));
+            .any(|entry| entry.owner() == owner));
+        drop(run);
+        drop(start);
+        let settled = host.entry(&key).unwrap().unwrap();
+        assert_eq!(settled.closure, Some(CapacityClosure::ProcessClosed));
+        assert_eq!(settled.state, AdmissionState::Cancelled);
+        assert!(load_leases_checked()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.owner() != owner));
     }
 
     fn sleeping_process(cwd: &std::path::Path) -> Command {

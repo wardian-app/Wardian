@@ -15,9 +15,9 @@ use wardian_core::conversation_lease::{
     PersistedConversationLeaseGuard,
 };
 use wardian_core::resource_admission::{
-    admission_db_path, AdmissionError, AdmissionRequest, AdmissionState, AdmissionStore,
-    CapacityClosure, CapacityReceipt, Enrollment, Measurements, Reservation, ResourcePolicy,
-    Selection, Submission, WaitingReason, MEASUREMENT_FRESHNESS_MS,
+    admission_db_path, AdmissionEntry, AdmissionError, AdmissionRequest, AdmissionState,
+    AdmissionStore, CapacityClosure, CapacityReceipt, Enrollment, Measurements, Reservation,
+    ResourcePolicy, Selection, Submission, WaitingReason, MEASUREMENT_FRESHNESS_MS,
 };
 
 mod identity;
@@ -57,6 +57,10 @@ impl ResourceAdmission {
     ) -> Result<(), AdmissionError> {
         self.with_store(|store| store.reconcile_terminal(receipt, closure, cancelled))
     }
+
+    pub(crate) fn entry(&self, key: &str) -> Result<Option<AdmissionEntry>, AdmissionError> {
+        self.with_store(|store| store.entry(key))
+    }
 }
 
 impl AppState {
@@ -67,7 +71,15 @@ impl AppState {
             let home = crate::utils::fs::get_wardian_home().ok_or(AdmissionError::Invalid(
                 "Resource admission requires a Wardian home",
             ))?;
-            ResourceAdmission::open(&home)
+            let host = ResourceAdmission::open(&home)?;
+            if let Err(error) =
+                crate::delivery::registered_process::capacity::recover_registered(&host)
+            {
+                crate::utils::logging::log_debug(&format!(
+                    "[delivery] Registered capacity recovery remains pending: {error}"
+                ));
+            }
+            Ok(host)
         })
         .await
     }
@@ -93,6 +105,7 @@ pub(crate) enum ResourceWaitError {
     Waiting(WaitingReason),
     Existing(AdmissionState),
     StartGate(String),
+    LeaseUncertain(String),
     Cancelled,
     Expired,
 }
@@ -109,7 +122,7 @@ impl std::fmt::Display for ResourceWaitError {
                 formatter,
                 "This execution already has an admission record ({state:?})"
             ),
-            Self::StartGate(reason) => formatter.write_str(reason),
+            Self::StartGate(reason) | Self::LeaseUncertain(reason) => formatter.write_str(reason),
             Self::Cancelled => {
                 formatter.write_str("Provider start was cancelled while waiting for admission")
             }
@@ -156,6 +169,7 @@ pub(crate) struct ResourceTicket {
 pub(crate) struct RegisteredStartClaim {
     pub(crate) execution: HeadlessExecutionGuard,
     pub(crate) lease: PersistedConversationLeaseGuard,
+    pub(crate) acquisition: ConversationLease,
     pub(crate) lifecycle: OwnedMutexGuard<()>,
 }
 
@@ -173,9 +187,9 @@ impl ResourceTicket {
         host: Arc<ResourceAdmission>,
         request: &AdmissionRequest,
         workspace: PathBuf,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Self, ResourceWaitError> {
-        Self::attach(host, request, workspace, Some(deadline), true)
+        Self::attach(host, request, workspace, deadline, true)
     }
 
     fn attach(
@@ -248,9 +262,7 @@ impl ResourceTicket {
                     continue;
                 }
                 Err(error) => {
-                    drop(execution);
-                    self.reject_unsubmitted(WaitingReason::LeaseUnavailable)?;
-                    return Err(ResourceWaitError::StartGate(error));
+                    return Err(ResourceWaitError::LeaseUncertain(error));
                 }
             }
             let mut lease_guard = PersistedConversationLeaseGuard::new(&lease);
@@ -258,12 +270,12 @@ impl ResourceTicket {
                 return Ok(RegisteredStartClaim {
                     execution,
                     lease: lease_guard,
+                    acquisition: lease,
                     lifecycle,
                 });
             }
             if let Err(error) = lease_guard.release() {
-                self.reject_unsubmitted(WaitingReason::LeaseUnavailable)?;
-                return Err(ResourceWaitError::StartGate(error));
+                return Err(ResourceWaitError::LeaseUncertain(error));
             }
             drop(execution);
             self.contended(WaitingReason::LifecycleBusy)?;

@@ -1,10 +1,9 @@
 //! Durable execution authority for a registered provider process.
 
 use super::get_db_conn;
-use crate::conversation_lease::{
-    pin_registered_dispatch_lease, release_registered_dispatch_lease, ConversationLease,
-    ConversationLeaseOwner,
-};
+#[cfg(any(test, feature = "test-legacy-dispatch"))]
+use crate::conversation_lease::{pin_registered_dispatch_lease, ConversationLease};
+use crate::conversation_lease::{release_registered_dispatch_lease, ConversationLeaseOwner};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 mod coupled;
@@ -174,13 +173,13 @@ pub(crate) fn has_unclosed_pause_stops(
     )
 }
 
-/// One prepared, explicitly standalone dispatch. The lease identity includes
-/// the acquisition, so a later run cannot inherit an earlier owner's authority.
+/// Exact ownership of a legacy standalone attempt. Only test fixtures create
+/// these attempts. Startup still reconciles existing records after closure.
 #[derive(Debug)]
 pub struct StandaloneDispatch {
     id: String,
-    lease: ConversationLease,
-    owner_incarnation: [u8; 16],
+    owner: ConversationLeaseOwner,
+    owner_incarnation: Option<Vec<u8>>,
 }
 
 /// Stop evidence is scoped to one admitted attempt and its exact acquisition.
@@ -198,11 +197,12 @@ pub enum DispatchClosure {
     ProcessClosed,
 }
 
+#[cfg(any(test, feature = "test-legacy-dispatch"))]
 impl StandaloneDispatch {
     pub fn prepare(
         id: String,
         interaction_id: &str,
-        lease: ConversationLease,
+        lease: &ConversationLease,
         owner_incarnation: [u8; 16],
         lifecycle_revision: Option<i64>,
     ) -> Result<Self, String> {
@@ -235,8 +235,8 @@ impl StandaloneDispatch {
         .map_err(|error| error.to_string())?;
         Ok(Self {
             id,
-            lease,
-            owner_incarnation,
+            owner: lease.owner(),
+            owner_incarnation: Some(owner_incarnation.to_vec()),
         })
     }
 
@@ -244,15 +244,14 @@ impl StandaloneDispatch {
     /// The hold is durable before the one-winner transition allows a spawn.
     /// Compare the persisted revision in the same write as effect admission.
     /// A false result proves this attempt is fenced before effect.
-    pub fn begin_effect(&self, now: &str) -> Result<bool, String> {
-        pin_registered_dispatch_lease(&self.lease, now)?;
+    pub fn begin_effect(&self, lease: &ConversationLease, now: &str) -> Result<bool, String> {
+        if lease.owner() != self.owner {
+            return Err("registered dispatch lease acquisition changed".into());
+        }
+        pin_registered_dispatch_lease(lease, now)?;
         get_db_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            let identity = params![
-                self.id,
-                self.lease.acquisition_id,
-                self.owner_incarnation.as_slice()
-            ];
+            let identity = params![self.id, self.owner.acquisition_id, self.owner_incarnation];
             let admitted = transaction.execute(
                 "UPDATE registered_dispatch_attempts AS a SET effect = 'possible'
                  WHERE a.id = ?1 AND a.effect = 'prepared'
@@ -297,11 +296,7 @@ impl StandaloneDispatch {
                       AND s.owner_incarnation = a.owner_incarnation
                  ) FROM registered_dispatch_attempts a
                  WHERE a.id = ?1 AND a.lease_acquisition = ?2 AND a.owner_incarnation = ?3",
-                params![
-                    self.id,
-                    self.lease.acquisition_id,
-                    self.owner_incarnation.as_slice()
-                ],
+                params![self.id, self.owner.acquisition_id, self.owner_incarnation],
                 |row| match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
                     (true, _) => Ok(DispatchStopState::Closed),
                     (false, true) => Ok(DispatchStopState::Requested),
@@ -320,11 +315,7 @@ impl StandaloneDispatch {
                 "UPDATE registered_dispatch_attempts SET effect = 'fenced'
                  WHERE id = ?1 AND effect = 'prepared'
                    AND lease_acquisition = ?2 AND owner_incarnation = ?3",
-                params![
-                    self.id,
-                    self.lease.acquisition_id,
-                    self.owner_incarnation.as_slice()
-                ],
+                params![self.id, self.owner.acquisition_id, self.owner_incarnation],
             )?;
             Ok(())
         })
@@ -348,8 +339,8 @@ impl StandaloneDispatch {
                 params![
                     self.id,
                     closure,
-                    self.lease.acquisition_id,
-                    self.owner_incarnation.as_slice()
+                    self.owner.acquisition_id,
+                    self.owner_incarnation
                 ],
             )? == 1)
         })
@@ -369,32 +360,40 @@ impl StandaloneDispatch {
                  WHERE id = ?1 AND mode = 'standalone' AND lease_acquisition = ?2
                    AND owner_incarnation = ?3 AND released = 0
                    AND (effect = 'fenced' OR closure IS NOT NULL))",
-                params![
-                    self.id,
-                    self.lease.acquisition_id,
-                    self.owner_incarnation.as_slice()
-                ],
+                params![self.id, self.owner.acquisition_id, self.owner_incarnation],
                 |row| row.get::<_, bool>(0),
             )?)
         })
         .map_err(|error| error.to_string())?;
         if closed {
-            release_registered_dispatch_lease(&self.lease.owner())?;
-            mark_released(&self.id)?;
+            self.release_proven_closed()?;
         }
         Ok(())
     }
 }
 
-fn mark_released(id: &str) -> Result<(), String> {
-    get_db_conn(|conn| {
-        conn.execute(
-            "UPDATE registered_dispatch_attempts SET released = 1 WHERE id = ?1",
-            [id],
-        )?;
-        Ok(())
-    })
-    .map_err(|error| error.to_string())
+impl StandaloneDispatch {
+    // Call only after reading the durable fence or closure for this exact row.
+    fn release_proven_closed(&self) -> Result<(), String> {
+        release_registered_dispatch_lease(&self.owner)?;
+        get_db_conn(|conn| {
+            conn.execute(
+                "UPDATE registered_dispatch_attempts SET released = 1
+                 WHERE id = ?1 AND mode = 'standalone' AND lease_kind = ?2
+                   AND lease_owner = ?3 AND lease_acquisition = ?4 AND owner_incarnation IS ?5
+                   AND (effect = 'fenced' OR closure IS NOT NULL)",
+                params![
+                    self.id,
+                    self.owner.owner_kind,
+                    self.owner.owner_id,
+                    self.owner.acquisition_id,
+                    self.owner_incarnation
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+    }
 }
 
 /// Reconcile stale prepared attempts before the desktop opens admission.
@@ -410,20 +409,21 @@ pub fn recover_standalone_dispatches() -> Result<(), String> {
         )?;
         let owners = {
             let mut query = tx.prepare(
-                "SELECT id, lease_kind, lease_owner, lease_acquisition
+                "SELECT id, lease_kind, lease_owner, lease_acquisition, owner_incarnation
                  FROM registered_dispatch_attempts
                  WHERE mode = 'standalone' AND released = 0
                    AND (effect = 'fenced' OR closure IS NOT NULL)",
             )?;
             let rows = query.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ConversationLeaseOwner {
+                Ok(StandaloneDispatch {
+                    id: row.get(0)?,
+                    owner: ConversationLeaseOwner {
                         owner_kind: row.get(1)?,
                         owner_id: row.get(2)?,
                         acquisition_id: row.get(3)?,
                     },
-                ))
+                    owner_incarnation: row.get(4)?,
+                })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -431,9 +431,8 @@ pub fn recover_standalone_dispatches() -> Result<(), String> {
         Ok(owners)
     })
     .map_err(|error| error.to_string())?;
-    for (id, owner) in owners {
-        release_registered_dispatch_lease(&owner)?;
-        mark_released(&id)?;
+    for dispatch in owners {
+        dispatch.release_proven_closed()?;
     }
     Ok(())
 }

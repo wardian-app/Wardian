@@ -1,21 +1,29 @@
 use crate::delivery::admission::{AgentAdmission, AutomationTaskFence};
-use crate::state::resource_admission::ResourceTicket;
+use crate::delivery::registered_process::{
+    capacity::{CapacityStartError, CapacityStartRequest},
+    RegisteredProcessStart, RegisteredStartTarget,
+};
+use crate::state::resource_admission::{ResourceTicket, ResourceWaitError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Emitter, Manager};
-use wardian_core::control::ReplyStatus;
-use wardian_core::conversation_lease::ConversationLeaseOwner;
+use wardian_core::control::{InteractionBodyRef, InteractionKind, ReplyStatus};
+use wardian_core::conversation_lease::{ConversationLease, ConversationLeaseOwner};
 use wardian_core::engine::event::InboxAgent;
-use wardian_core::models::AgentConfig;
+use wardian_core::engine::StepError;
+use wardian_core::models::{AgentConfig, BusyPolicy};
+use wardian_core::resource_admission::{AdmissionError, WaitingReason};
 use wardian_core::temporary_workers::{
     AutomationWorkerOrigin, RegisterAutomationWorker, TemporaryWorkerRecord, TemporaryWorkerState,
 };
 
 type AgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 type LiveAgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+const PROVIDER_ADMISSION_WAIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
 pub(super) struct InboxAgentDispatch {
@@ -145,218 +153,283 @@ impl TauriHeadlessAgentRunner {
     pub fn new(app: tauri::AppHandle) -> Self {
         Self { app }
     }
+
+    pub(super) async fn run_registered(
+        app: &tauri::AppHandle,
+        mut spec: AgentRunSpec,
+        lease: ConversationLease,
+        busy_policy: BusyPolicy,
+    ) -> Result<String, StepError> {
+        let state = app.state::<crate::state::AppState>();
+        let start = spec.start_request.take().ok_or_else(|| {
+            StepError::new("Registered provider start requires durable admission identity")
+        })?;
+        let deadline = match busy_policy {
+            BusyPolicy::Wait | BusyPolicy::Queue => {
+                Some(tokio::time::Instant::now() + PROVIDER_ADMISSION_WAIT)
+            }
+            BusyPolicy::Skip | BusyPolicy::Fail => None,
+        };
+        let agent_id = spec
+            .agent_session_id
+            .as_deref()
+            .ok_or_else(|| StepError::new("Registered background automation has no agent id"))?;
+        let config = spec.config_override.as_ref().ok_or_else(|| {
+            StepError::new("Registered background automation has no launch settings")
+        })?;
+        let (target, publish_headless) =
+            registered_background_snapshot(&state, &spec, agent_id, config).await?;
+
+        let cancellation_marker = cancellation_marker(&spec);
+        if start_cancelled(cancellation_marker.as_deref()) {
+            return Err(StepError::new("Registered provider start was cancelled"));
+        }
+        // The capacity key already distinguishes the run, node, loop visit, and phase.
+        let interaction_id = format!("int_{}", start.request.key.replace(':', "_"));
+        let targets = vec![agent_id.to_owned()];
+        let body = InteractionBodyRef::Inline {
+            body: spec.prompt.clone(),
+        };
+        match state.interactions.interaction(&interaction_id).await {
+            Some(interaction)
+                if interaction.kind == InteractionKind::Message
+                    && interaction.sender_session_id.is_none()
+                    && interaction.target_session_ids == targets
+                    && interaction.body_ref == body => {}
+            Some(_) => {
+                return Err(StepError::new(
+                    "Registered provider interaction identity conflict",
+                ))
+            }
+            None if start.interrupted => {
+                return Err(StepError::new(
+                    "Interrupted registered provider start has no durable interaction",
+                ));
+            }
+            None => {
+                state
+                    .interactions
+                    .create_message_durable_with_id(interaction_id.clone(), None, targets, body)
+                    .await
+                    .map_err(StepError::new)?;
+            }
+        }
+        let (registered, lifecycle) = RegisteredProcessStart::claim_capacity(
+            &state,
+            target,
+            config,
+            CapacityStartRequest {
+                admission: start.request,
+                interaction_id: interaction_id.clone(),
+                // This route has no caller-supplied W12 reservation identity.
+                attempt_id: None,
+                lease,
+                workspace: spec.cwd.clone(),
+                deadline,
+                interrupted: start.interrupted,
+            },
+            || start_cancelled(cancellation_marker.as_deref()),
+        )
+        .await
+        .map_err(|error| registered_capacity_error(busy_policy, error))?;
+        let lease_owner = registered
+            .coupled_lease_owner()
+            .ok_or_else(|| StepError::new("Registered provider admission has no exact lease"))?
+            .clone();
+        drop(lifecycle);
+
+        let published_headless = AtomicBool::new(false);
+        let inbox_agent = spec.inbox_agent.as_ref();
+        let after_spawn = || {
+            if publish_headless {
+                emit_automation_agent_status(app, agent_id, "Headless");
+                published_headless.store(true, Ordering::Relaxed);
+            }
+            if let Some(agent) = inbox_agent {
+                agent.record();
+            }
+        };
+        let result = crate::delivery::headless_process::run_headless_process_prompt_with_capacity(
+            &state,
+            crate::delivery::HeadlessProcessPromptRequest {
+                node: spec.node,
+                provider: spec.provider,
+                cwd: spec.cwd,
+                prompt: spec.prompt,
+                session_id: spec.session_id,
+                memory_agent_id: Some(agent_id.to_owned()),
+                resume_session: spec.resume_session,
+                config_override: spec.config_override,
+                interaction_id: Some(interaction_id),
+                timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
+                lease_owner: Some(lease_owner),
+                cancellation_marker,
+            },
+            None,
+            Some(&after_spawn),
+            registered,
+        )
+        .await;
+
+        if published_headless.load(Ordering::Relaxed) {
+            let status = {
+                let agents = state.agents.lock().await;
+                agents.get(agent_id).and_then(|agent| {
+                    agent
+                        .current_status
+                        .lock()
+                        .ok()
+                        .map(|status| status.clone())
+                })
+            };
+            if let Some(status) = status {
+                emit_automation_agent_status(app, agent_id, &status);
+            }
+        }
+        result
+            .map(|result| result.response)
+            .map_err(|error| StepError::new(error.to_string()))
+    }
+}
+
+async fn registered_background_snapshot(
+    state: &crate::state::AppState,
+    spec: &AgentRunSpec,
+    agent_id: &str,
+    prepared: &AgentConfig,
+) -> Result<(RegisteredStartTarget, bool), StepError> {
+    let (config, status) = {
+        let agents = state.agents.lock().await;
+        let agent = agents.get(agent_id).ok_or_else(|| {
+            StepError::new(format!(
+                "agent {agent_id} was removed before its background automation could start"
+            ))
+        })?;
+        (agent.config.clone(), agent.current_status.clone())
+    };
+    let target = RegisteredStartTarget::capture(agent_id, config.clone());
+    let current_config = config
+        .lock()
+        .map_err(|_| StepError::new("Agent config lock poisoned"))?
+        .clone();
+    let current_status = status
+        .lock()
+        .map_err(|_| StepError::new("Agent status lock poisoned"))?
+        .clone();
+    let expected_resume = spec.resume_session.as_deref().map(str::trim);
+    let current_resume = current_config.resume_session.as_deref().map(str::trim);
+    let expected_settings =
+        serde_json::to_value(prepared).map_err(|error| StepError::new(error.to_string()))?;
+    let current_settings =
+        serde_json::to_value(&current_config).map_err(|error| StepError::new(error.to_string()))?;
+    if current_config.provider != spec.provider
+        || crate::utils::fs::resolve_cwd(&current_config.folder, agent_id) != spec.cwd
+        || (expected_resume.is_some()
+            && (!current_config.is_off || current_resume != expected_resume))
+        || (!current_config.is_off && is_offline_agent_status(&current_status))
+        || current_settings != expected_settings
+    {
+        return Err(StepError::new(format!(
+            "agent {agent_id} changed before its background automation could start"
+        )));
+    }
+    Ok((target, current_config.is_off))
+}
+
+fn emit_automation_agent_status(app: &tauri::AppHandle, agent_id: &str, status: &str) {
+    let _ = app.emit(
+        "agent-status-updated",
+        serde_json::json!({
+            "session_id": agent_id,
+            "current_status": status,
+        }),
+    );
+}
+
+fn registered_capacity_error(busy_policy: BusyPolicy, error: CapacityStartError) -> StepError {
+    let busy = match &error {
+        CapacityStartError::Wait(ResourceWaitError::Waiting(reason)) => {
+            !reason.unavailable()
+                && !matches!(
+                    reason,
+                    WaitingReason::ClosureUnverified
+                        | WaitingReason::CancellationRequested
+                        | WaitingReason::DeadlineExpired
+                )
+        }
+        CapacityStartError::Wait(ResourceWaitError::Admission(AdmissionError::QueueFull)) => true,
+        _ => false,
+    };
+    let error = error.into_headless().to_string();
+    if busy_policy == BusyPolicy::Skip && busy {
+        StepError::skipped(error)
+    } else {
+        StepError::new(error)
+    }
+}
+
+fn start_cancelled(marker: Option<&Path>) -> bool {
+    marker.is_some_and(|path| !matches!(path.try_exists(), Ok(false)))
 }
 
 impl AgentRunner for TauriHeadlessAgentRunner {
     fn run(&self, spec: AgentRunSpec) -> AgentRunFuture<'_> {
         Box::pin(async move {
+            if spec.agent_session_id.is_some() || spec.lease_owner.is_some() {
+                return Err("Registered provider starts require the capacity route".into());
+            }
+
             let state = self.app.state::<crate::state::AppState>();
-            let registered_agent_session_id = spec.agent_session_id.clone();
-            // Registered background automation runs acquire the persisted lease
-            // before they get here. They then share the local lifecycle gate
-            // with direct delivery and resume/clear/pause/kill. Fresh runs use
-            // a synthetic provider session id, so the gate must key off the
-            // registered agent rather than `spec.session_id`.
-            let lifecycle_guard = if spec.lease_owner.is_some() {
-                let agent_session_id = registered_agent_session_id.as_deref().ok_or_else(|| {
-                    "registered background automation run is missing its agent session id"
-                        .to_string()
-                })?;
-                Some(
-                    state
-                        .try_lock_agent_lifecycle(agent_session_id)
-                        .await
-                        .ok_or_else(|| "registered agent lifecycle is busy".to_string())?,
-                )
-            } else {
-                None
-            };
-            let (config_override, emit_headless_status, registered_identity) =
-                if spec.lease_owner.is_some() {
-                    let agent_session_id = registered_agent_session_id
-                        .as_deref()
-                        .expect("registered background automation id was validated before lock");
-                    let current_config = {
-                        let agents = state.agents.lock().await;
-                        let agent = agents.get(agent_session_id).ok_or_else(|| {
-                            format!(
-                                "agent {} was removed before its background automation could start",
-                                agent_session_id
-                            )
-                        })?;
-                        let config = agent
-                            .config
-                            .lock()
-                            .map_err(|_| "agent config lock poisoned".to_string())?
-                            .clone();
-                        let current_status = agent
-                            .current_status
-                            .lock()
-                            .map_err(|_| "agent status lock poisoned".to_string())?
-                            .clone();
-                        (config, current_status, agent.config.clone())
-                    };
-                    let (current_config, current_status, config_identity) = current_config;
-                    let current_resume = current_config
-                        .resume_session
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
-                    let expected_resume = spec
-                        .resume_session
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
-                    let resumes_visible_conversation = expected_resume.is_some();
-                    let expected_settings = spec.config_override.as_ref().ok_or_else(|| {
-                        "Registered background automation has no launch settings".to_string()
-                    })?;
-                    let expected_settings =
-                        serde_json::to_value(expected_settings).map_err(|err| err.to_string())?;
-                    let current_settings =
-                        serde_json::to_value(&current_config).map_err(|err| err.to_string())?;
-                    if current_config.provider != spec.provider
-                        || crate::utils::fs::resolve_cwd(&current_config.folder, agent_session_id)
-                            != spec.cwd
-                        || (resumes_visible_conversation
-                            && (!current_config.is_off || current_resume != expected_resume))
-                        || (!current_config.is_off && is_offline_agent_status(&current_status))
-                        || current_settings != expected_settings
-                    {
-                        return Err(format!(
-                            "agent {} changed before its background automation could start",
-                            agent_session_id
-                        ));
-                    }
-                    let emit_headless_status =
-                        current_config.is_off || is_offline_agent_status(&current_status);
-                    if emit_headless_status {
-                        let _ = self.app.emit(
-                            "agent-status-updated",
-                            serde_json::json!({
-                                "session_id": agent_session_id,
-                                "current_status": "Headless",
-                            }),
-                        );
-                    }
-                    (
-                        Some(current_config),
-                        emit_headless_status,
-                        Some(
-                            crate::delivery::registered_process::RegisteredStartTarget::capture(
-                                agent_session_id,
-                                config_identity,
-                            ),
-                        ),
-                    )
-                } else {
-                    (spec.config_override.clone(), false, None)
-                };
-            // The process boundary reacquires this gate and checks the same
-            // incarnation after preparation, immediately before spawn.
-            drop(lifecycle_guard);
             let cancellation_marker = cancellation_marker(&spec);
-            let temporary_capacity = if spec.agent_session_id.is_none() {
-                let start = spec
-                    .start_request
-                    .as_ref()
-                    .ok_or("Temporary provider start requires durable admission identity")?;
-                let host = state
-                    .resource_admission_host()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(5 * 60);
-                let mut ticket = if start.interrupted {
-                    ResourceTicket::reattach(host, &start.request, spec.cwd.clone(), deadline)
-                } else {
-                    ResourceTicket::enroll(host, &start.request, spec.cwd.clone(), Some(deadline))
-                }
+            let start = spec
+                .start_request
+                .as_ref()
+                .ok_or("Temporary provider start requires durable admission identity")?;
+            let host = state
+                .resource_admission_host()
+                .await
                 .map_err(|error| error.to_string())?;
-                ticket
-                    .reserve(|| {
-                        cancellation_marker
-                            .as_ref()
-                            .is_some_and(|path| !matches!(path.try_exists(), Ok(false)))
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Some(ticket)
+            let deadline = tokio::time::Instant::now() + PROVIDER_ADMISSION_WAIT;
+            let mut ticket = if start.interrupted {
+                ResourceTicket::reattach(host, &start.request, spec.cwd.clone(), Some(deadline))
             } else {
-                None
-            };
+                ResourceTicket::enroll(host, &start.request, spec.cwd.clone(), Some(deadline))
+            }
+            .map_err(|error| error.to_string())?;
+            ticket
+                .reserve(|| start_cancelled(cancellation_marker.as_deref()))
+                .await
+                .map_err(|error| error.to_string())?;
+
             let mut worker = begin_temporary_worker(&spec)?;
-            let lease_owner = spec.lease_owner.clone();
             let after_spawn = || {
                 if let Some(agent) = &spec.inbox_agent {
                     agent.record();
                 }
             };
-            let result =
-                crate::delivery::headless_process::run_headless_process_prompt_with_admission(
-                    &state,
-                    crate::delivery::HeadlessProcessPromptRequest {
-                        node: spec.node,
-                        provider: spec.provider,
-                        cwd: spec.cwd,
-                        prompt: spec.prompt,
-                        session_id: spec.session_id,
-                        memory_agent_id: registered_agent_session_id.clone(),
-                        resume_session: spec.resume_session,
-                        config_override,
-                        interaction_id: None,
-                        timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
-                        lease_owner: spec.lease_owner,
-                        cancellation_marker,
-                    },
-                    None,
-                    Some(&after_spawn),
-                    registered_identity,
-                    temporary_capacity,
-                )
-                .await
-                .map(|result| (result.response, result.provider_session_id));
+            let result = crate::delivery::headless_process::run_temporary_headless_process_prompt(
+                &state,
+                crate::delivery::HeadlessProcessPromptRequest {
+                    node: spec.node,
+                    provider: spec.provider,
+                    cwd: spec.cwd,
+                    prompt: spec.prompt,
+                    session_id: spec.session_id,
+                    memory_agent_id: None,
+                    resume_session: spec.resume_session,
+                    config_override: spec.config_override,
+                    interaction_id: None,
+                    timeout: crate::manager::DEFAULT_HEADLESS_RUN_TIMEOUT,
+                    lease_owner: None,
+                    cancellation_marker,
+                },
+                Some(&after_spawn),
+                ticket,
+            )
+            .await
+            .map(|result| (result.response, result.provider_session_id));
 
-            let registry_result = finish_temporary_worker(worker.as_mut(), &result);
-
-            // The exact supervisor releases a pinned acquisition after closure.
-            // This also releases a lease whose process was never admitted.
-            if let Some(owner) = lease_owner {
-                match wardian_core::conversation_lease::release_lease_owner_persisted(&owner) {
-                    Ok(()) => {
-                        if emit_headless_status {
-                            if let Some(agent_session_id) = registered_agent_session_id.as_deref() {
-                                let restored_status = {
-                                    let agents = state.agents.lock().await;
-                                    agents.get(agent_session_id).and_then(|agent| {
-                                        agent
-                                            .current_status
-                                            .lock()
-                                            .ok()
-                                            .map(|status| status.clone())
-                                    })
-                                };
-                                if let Some(restored_status) = restored_status {
-                                    let _ = self.app.emit(
-                                        "agent-status-updated",
-                                        serde_json::json!({
-                                            "session_id": agent_session_id,
-                                            "current_status": restored_status,
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        crate::manager::log_debug(&format!(
-                        "[automation] headless lifecycle-gate lease release failed for {}: {error}",
-                        registered_agent_session_id.as_deref().unwrap_or("<ephemeral>")
-                    ))
-                    }
-                }
-            }
-
-            registry_result?;
+            finish_temporary_worker(worker.as_mut(), &result)?;
             result
                 .map(|(response, _)| response)
                 .map_err(|error| error.to_string())
@@ -947,6 +1020,29 @@ impl LiveAgentRunner for FakeLiveAgentRunner {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn registered_capacity_only_skips_on_one_shot_contention() {
+        let busy = || {
+            CapacityStartError::Wait(ResourceWaitError::Waiting(WaitingReason::ConversationBusy))
+        };
+        assert!(registered_capacity_error(BusyPolicy::Skip, busy())
+            .skipped_reason()
+            .is_some());
+        assert!(registered_capacity_error(BusyPolicy::Fail, busy())
+            .skipped_reason()
+            .is_none());
+
+        for error in [
+            ResourceWaitError::Cancelled,
+            ResourceWaitError::Waiting(WaitingReason::MemoryUnavailable),
+            ResourceWaitError::LeaseUncertain("closure is unknown".into()),
+        ] {
+            assert!(registered_capacity_error(BusyPolicy::Skip, error.into())
+                .skipped_reason()
+                .is_none());
+        }
+    }
 
     #[test]
     fn worker_error_classification_distinguishes_failure_uncertainty_and_cancellation() {

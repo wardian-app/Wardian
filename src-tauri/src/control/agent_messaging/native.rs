@@ -6,7 +6,7 @@ use crate::delivery::native_broker::{
     OpenCodeFollowup,
 };
 use wardian_core::agent_messaging::AgentMessageContext;
-use wardian_core::conversation_lease::{ConversationLeaseOwner, PersistedConversationLeaseGuard};
+use wardian_core::conversation_lease::ConversationLeaseOwner;
 use wardian_core::native_transport::{NativeDeliveryErrorCode, NativeDeliveryPhase};
 mod completion;
 use completion::{
@@ -813,31 +813,21 @@ pub(super) async fn dispatch_background(
     state: &AppState,
     info: &DeliveryTargetInfo,
     task: store::TaskClaim,
-    mut lease: PersistedConversationLeaseGuard,
+    registered: crate::delivery::registered_process::RegisteredProcessStart,
     local: Arc<crate::delivery::native_broker::CodexBackgroundStart>,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ControlError> {
     let context = prepare_claim_context(state, &task).await?;
-    let owner = lease.owner().clone();
-    let registered = crate::delivery::registered_process::RegisteredProcessStart::prepare(
-        state,
-        info.registered_start_target(),
-        &info.config,
-        &owner,
-        uuid::Uuid::new_v4().to_string(),
-        &task.record.id,
-    )
-    .await;
-    let mut cleanup = registered.as_ref().ok().map(|start| {
-        crate::delivery::registered_process::CodexDispatchCleanup::new(
-            state.native_delivery.clone(),
-            info.uuid.clone(),
-            task.generation,
-            start.ownership.clone(),
-        )
-    });
-    if registered.is_ok() {
-        lease.retain_on_drop();
-    }
+    let owner = registered
+        .coupled_lease_owner()
+        .expect("coupled registered start")
+        .clone();
+    let mut cleanup = crate::delivery::registered_process::CodexDispatchCleanup::new(
+        state.native_delivery.clone(),
+        info.uuid.clone(),
+        task.generation,
+        registered.ownership.clone(),
+    );
     let spec = NativeSessionSpec {
         target_agent_id: info.uuid.clone(),
         provider: info.provider.clone(),
@@ -849,9 +839,6 @@ pub(super) async fn dispatch_background(
     let mut turn_owned = false;
     let result = {
         let run = async {
-            let registered = registered
-                .as_ref()
-                .map_err(crate::delivery::codex_shared::CodexSharedError::registered_start_error)?;
             state
                 .native_delivery
                 .prepare_codex_background(
@@ -859,8 +846,7 @@ pub(super) async fn dispatch_background(
                     &owner,
                     state,
                     crate::delivery::native_broker::CodexBackgroundPreparation {
-                        deadline: tokio::time::Instant::now()
-                            + bounded_headless_delivery_timeout(None),
+                        deadline,
                         delivery_id: None,
                         local: local.clone(),
                         registered: registered.clone(),
@@ -938,6 +924,39 @@ pub(super) async fn dispatch_background(
                     message: error.to_string(),
                     provider_boundary_crossed: true,
                 })?;
+            if let Err(error) = registered.ownership.record_provider_acceptance() {
+                if let Err(settlement) = state
+                    .interactions
+                    .mark_agent_task_turn_uncertain(&binding)
+                    .await
+                {
+                    if settlement.code == "storage_error" {
+                        let interactions = state.interactions.clone();
+                        // Transfer only the exact metadata repair. Closing the
+                        // provider continues independently of the journal.
+                        tokio::spawn(async move {
+                            let mut delay = Duration::from_millis(250);
+                            loop {
+                                tokio::time::sleep(delay).await;
+                                match interactions.mark_agent_task_turn_uncertain(&binding).await {
+                                    Err(error) if error.code == "storage_error" => {
+                                        delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+                                    }
+                                    _ => return,
+                                }
+                            }
+                        });
+                    }
+                    return Err(crate::delivery::codex_shared::CodexSharedError::uncertain(
+                        format!(
+                            "{error}. Exact task observation could not be settled: {settlement}"
+                        ),
+                    ));
+                }
+                return Err(crate::delivery::codex_shared::CodexSharedError::uncertain(
+                    error.to_string(),
+                ));
+            }
             let (reply, answer) = observe_codex_task(
                 &state.interactions,
                 &client,
@@ -989,9 +1008,7 @@ pub(super) async fn dispatch_background(
             }
         }
     }
-    if let Some(cleanup) = &mut cleanup {
-        cleanup.joined();
-    }
+    cleanup.joined();
     let publication = if turn_owned {
         // Binding and terminal publication own this claim now. Cleanup cannot
         // settle it a second time or reinterpret an observation failure.
@@ -1027,8 +1044,8 @@ pub(super) async fn dispatch_background(
     if let Ok((_, answer)) = &result {
         record_headless_message_response(state, info, &task.record.id, answer).await;
     }
+    registered.ownership.finish_publication();
     drop(registered);
-    lease.release().map_err(ControlError::request_failed)?;
     record_headless_status_observation(app, state, info).await;
     publication?;
     result.map(|_| ()).map_err(|error| {

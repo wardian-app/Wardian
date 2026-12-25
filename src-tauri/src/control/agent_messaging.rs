@@ -1891,34 +1891,102 @@ fn log_opencode_dispatch_diagnostic_for_info(
 }
 
 /// The existing off-agent policy permits explicit work to run headlessly.
-/// Acquire the process guard and persisted conversation lease before the local
-/// lifecycle gate, then claim canonical work at the actual execution boundary.
+/// Join the next pending task to its capacity receipt before acquiring the
+/// conversation. The final claim must still name that same durable task.
 async fn dispatch_background_task(
     app: Option<&AppHandle>,
     state: &AppState,
     info: &DeliveryTargetInfo,
 ) -> Result<(), ControlError> {
-    let has_pending = store::with_db(|conn| Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_message_delivery d JOIN interactions i ON i.id=d.interaction_id WHERE d.recipient=?1 AND d.owner='pending' AND d.operation='followup_task' AND i.status='awaiting_reply' AND NOT EXISTS(SELECT 1 FROM agent_message_host_tasks h WHERE h.interaction_id=i.id))",
-        [&info.uuid], |row| row.get::<_,bool>(0))?)).map_err(control_error)?;
-    if !has_pending || active_conversation_lease_for_delivery(info) {
+    use crate::delivery::registered_process::{
+        capacity::{CapacityStartError, CapacityStartRequest},
+        RegisteredProcessStart,
+    };
+    use crate::state::resource_admission::ResourceWaitError;
+    use wardian_core::resource_admission::AdmissionState;
+
+    let Some(id) = state
+        .interactions
+        .next_dispatchable_task_id(&info.uuid, false)
+        .await
+        .map_err(control_error)?
+    else {
         return Ok(());
-    }
-    let _execution = wardian_core::automation_execution_lock::acquire_headless_execution_guard()
-        .map_err(|error| ControlError::request_failed(error.to_string()))?;
-    let owner = format!("agent_messaging_{}", uuid::Uuid::new_v4().simple());
-    let lease = match acquire_headless_message_lease(info, &owner) {
-        Ok(lease) => lease,
-        Err(HeadlessMessageLeaseError::Busy) => return Ok(()),
-        Err(HeadlessMessageLeaseError::Failed(error)) => {
-            return Err(ControlError::request_failed(error))
+    };
+    let record = state.interactions.interaction(&id).await.ok_or_else(|| {
+        ControlError::coded(
+            "not_found",
+            "Pending background task is no longer available.",
+        )
+    })?;
+    let context =
+        store::with_db(|conn| store::message_context(conn, &record)).map_err(control_error)?;
+    let origin = record
+        .sender_session_id
+        .clone()
+        .map(MessageOrigin::wardian_agent);
+    let admission = super::headless_delivery::direct_start_request(
+        info,
+        &id,
+        origin.as_ref(),
+        context.body.as_bytes(),
+    )
+    .map_err(|error| ControlError::request_failed(error.to_string()))?;
+    let capacity_key = admission.key.clone();
+    let deadline = tokio::time::Instant::now() + bounded_headless_delivery_timeout(None);
+    let start = RegisteredProcessStart::claim_capacity(
+        state,
+        info.registered_start_target(),
+        &info.config,
+        CapacityStartRequest {
+            admission,
+            interaction_id: id.clone(),
+            attempt_id: None,
+            lease: draft_headless_message_lease(info, &id),
+            workspace: info.cwd.clone(),
+            deadline: Some(deadline),
+            interrupted: false,
+        },
+        || false,
+    )
+    .await;
+    let (start, lifecycle) = match start {
+        Ok(start) => start,
+        Err(CapacityStartError::Wait(
+            error @ (ResourceWaitError::Expired
+            | ResourceWaitError::Cancelled
+            | ResourceWaitError::Waiting(_)
+            | ResourceWaitError::Existing(
+                AdmissionState::Rejected | AdmissionState::Cancelled | AdmissionState::Completed,
+            )),
+        )) => {
+            let host = state
+                .resource_admission_host()
+                .await
+                .map_err(|error| ControlError::request_failed(error.to_string()))?;
+            let entry = host
+                .entry(&capacity_key)
+                .map_err(|error| ControlError::request_failed(error.to_string()))?;
+            if let Some(entry) = entry {
+                if crate::delivery::registered_process::capacity::task_admission_closed_before_effect(&entry, &info.uuid, &id)
+                    .map_err(ControlError::request_failed)? {
+                    fail_unsubmitted_background_task(app, state, info, &id).await?;
+                }
+            }
+            return Err(ControlError::coded("resource_admission", error.to_string()));
+        }
+        Err(CapacityStartError::Wait(ResourceWaitError::Existing(_))) => return Ok(()),
+        Err(error) => {
+            return Err(ControlError::coded(
+                "resource_admission",
+                error.into_headless().message().to_owned(),
+            ))
         }
     };
-    let mut lease_guard =
-        wardian_core::conversation_lease::PersistedConversationLeaseGuard::new(&lease);
-    let Some(lifecycle) = state.try_lock_agent_lifecycle(&info.uuid).await else {
-        return Ok(());
-    };
+    let lease_owner = start
+        .coupled_lease_owner()
+        .expect("coupled registered start")
+        .clone();
     let current = delivery_target_info(state, &info.uuid).await?;
     if !same_background_delivery_target(info, &current)
         || !status_uses_headless_delivery(&current.status)
@@ -1945,7 +2013,7 @@ async fn dispatch_background_task(
         Some(
             state
                 .native_delivery
-                .register_queued_codex_delivery(&info.uuid, generation, lease_guard.owner())
+                .register_queued_codex_delivery(&info.uuid, generation, &lease_owner)
                 .map_err(|error| ControlError::request_failed(error.message))?,
         )
     } else {
@@ -1953,7 +2021,7 @@ async fn dispatch_background_task(
     };
     let Some(claim) = state
         .interactions
-        .claim_agent_task_for_route(&info.uuid, generation, false)
+        .claim_exact_background_task(&info.uuid, generation, &id)
         .await
         .map_err(control_error)?
     else {
@@ -1962,8 +2030,16 @@ async fn dispatch_background_task(
     if let Some(codex_start) = codex_start {
         record_headless_status_observation(app, state, &current).await;
         drop(lifecycle);
-        return native::dispatch_background(app, state, &current, claim, lease_guard, codex_start)
-            .await;
+        return native::dispatch_background(
+            app,
+            state,
+            &current,
+            claim,
+            start,
+            codex_start,
+            deadline,
+        )
+        .await;
     }
     let (context, information_claims) = prepare_claim_context_with_information(
         state,
@@ -1986,10 +2062,7 @@ async fn dispatch_background_task(
     };
     record_headless_status_observation(app, state, &current).await;
     drop(lifecycle);
-    // The persisted lease owns the conversation through child exit and cleanup;
-    // no lifecycle/global roster lock is held while the provider runs.
-    lease_guard.retain_on_drop();
-    let result = crate::delivery::headless_process::run_headless_process_prompt_with_authority(
+    let result = crate::delivery::headless_process::run_headless_process_prompt_with_capacity(
         state,
         crate::delivery::HeadlessProcessPromptRequest {
             node: "agent_messaging_task".into(),
@@ -2002,12 +2075,12 @@ async fn dispatch_background_task(
             config_override: Some(current.config.clone()),
             interaction_id: Some(claim.record.id.clone()),
             timeout: bounded_headless_delivery_timeout(None),
-            lease_owner: Some(lease_guard.owner().clone()),
+            lease_owner: Some(lease_owner),
             cancellation_marker: None,
         },
         None,
         None,
-        Some(current.registered_start_target()),
+        start,
     )
     .await;
     let (outcome, information_outcome) = match &result {
@@ -2051,11 +2124,48 @@ async fn dispatch_background_task(
         )
         .await;
     }
-    lease_guard
-        .release()
-        .map_err(ControlError::request_failed)?;
     record_headless_status_observation(app, state, &current).await;
     delivery.and(information)
+}
+
+/// Reconcile the exact queued task once its immutable admission is terminal.
+/// The caller holds neither a reservation nor a conversation lease here.
+async fn fail_unsubmitted_background_task(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    info: &DeliveryTargetInfo,
+    id: &str,
+) -> Result<(), ControlError> {
+    let lifecycle = lock_agent_lifecycle_for_task_dispatch(state, info, Some(id)).await;
+    let current = delivery_target_info(state, &info.uuid).await?;
+    if !same_background_delivery_target(info, &current)
+        || !status_uses_headless_delivery(&current.status)
+    {
+        return Ok(());
+    }
+    let generation = state
+        .interactions
+        .current_provider_input_generation(&info.uuid)
+        .await
+        .unwrap_or(0);
+    let Some(claim) = state
+        .interactions
+        .claim_exact_background_task(&info.uuid, generation, id)
+        .await
+        .map_err(control_error)?
+    else {
+        return Ok(());
+    };
+    let reply = state
+        .interactions
+        .fail_agent_startup(&claim)
+        .await
+        .map_err(control_error)?;
+    drop(lifecycle);
+    if let (Some(app), Some(recipient)) = (app, reply.record.target_session_ids.first()) {
+        spawn_reply_continuation(app, recipient, &reply.record.id);
+    }
+    Ok(())
 }
 
 /// Framing precedes provider I/O. Failure explicitly releases the exact claim

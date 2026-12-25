@@ -626,7 +626,7 @@ impl NativeDeliveryBroker {
     ) {
         let broker = self.clone();
         tokio::spawn(async move {
-            if ownership.wait_for_pause_stop().await {
+            if !matches!(ownership.wait_for_stop().await, Ok(false)) {
                 broker
                     .finish_registered_pause_stop(&agent_id, generation, &owner)
                     .await;
@@ -790,7 +790,7 @@ impl NativeDeliveryBroker {
         let registered_ownership = registered.as_ref().map(|start| start.ownership.clone());
         let pause_stop = async move {
             if let Some(ownership) = registered_ownership {
-                let _ = ownership.wait_for_pause_stop().await;
+                let _ = ownership.wait_for_stop().await;
             } else {
                 std::future::pending::<()>().await;
             }

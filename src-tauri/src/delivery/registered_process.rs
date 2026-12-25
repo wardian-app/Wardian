@@ -1,4 +1,4 @@
-//! Host-side ownership of a standalone provider dispatch.
+//! Host-side ownership of a registered provider dispatch.
 
 use std::{
     collections::HashMap,
@@ -8,18 +8,23 @@ use std::{
 use wardian_core::agent_lifecycle_intent::{
     load_agent_lifecycle_intent, registered_start_revision,
 };
-use wardian_core::automation_execution_lock::{
-    acquire_headless_execution_guard, HeadlessExecutionGuard,
-};
-use wardian_core::conversation_lease::{load_leases_checked, ConversationLeaseOwner};
-use wardian_core::db::registered_dispatch::{
-    DispatchClosure, DispatchStopState, StandaloneDispatch,
-};
+#[cfg(test)]
+use wardian_core::automation_execution_lock::acquire_headless_execution_guard;
+use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
+use wardian_core::conversation_lease::ConversationLeaseOwner;
+#[cfg(test)]
+use wardian_core::conversation_lease::{load_leases_checked, ConversationLease};
+#[cfg(test)]
+use wardian_core::db::registered_dispatch::StandaloneDispatch;
+use wardian_core::db::registered_dispatch::{DispatchClosure, DispatchStopState};
 use wardian_core::models::AgentConfig;
 
 use super::{admission::AgentAdmission, native_broker::NativeDeliveryBroker};
 use crate::manager::HeadlessRunError;
 use crate::state::{ActiveAgent, AppState};
+
+pub(crate) mod capacity;
+use capacity::CoupledOwner;
 
 #[derive(Clone)]
 pub(crate) struct RegisteredProcessStart {
@@ -67,10 +72,50 @@ enum RegisteredLaunch {
 /// Shared by the preparing caller and the exact child supervisor. Losing a
 /// caller cannot free ownership while the child might still hold it.
 pub(crate) struct RegisteredProcessOwnership {
-    dispatch: StandaloneDispatch,
+    dispatch: RegisteredDispatch,
     agent_id: String,
     revision: Option<i64>,
     _workspace: HeadlessExecutionGuard,
+}
+
+enum RegisteredDispatch {
+    #[cfg(test)]
+    Standalone(Box<StandaloneFixture>),
+    Coupled(Box<CoupledOwner>),
+}
+
+#[cfg(test)]
+struct StandaloneFixture {
+    dispatch: StandaloneDispatch,
+    lease: ConversationLease,
+}
+
+impl RegisteredDispatch {
+    fn pause_stop_state(&self) -> Result<DispatchStopState, String> {
+        match self {
+            #[cfg(test)]
+            Self::Standalone(fixture) => fixture.dispatch.pause_stop_state(),
+            Self::Coupled(owner) => owner.stop_state(),
+        }
+    }
+
+    fn begin_effect(&self) -> Result<bool, String> {
+        match self {
+            #[cfg(test)]
+            Self::Standalone(fixture) => fixture
+                .dispatch
+                .begin_effect(&fixture.lease, &chrono::Utc::now().to_rfc3339()),
+            Self::Coupled(owner) => owner.begin_effect(),
+        }
+    }
+
+    fn record_closure(&self, closure: DispatchClosure) -> Result<(), String> {
+        match self {
+            #[cfg(test)]
+            Self::Standalone(fixture) => fixture.dispatch.record_closure(closure),
+            Self::Coupled(owner) => owner.record_closure(closure),
+        }
+    }
 }
 
 impl std::fmt::Debug for RegisteredProcessOwnership {
@@ -89,7 +134,7 @@ impl RegisteredProcessOwnership {
         {
             DispatchStopState::Open => Ok(()),
             DispatchStopState::Requested => Err(HeadlessRunError::cancelled(
-                "Registered process stopped for Pause before provider write",
+                "Registered process stopped before provider write",
             )),
             DispatchStopState::Closed => Err(HeadlessRunError::definite(
                 "Registered process no longer owns provider writes",
@@ -99,12 +144,12 @@ impl RegisteredProcessOwnership {
 
     /// A failed read gives no authority to keep a registered process running.
     /// A completed attempt lets a detached stop observer retire naturally.
-    pub(crate) async fn wait_for_pause_stop(&self) -> bool {
+    pub(crate) async fn wait_for_stop(&self) -> Result<bool, String> {
         loop {
-            match self.dispatch.pause_stop_state() {
-                Ok(DispatchStopState::Closed) => return false,
-                Ok(DispatchStopState::Requested) | Err(_) => return true,
-                Ok(DispatchStopState::Open) => {
+            match self.dispatch.pause_stop_state()? {
+                DispatchStopState::Closed => return Ok(false),
+                DispatchStopState::Requested => return Ok(true),
+                DispatchStopState::Open => {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             }
@@ -116,14 +161,81 @@ impl RegisteredProcessOwnership {
             .record_closure(proof)
             .map_err(HeadlessRunError::uncertain)
     }
+
+    /// Record positive provider evidence independently of process closure.
+    pub(crate) fn record_provider_acceptance(&self) -> Result<(), HeadlessRunError> {
+        match &self.dispatch {
+            #[cfg(test)]
+            RegisteredDispatch::Standalone(_) => Ok(()),
+            RegisteredDispatch::Coupled(owner) => owner
+                .record_acceptance()
+                .map_err(HeadlessRunError::uncertain),
+        }
+    }
+
+    /// Information sent through a retained owner has its own interaction and
+    /// cannot supply acceptance for the original queued message.
+    pub(crate) fn record_acceptance_for_interaction(
+        &self,
+        interaction_id: &str,
+    ) -> Result<(), HeadlessRunError> {
+        match &self.dispatch {
+            RegisteredDispatch::Coupled(owner) if owner.interaction_id() == interaction_id => {
+                self.record_provider_acceptance()
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The exact result has been published and cannot need the retained lease.
+    pub(crate) fn finish_publication(&self) {
+        match &self.dispatch {
+            #[cfg(test)]
+            RegisteredDispatch::Standalone(_) => {}
+            RegisteredDispatch::Coupled(owner) => owner.finish_publication(),
+        }
+    }
+
+    /// A setup or process supervisor may exit after proving physical closure.
+    /// Transfer that exact evidence to a short accounting retry on failure.
+    pub(crate) fn record_closure_and_retry(
+        self: &Arc<Self>,
+        proof: DispatchClosure,
+    ) -> Result<(), HeadlessRunError> {
+        let result = self.record_closure(proof);
+        if result.is_err() && matches!(&self.dispatch, RegisteredDispatch::Coupled(_)) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let owner = self.clone();
+                runtime.spawn(async move {
+                    let mut delay = std::time::Duration::from_millis(250);
+                    for _ in 0..8 {
+                        tokio::time::sleep(delay).await;
+                        if owner.record_closure(proof).is_ok() {
+                            return;
+                        }
+                        delay = delay
+                            .saturating_mul(2)
+                            .min(std::time::Duration::from_secs(5));
+                    }
+                    crate::utils::logging::log_debug(
+                        "[delivery] Registered capacity still awaits closure reconciliation",
+                    );
+                });
+            }
+        }
+        result
+    }
 }
 
+#[cfg(test)]
 impl Drop for RegisteredProcessOwnership {
     fn drop(&mut self) {
-        if let Err(error) = self.dispatch.cancel_prepared() {
-            crate::utils::logging::log_debug(&format!(
-                "[delivery] Registered dispatch ownership remains fenced: {error}"
-            ));
+        if let RegisteredDispatch::Standalone(fixture) = &self.dispatch {
+            if let Err(error) = fixture.dispatch.cancel_prepared() {
+                crate::utils::logging::log_debug(&format!(
+                    "[delivery] Registered dispatch ownership remains fenced: {error}"
+                ));
+            }
         }
     }
 }
@@ -142,6 +254,7 @@ fn require_current_revision(agent_id: &str, expected: Option<i64>) -> Result<(),
 }
 
 impl RegisteredProcessStart {
+    #[cfg(test)]
     pub(crate) async fn prepare(
         state: &AppState,
         target: RegisteredStartTarget,
@@ -177,7 +290,7 @@ impl RegisteredProcessStart {
         let dispatch = StandaloneDispatch::prepare(
             attempt_id,
             interaction_id,
-            lease,
+            &lease,
             crate::commands::agent::host_incarnation(),
             revision,
         )
@@ -192,12 +305,80 @@ impl RegisteredProcessStart {
             launch,
             client_authority: None,
             ownership: Arc::new(RegisteredProcessOwnership {
-                dispatch,
+                dispatch: RegisteredDispatch::Standalone(Box::new(StandaloneFixture {
+                    dispatch,
+                    lease,
+                })),
                 agent_id: prepared.session_id.clone(),
                 revision,
                 _workspace: workspace,
             }),
         })
+    }
+
+    fn from_coupled(
+        state: &AppState,
+        config_identity: Arc<Mutex<AgentConfig>>,
+        prepared: &AgentConfig,
+        revision: Option<i64>,
+        lifecycle: Arc<tokio::sync::Mutex<()>>,
+        workspace: HeadlessExecutionGuard,
+        owner: CoupledOwner,
+    ) -> Result<Self, HeadlessRunError> {
+        let launch = match owner.lease().owner().owner_kind.as_str() {
+            "message_delivery" => RegisteredLaunch::ExplicitDelivery,
+            "automation_run" => RegisteredLaunch::Automation,
+            _ => {
+                return Err(HeadlessRunError::definite(
+                    "Unrecognized registered launch authority",
+                ))
+            }
+        };
+        Ok(Self {
+            agents: state.agents.clone(),
+            lifecycle,
+            broker: state.native_delivery.clone(),
+            config_identity,
+            prepared: prepared.clone(),
+            revision,
+            launch,
+            client_authority: None,
+            ownership: Arc::new(RegisteredProcessOwnership {
+                dispatch: RegisteredDispatch::Coupled(Box::new(owner)),
+                agent_id: prepared.session_id.clone(),
+                revision,
+                _workspace: workspace,
+            }),
+        })
+    }
+
+    pub(crate) fn coupled_attempt_id(&self) -> Option<&str> {
+        match &self.ownership.dispatch {
+            #[cfg(test)]
+            RegisteredDispatch::Standalone(_) => None,
+            RegisteredDispatch::Coupled(owner) => Some(owner.attempt_id()),
+        }
+    }
+
+    pub(crate) fn coupled_lease_owner(&self) -> Option<&ConversationLeaseOwner> {
+        match &self.ownership.dispatch {
+            #[cfg(test)]
+            RegisteredDispatch::Standalone(_) => None,
+            RegisteredDispatch::Coupled(owner) => Some(owner.lease().owner()),
+        }
+    }
+
+    pub(crate) fn coupled_matches(
+        &self,
+        interaction_id: &str,
+        config: &AgentConfig,
+        lease: &ConversationLeaseOwner,
+    ) -> bool {
+        matches!(&self.ownership.dispatch, RegisteredDispatch::Coupled(owner)
+            if owner.interaction_id() == interaction_id
+                && owner.lease().owner() == lease
+                && serde_json::to_value(&self.prepared).ok().zip(serde_json::to_value(config).ok())
+                    .is_some_and(|(prepared, current)| prepared == current))
     }
 
     pub(crate) fn with_client_authority(
@@ -296,7 +477,7 @@ impl RegisteredSpawnGuard<'_> {
             .start
             .ownership
             .dispatch
-            .begin_effect(&chrono::Utc::now().to_rfc3339())
+            .begin_effect()
             .map_err(HeadlessRunError::uncertain)?
         {
             Ok(())

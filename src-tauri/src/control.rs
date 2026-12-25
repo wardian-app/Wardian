@@ -1650,16 +1650,10 @@ enum HeadlessMessageDelivery {
     Rejected(Box<DeliveryTargetInfo>, &'static str),
 }
 
-#[derive(Debug)]
-enum HeadlessMessageLeaseError {
-    Busy,
-    Failed(String),
-}
-
-fn acquire_headless_message_lease(
+fn draft_headless_message_lease(
     info: &DeliveryTargetInfo,
     interaction_id: &str,
-) -> Result<wardian_core::conversation_lease::ConversationLease, HeadlessMessageLeaseError> {
+) -> wardian_core::conversation_lease::ConversationLease {
     let now = chrono::Utc::now();
     let now_rfc3339 = now.to_rfc3339();
     let resume_session = info
@@ -1669,7 +1663,7 @@ fn acquire_headless_message_lease(
         .filter(|session| !session.is_empty())
         .unwrap_or_default()
         .to_string();
-    let lease = wardian_core::conversation_lease::ConversationLease {
+    wardian_core::conversation_lease::ConversationLease {
         agent_id: info.uuid.clone(),
         provider: info.provider.clone(),
         resume_session: resume_session.clone(),
@@ -1685,16 +1679,17 @@ fn acquire_headless_message_lease(
         started_at: now_rfc3339.clone(),
         heartbeat_at: now_rfc3339.clone(),
         expires_at: (now + chrono::Duration::minutes(20)).to_rfc3339(),
-    };
-    match wardian_core::conversation_lease::try_acquire_lease(lease.clone(), &now_rfc3339) {
-        Ok(wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Acquired) => {
-            Ok(lease)
-        }
-        Ok(wardian_core::conversation_lease::ConversationLeaseAcquireOutcome::Conflict(_)) => {
-            Err(HeadlessMessageLeaseError::Busy)
-        }
-        Err(error) => Err(HeadlessMessageLeaseError::Failed(error)),
     }
+}
+
+#[cfg(test)]
+fn acquire_headless_message_lease(
+    info: &DeliveryTargetInfo,
+    interaction_id: &str,
+) -> Result<wardian_core::conversation_lease::ConversationLease, String> {
+    let lease = draft_headless_message_lease(info, interaction_id);
+    wardian_core::conversation_lease::acquire_lease(lease.clone(), &lease.started_at)?;
+    Ok(lease)
 }
 
 fn headless_message_failure_detail(
@@ -4394,10 +4389,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ordinary_prompt_entry_starts_headless_execution_for_offline_agent() {
+        use crate::state::resource_admission::{ResourceTicket, StartIdentity};
+        use wardian_core::resource_admission::{
+            admission_db_path, AdmissionState, AdmissionStore, ResourcePolicy,
+        };
+
         if !node_available() {
             return;
         }
-        let _home = TestWardianHome::new_async().await;
+        let home = TestWardianHome::new_async().await;
         let _scenario = ScopedEnvVar::set("WARDIAN_MOCK_SCENARIO", "headless");
         let workspace = tempfile::tempdir().expect("workspace");
         let state = AppState::new();
@@ -4411,19 +4411,83 @@ pub(crate) mod tests {
             *agent.current_status.lock().expect("status") = "Off".to_string();
         }
 
-        let detail = deliver_prompt_to_agent(
+        let host = state.resource_admission_host().await.unwrap();
+        let mut operator = AdmissionStore::open(&admission_db_path(home.path())).unwrap();
+        operator
+            .set_policy(&ResourcePolicy {
+                max_active: 1,
+                ..ResourcePolicy::default()
+            })
+            .unwrap();
+        let blocker = StartIdentity::Direct {
+            interaction_id: "blocker",
+            target_id: "other",
+        }
+        .request(None, workspace.path(), "mock", b"synthetic")
+        .unwrap();
+        let mut occupied =
+            ResourceTicket::enroll(host.clone(), &blocker, workspace.path().to_owned(), None)
+                .unwrap();
+        occupied.reserve(|| false).await.unwrap();
+
+        let prompt = deliver_prompt_to_agent(
             None,
             &state,
             "CoderOne",
             "run offline",
             MessageInputMode::Message,
-        )
-        .await
-        .expect("offline prompt delivery");
+        );
+        tokio::pin!(prompt);
+        let pending = async {
+            loop {
+                let snapshot = operator
+                    .snapshot(chrono::Utc::now().timestamp_millis())
+                    .unwrap();
+                if snapshot.entries.iter().any(|entry| {
+                    entry.request.key != blocker.key && entry.state == AdmissionState::Pending
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            outcome = &mut prompt => panic!("provider delivery advanced without capacity: {outcome:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), pending) => result.unwrap(),
+        }
+        assert!(wardian_core::conversation_lease::load_leases_checked()
+            .unwrap()
+            .is_empty());
+        occupied.cancel_unsubmitted().unwrap();
+        let detail = prompt.await.expect("offline prompt delivery");
 
         assert_eq!(detail.runtime_state, "headless_process");
         assert_eq!(detail.delivery_state, "provider_applied");
         assert_eq!(detail.queue_policy, QueuePolicy::QueueIfBusy);
+        let interaction_id = detail.message_id.as_deref().expect("durable interaction");
+        let admission = headless_delivery::direct_start_request(
+            &delivery_target_info(&state, "agent-1").await.unwrap(),
+            interaction_id,
+            None,
+            b"run offline",
+        )
+        .unwrap();
+        let entry = state
+            .resource_admission_host()
+            .await
+            .unwrap()
+            .entry(&admission.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.state,
+            wardian_core::resource_admission::AdmissionState::Completed
+        );
+        assert_eq!(
+            entry.closure,
+            Some(wardian_core::resource_admission::CapacityClosure::ProcessClosed)
+        );
+        assert!(entry.dispatch_attempt_id.is_some());
     }
 
     #[tokio::test]

@@ -765,6 +765,13 @@ pub fn run() {
 
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
+                // Reconcile proved resource closure before taking the lease
+                // snapshot used for roster restoration.
+                if let Err(error) = state.resource_admission_host().await {
+                    crate::utils::logging::log_debug(&format!(
+                        "[delivery] Provider-start admission unavailable: {error}"
+                    ));
+                }
                 let wardian_home = manager::get_wardian_home();
                 let saved_roster_was_absent = commands::agent_roster::saved_roster_absent(
                     wardian_home.as_deref(),

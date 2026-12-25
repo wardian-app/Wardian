@@ -1114,31 +1114,38 @@ mod tests {
         let later = "2026-06-01T00:11:00Z";
         let first = lease("target", "saved-conversation");
         acquire_lease(first.clone(), now).unwrap();
-        let prepared = StandaloneDispatch::prepare(
-            "pre-spawn".into(),
-            "request",
-            first.clone(),
-            [1; 16],
-            None,
-        )
+        let prepared =
+            StandaloneDispatch::prepare("pre-spawn".into(), "request", &first, [1; 16], None)
+                .unwrap();
+        // Rows written before host incarnations were introduced can still
+        // release their exact acquisition when startup proves the fence.
+        crate::db::get_db_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE registered_dispatch_attempts SET owner_incarnation = NULL WHERE id = ?1",
+                ["pre-spawn"],
+            )?)
+        })
         .unwrap();
         recover_standalone_dispatches().unwrap();
-        assert!(prepared.begin_effect(now).is_err());
+        assert!(crate::db::get_db_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT released FROM registered_dispatch_attempts WHERE id = ?1",
+                ["pre-spawn"],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap());
+        assert!(prepared.begin_effect(&first, now).is_err());
 
         let mut second = first.clone();
         second.acquisition_id = "second-acquisition".into();
         acquire_lease(second.clone(), now).unwrap();
-        let admitted = StandaloneDispatch::prepare(
-            "at-spawn".into(),
-            "request",
-            second.clone(),
-            [1; 16],
-            None,
-        )
-        .unwrap();
-        assert!(admitted.begin_effect(now).unwrap());
+        let admitted =
+            StandaloneDispatch::prepare("at-spawn".into(), "request", &second, [1; 16], None)
+                .unwrap();
+        assert!(admitted.begin_effect(&second, now).unwrap());
         assert!(
-            admitted.begin_effect(now).is_err(),
+            admitted.begin_effect(&second, now).is_err(),
             "the same attempt cannot start twice"
         );
         assert!(release_lease_owner_persisted(&second.owner()).is_err());
@@ -1165,10 +1172,10 @@ mod tests {
         stale.owner_id = "stale-revision-owner".into();
         stale.acquisition_id = "stale-revision-acquisition".into();
         acquire_lease(stale.clone(), now).unwrap();
-        let stale = StandaloneDispatch::prepare(
+        let stale_dispatch = StandaloneDispatch::prepare(
             "stale-revision".into(),
             "stale-request",
-            stale,
+            &stale,
             [1; 16],
             None,
         )
@@ -1184,8 +1191,11 @@ mod tests {
             AgentLifecycleIntent::Active,
         )
         .unwrap();
-        assert!(!stale.begin_effect(now).unwrap());
-        assert_eq!(stale.pause_stop_state().unwrap(), DispatchStopState::Closed);
+        assert!(!stale_dispatch.begin_effect(&stale, now).unwrap());
+        assert_eq!(
+            stale_dispatch.pause_stop_state().unwrap(),
+            DispatchStopState::Closed
+        );
         recover_standalone_dispatches().unwrap();
         assert!(load_leases_checked().unwrap().is_empty());
 
@@ -1196,7 +1206,7 @@ mod tests {
         let pending = StandaloneDispatch::prepare(
             "pending-pause".into(),
             "pending-request",
-            pending,
+            &pending,
             [1; 16],
             Some(active.revision),
         )

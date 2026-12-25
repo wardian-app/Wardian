@@ -110,11 +110,23 @@ enrolment. Owner rotation spans projects, and project rotation orders requests
 within an owner. If a required workspace measurement is unavailable, the host
 refuses that start and leaves healthy candidates eligible.
 
-A submitted record binds its reservation ordinal to the canonical dispatch
-attempt. Retain capacity for unknown ownership until exact closure is recorded.
-Expiry, cancellation requests, and generic delivery failures provide no closure
-proof. Closure releases the capacity once. The estimate remains in the provider
-budget window, and terminal keys remain available for duplicate detection.
+A registered invocation has an exact dispatch attempt before capacity can claim
+its conversation. Direct messages use the interaction and recipient. Queued
+tasks must still be the same pending task when the host claims their delivery.
+After acquiring the conversation, the host commits the reservation ordinal
+against that dispatch attempt. The provider effect has its own conditional
+journal transition under the capacity cancellation gate.
+
+The exact headless child or native owner keeps the submitted capacity and lease
+through verified process closure and publication of any retained conversation
+identity. Pause and owner cancellation address that attempt. Restart can finish
+accounting for recorded exact closure. It can also fence a prepared start when
+the journals and exact lease establish its pre-effect state. A start that never
+received a reservation can reattach under a new attempt. Expiry, cancellation
+requests, and generic delivery failures provide
+no closure proof. Closure releases the capacity once. The estimate remains in
+the provider budget window, and terminal keys remain available for duplicate
+detection.
 
 An automation run keys each provider start to the node, its durable enclosing
 loop iteration, and the prompt phase. Resuming the same visit keeps its
