@@ -542,6 +542,7 @@ impl BackgroundDelivery {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::acquire_headless_message_lease;
     use super::*;
 
     #[tokio::test]

@@ -52,24 +52,6 @@ enum ProcessAdmission {
     Fixture(Option<RegisteredStartTarget>),
 }
 
-#[cfg(test)]
-pub(crate) async fn run_headless_process_prompt_with_authority(
-    state: &crate::state::AppState,
-    request: HeadlessProcessPromptRequest,
-    client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
-    after_spawn: Option<&(dyn Fn() + Sync)>,
-    registered_identity: Option<RegisteredStartTarget>,
-) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
-    run_headless_process_prompt(
-        state,
-        request,
-        client_send_authority,
-        after_spawn,
-        ProcessAdmission::Fixture(registered_identity),
-    )
-    .await
-}
-
 pub(crate) async fn run_temporary_headless_process_prompt(
     state: &crate::state::AppState,
     request: HeadlessProcessPromptRequest,
@@ -367,9 +349,26 @@ pub(crate) fn sanitize_headless_error(error: &str, prompt: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use wardian_core::control::{DeliveryTransportKind, InteractionBodyRef};
+
+    pub(crate) async fn run_headless_process_prompt_with_authority(
+        state: &crate::state::AppState,
+        request: HeadlessProcessPromptRequest,
+        client_send_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+        after_spawn: Option<&(dyn Fn() + Sync)>,
+        registered_identity: Option<RegisteredStartTarget>,
+    ) -> Result<HeadlessProcessPromptResult, crate::manager::HeadlessRunError> {
+        super::run_headless_process_prompt(
+            state,
+            request,
+            client_send_authority,
+            after_spawn,
+            ProcessAdmission::Fixture(registered_identity),
+        )
+        .await
+    }
 
     async fn run_headless_process_prompt(
         state: &crate::state::AppState,

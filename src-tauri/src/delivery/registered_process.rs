@@ -8,12 +8,10 @@ use std::{
 use wardian_core::agent_lifecycle_intent::{
     load_agent_lifecycle_intent, registered_start_revision,
 };
-#[cfg(test)]
-use wardian_core::automation_execution_lock::acquire_headless_execution_guard;
 use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
-use wardian_core::conversation_lease::ConversationLeaseOwner;
 #[cfg(test)]
-use wardian_core::conversation_lease::{load_leases_checked, ConversationLease};
+use wardian_core::conversation_lease::ConversationLease;
+use wardian_core::conversation_lease::ConversationLeaseOwner;
 #[cfg(test)]
 use wardian_core::db::registered_dispatch::StandaloneDispatch;
 use wardian_core::db::registered_dispatch::{DispatchClosure, DispatchStopState};
@@ -254,68 +252,6 @@ fn require_current_revision(agent_id: &str, expected: Option<i64>) -> Result<(),
 }
 
 impl RegisteredProcessStart {
-    #[cfg(test)]
-    pub(crate) async fn prepare(
-        state: &AppState,
-        target: RegisteredStartTarget,
-        prepared: &AgentConfig,
-        owner: &ConversationLeaseOwner,
-        attempt_id: String,
-        interaction_id: &str,
-    ) -> Result<Self, HeadlessRunError> {
-        let revision = target.revision.map_err(HeadlessRunError::definite)?;
-        require_current_revision(&prepared.session_id, revision)?;
-        let workspace = acquire_headless_execution_guard().map_err(HeadlessRunError::definite)?;
-        let lease = load_leases_checked()
-            .map_err(HeadlessRunError::definite)?
-            .into_iter()
-            .find(|lease| {
-                lease.owner() == *owner
-                    && lease.agent_id == prepared.session_id
-                    && lease.provider == prepared.provider
-                    && (lease.resume_session.is_empty()
-                        || prepared.resume_session.as_deref().map(str::trim)
-                            == Some(lease.resume_session.as_str()))
-            })
-            .ok_or_else(|| HeadlessRunError::definite("Exact registered lease is unavailable"))?;
-        let launch = match lease.owner_kind.as_str() {
-            "message_delivery" => RegisteredLaunch::ExplicitDelivery,
-            "automation_run" => RegisteredLaunch::Automation,
-            _ => {
-                return Err(HeadlessRunError::definite(
-                    "Unrecognized registered launch authority",
-                ))
-            }
-        };
-        let dispatch = StandaloneDispatch::prepare(
-            attempt_id,
-            interaction_id,
-            &lease,
-            crate::commands::agent::host_incarnation(),
-            revision,
-        )
-        .map_err(HeadlessRunError::uncertain)?;
-        Ok(Self {
-            agents: state.agents.clone(),
-            lifecycle: state.agent_lifecycle_lock_for(&prepared.session_id).await,
-            broker: state.native_delivery.clone(),
-            config_identity: target.config,
-            prepared: prepared.clone(),
-            revision,
-            launch,
-            client_authority: None,
-            ownership: Arc::new(RegisteredProcessOwnership {
-                dispatch: RegisteredDispatch::Standalone(Box::new(StandaloneFixture {
-                    dispatch,
-                    lease,
-                })),
-                agent_id: prepared.session_id.clone(),
-                revision,
-                _workspace: workspace,
-            }),
-        })
-    }
-
     fn from_coupled(
         state: &AppState,
         config_identity: Arc<Mutex<AgentConfig>>,
@@ -539,6 +475,79 @@ impl Drop for CodexDispatchCleanup {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use wardian_core::automation_execution_lock::acquire_headless_execution_guard;
+    use wardian_core::conversation_lease::load_leases_checked;
+
+    impl RegisteredProcessStart {
+        pub(crate) async fn prepare(
+            state: &AppState,
+            target: RegisteredStartTarget,
+            prepared: &AgentConfig,
+            owner: &ConversationLeaseOwner,
+            attempt_id: String,
+            interaction_id: &str,
+        ) -> Result<Self, HeadlessRunError> {
+            let revision = target.revision.map_err(HeadlessRunError::definite)?;
+            require_current_revision(&prepared.session_id, revision)?;
+            let workspace =
+                acquire_headless_execution_guard().map_err(HeadlessRunError::definite)?;
+            let lease = load_leases_checked()
+                .map_err(HeadlessRunError::definite)?
+                .into_iter()
+                .find(|lease| {
+                    lease.owner() == *owner
+                        && lease.agent_id == prepared.session_id
+                        && lease.provider == prepared.provider
+                        && (lease.resume_session.is_empty()
+                            || prepared.resume_session.as_deref().map(str::trim)
+                                == Some(lease.resume_session.as_str()))
+                })
+                .ok_or_else(|| {
+                    HeadlessRunError::definite("Exact registered lease is unavailable")
+                })?;
+            let launch = match lease.owner_kind.as_str() {
+                "message_delivery" => RegisteredLaunch::ExplicitDelivery,
+                "automation_run" => RegisteredLaunch::Automation,
+                _ => {
+                    return Err(HeadlessRunError::definite(
+                        "Unrecognized registered launch authority",
+                    ))
+                }
+            };
+            let dispatch = StandaloneDispatch::prepare(
+                attempt_id,
+                interaction_id,
+                &lease,
+                crate::commands::agent::host_incarnation(),
+                revision,
+            )
+            .map_err(HeadlessRunError::uncertain)?;
+            Ok(Self {
+                agents: state.agents.clone(),
+                lifecycle: state.agent_lifecycle_lock_for(&prepared.session_id).await,
+                broker: state.native_delivery.clone(),
+                config_identity: target.config,
+                prepared: prepared.clone(),
+                revision,
+                launch,
+                client_authority: None,
+                ownership: Arc::new(RegisteredProcessOwnership {
+                    dispatch: RegisteredDispatch::Standalone(Box::new(StandaloneFixture {
+                        dispatch,
+                        lease,
+                    })),
+                    agent_id: prepared.session_id.clone(),
+                    revision,
+                    _workspace: workspace,
+                }),
+            })
         }
     }
 }

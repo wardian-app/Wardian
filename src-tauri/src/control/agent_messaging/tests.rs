@@ -1,5 +1,7 @@
 //! Messaging authorization, ownership, correlation, and queue progression tests.
-use super::super::test_support::{next_pending_task_id, TestWardianHome};
+use super::super::test_support::{
+    acquire_headless_message_lease, next_pending_task_id, TestWardianHome,
+};
 use super::*;
 use crate::control::tests::install_test_terminal_runtime;
 use std::sync::{

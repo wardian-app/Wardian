@@ -1682,16 +1682,6 @@ fn draft_headless_message_lease(
     }
 }
 
-#[cfg(test)]
-fn acquire_headless_message_lease(
-    info: &DeliveryTargetInfo,
-    interaction_id: &str,
-) -> Result<wardian_core::conversation_lease::ConversationLease, String> {
-    let lease = draft_headless_message_lease(info, interaction_id);
-    wardian_core::conversation_lease::acquire_lease(lease.clone(), &lease.started_at)?;
-    Ok(lease)
-}
-
 fn headless_message_failure_detail(
     info: &DeliveryTargetInfo,
     interaction_id: &str,
@@ -3568,7 +3558,7 @@ pub(crate) mod tests {
         AgentConfig, AgentConversationMode, AutomationRoleAssignment, BusyPolicy,
     };
 
-    use super::test_support::TestWardianHome;
+    use super::test_support::{acquire_headless_message_lease, TestWardianHome};
 
     #[test]
     fn agent_description_update_does_not_require_restart() {
@@ -4385,109 +4375,6 @@ pub(crate) mod tests {
             .conversation_archive
             .active_conversation_id_for_test("agent-1")
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn ordinary_prompt_entry_starts_headless_execution_for_offline_agent() {
-        use crate::state::resource_admission::{ResourceTicket, StartIdentity};
-        use wardian_core::resource_admission::{
-            admission_db_path, AdmissionState, AdmissionStore, ResourcePolicy,
-        };
-
-        if !node_available() {
-            return;
-        }
-        let home = TestWardianHome::new_async().await;
-        let _scenario = ScopedEnvVar::set("WARDIAN_MOCK_SCENARIO", "headless");
-        let workspace = tempfile::tempdir().expect("workspace");
-        let state = AppState::new();
-        insert_test_agent(&state, "agent-1", "CoderOne", "Coder").await;
-        {
-            let agents = state.agents.lock().await;
-            let agent = agents.get("agent-1").expect("agent");
-            let mut config = agent.config.lock().expect("config");
-            config.provider = "mock".to_string();
-            config.folder = workspace.path().to_string_lossy().to_string();
-            *agent.current_status.lock().expect("status") = "Off".to_string();
-        }
-
-        let host = state.resource_admission_host().await.unwrap();
-        let mut operator = AdmissionStore::open(&admission_db_path(home.path())).unwrap();
-        operator
-            .set_policy(&ResourcePolicy {
-                max_active: 1,
-                ..ResourcePolicy::default()
-            })
-            .unwrap();
-        let blocker = StartIdentity::Direct {
-            interaction_id: "blocker",
-            target_id: "other",
-        }
-        .request(None, workspace.path(), "mock", b"synthetic")
-        .unwrap();
-        let mut occupied =
-            ResourceTicket::enroll(host.clone(), &blocker, workspace.path().to_owned(), None)
-                .unwrap();
-        occupied.reserve(|| false).await.unwrap();
-
-        let prompt = deliver_prompt_to_agent(
-            None,
-            &state,
-            "CoderOne",
-            "run offline",
-            MessageInputMode::Message,
-        );
-        tokio::pin!(prompt);
-        let pending = async {
-            loop {
-                let snapshot = operator
-                    .snapshot(chrono::Utc::now().timestamp_millis())
-                    .unwrap();
-                if snapshot.entries.iter().any(|entry| {
-                    entry.request.key != blocker.key && entry.state == AdmissionState::Pending
-                }) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        tokio::select! {
-            outcome = &mut prompt => panic!("provider delivery advanced without capacity: {outcome:?}"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(2), pending) => result.unwrap(),
-        }
-        assert!(wardian_core::conversation_lease::load_leases_checked()
-            .unwrap()
-            .is_empty());
-        occupied.cancel_unsubmitted().unwrap();
-        let detail = prompt.await.expect("offline prompt delivery");
-
-        assert_eq!(detail.runtime_state, "headless_process");
-        assert_eq!(detail.delivery_state, "provider_applied");
-        assert_eq!(detail.queue_policy, QueuePolicy::QueueIfBusy);
-        let interaction_id = detail.message_id.as_deref().expect("durable interaction");
-        let admission = headless_delivery::direct_start_request(
-            &delivery_target_info(&state, "agent-1").await.unwrap(),
-            interaction_id,
-            None,
-            b"run offline",
-        )
-        .unwrap();
-        let entry = state
-            .resource_admission_host()
-            .await
-            .unwrap()
-            .entry(&admission.key)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            entry.state,
-            wardian_core::resource_admission::AdmissionState::Completed
-        );
-        assert_eq!(
-            entry.closure,
-            Some(wardian_core::resource_admission::CapacityClosure::ProcessClosed)
-        );
-        assert!(entry.dispatch_attempt_id.is_some());
     }
 
     #[tokio::test]

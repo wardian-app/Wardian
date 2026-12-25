@@ -142,11 +142,6 @@ impl MockExecutor {
         self.calls.lock().unwrap().clone()
     }
 
-    #[cfg(test)]
-    pub(super) fn task_visits(&self) -> Vec<(String, Option<u32>, bool)> {
-        self.task_visits.lock().unwrap().clone()
-    }
-
     fn record(&self, c: String) {
         self.calls.lock().unwrap().push(c);
     }
@@ -236,6 +231,12 @@ impl StepExecutor for MockExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl MockExecutor {
+        pub(in crate::engine) fn task_visits(&self) -> Vec<(String, Option<u32>, bool)> {
+            self.task_visits.lock().unwrap().clone()
+        }
+    }
 
     #[tokio::test]
     async fn mock_returns_scripted_task_output_and_records_calls() {
