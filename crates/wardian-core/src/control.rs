@@ -114,6 +114,11 @@ pub enum ControlRequest {
     AgentSpawnAbandon {
         request: crate::agent_spawn::recovery::abandon::Request,
     },
+    /// Cancel one exact Codex attempt whose provider owner is still starting.
+    AgentSpawnCancel {
+        operation_id: String,
+        expected_attempt: String,
+    },
     AgentUpdate {
         target: String,
         class: Option<String>,
@@ -1632,6 +1637,13 @@ mod tests {
                     timeout_ms: 15_000,
                 },
                 "agent_spawn_operation_wait",
+            ),
+            (
+                ControlRequest::AgentSpawnCancel {
+                    operation_id: "135f2570-fb38-4b35-9af9-dd9e576e8cc1".into(),
+                    expected_attempt: "attempt".into(),
+                },
+                "agent_spawn_cancel",
             ),
         ] {
             assert!(serde_json::to_string(&request).unwrap().contains(command));

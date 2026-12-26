@@ -3,6 +3,7 @@ use super::stderr_capture::CodexStderrCapture;
 use super::*;
 use crate::delivery::native_broker::NativeSessionSpec;
 use crate::providers::ProviderFactory;
+use crate::spawn_operations::startup::{StartupAttempt, StartupProcess};
 use futures_util::FutureExt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -57,6 +58,7 @@ pub(super) struct OwnerStartTimings {
     socket_wait_resources: Value,
     socket_wait_job: Value,
     socket_wait_backfill: Value,
+    socket_wait_policy: &'static str,
     proxy_connect: std::time::Duration,
     initialize: std::time::Duration,
     launch_model: std::time::Duration,
@@ -243,7 +245,7 @@ impl OwnerStartTimings {
 habitat_ms={} codex_home_ms={} compact_home_ms={} codex_projection_ms={} messaging_ms={} \
             socket_recovery_ms={} launch_config_ms={} child_spawn_ms={} \
             stderr_diagnostic={} socket_wait_ms={} \
-            socket_wait_diagnostic={} socket_wait_resources={} proxy_connect_ms={} initialize_ms={} launch_model_ms={} reviewer_checkpoint_ms={} socket_wait_job={} socket_wait_backfill_advances={} socket_wait_backfill={}",
+            socket_wait_diagnostic={} socket_wait_resources={} proxy_connect_ms={} initialize_ms={} launch_model_ms={} reviewer_checkpoint_ms={} socket_wait_job={} socket_wait_backfill_advances={} socket_wait_backfill={} socket_wait_policy={}",
             self.total.as_millis(),
             self.quiescent.as_millis(),
             self.home_preparation.as_millis(),
@@ -266,6 +268,7 @@ habitat_ms={} codex_home_ms={} compact_home_ms={} codex_projection_ms={} messagi
             self.socket_wait_job,
             self.socket_wait_backfill["advances"].as_u64().unwrap_or_default(),
             self.socket_wait_backfill,
+            self.socket_wait_policy,
         ));
     }
 }
@@ -494,6 +497,7 @@ pub struct CodexSharedOwner {
     settings_operation: Mutex<()>,
     _memory: Option<wardian_core::memory::MemoryCapabilityLease>,
     verified_thread: StdMutex<Option<String>>,
+    startup: std::sync::OnceLock<Arc<StartupAttempt>>,
     registered_ownership:
         Mutex<Option<Arc<crate::delivery::registered_process::RegisteredProcessOwnership>>>,
     #[cfg(windows)]
@@ -579,13 +583,13 @@ impl CodexSharedOwner {
         spec: &NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
-        queued_deadline: Option<tokio::time::Instant>,
+        wait: StartupWait,
         cancelled: impl std::future::Future<Output = ()>,
         registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<Arc<Self>, CodexSharedError> {
         let interruption = std::sync::OnceLock::new();
         let cancelled = async {
-            if let Some(deadline) = queued_deadline {
+            if let Some(deadline) = wait.queued_deadline() {
                 let code = tokio::select! {
                     biased;
                     _ = cancelled => "cancelled_before_submit",
@@ -600,7 +604,7 @@ impl CodexSharedOwner {
             spec,
             codex_launch_context,
             recovery_heartbeat,
-            queued_deadline,
+            wait,
             cancelled,
             registered,
         )
@@ -617,7 +621,7 @@ impl CodexSharedOwner {
         spec: &NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<&crate::commands::agent::LifecycleLeaseHeartbeat>,
-        queued_deadline: Option<tokio::time::Instant>,
+        wait: StartupWait,
         cancelled: impl Future<Output = ()>,
         registered: Option<crate::delivery::registered_process::RegisteredProcessStart>,
     ) -> Result<Arc<Self>, CodexSharedError> {
@@ -900,16 +904,18 @@ impl CodexSharedOwner {
         let start = async {
             // A private socket must appear while our daemon is alive. No controller
             // RPC is retried, and a proxy handshake failure is final.
-            // A queued operation owns its original deadline. Checkpoint reads
-            // can describe this wait, but cannot shorten or extend it.
+            // A queued operation owns its original deadline, and a first
+            // registration has none. Checkpoint reads can describe those
+            // waits, but cannot shorten or extend them.
             let socket_deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+            timings.socket_wait_policy = wait.label();
             let resources = startup_resources::StartupResourceObserver::start(&child);
             #[cfg(windows)]
             let (socket_wait, backfill) = startup_backfill::BackfillProbe::new(backfill_home)
                 .wait_for_socket(
                     &socket,
                     socket_deadline,
-                    queued_deadline,
+                    wait,
                     async { let _ = (&mut cancelled).await; },
                     || observe_child_liveness(&mut child),
                 )
@@ -918,7 +924,7 @@ impl CodexSharedOwner {
             let socket_wait = observe_socket_wait(
                 &socket,
                 socket_deadline,
-                queued_deadline,
+                wait,
                 async { let _ = (&mut cancelled).await; },
                 || observe_child_liveness(&mut child),
                 |_| false,
@@ -931,7 +937,7 @@ impl CodexSharedOwner {
                 timings.socket_wait_job = json!(job.startup_accounting());
                 timings.socket_wait_backfill = backfill;
             }
-            if queued_deadline.is_some() && socket_wait.outcome == SocketWaitOutcome::TimedOut {
+            if wait.queued_deadline().is_some() && socket_wait.outcome == SocketWaitOutcome::TimedOut {
                 return Err(CodexSharedError::startup_interrupted("deadline_expired"));
             }
             socket_wait.outcome.into_result()?;
@@ -1078,6 +1084,7 @@ impl CodexSharedOwner {
                 settings_operation: Mutex::new(()),
                 _memory: memory,
                 verified_thread: StdMutex::new(verified_thread),
+                startup: std::sync::OnceLock::new(),
                 registered_ownership: Mutex::new(registered.map(|registered| registered.ownership)),
                 #[cfg(windows)]
                 job: Mutex::new(Some(job)),
@@ -1089,7 +1096,7 @@ impl CodexSharedOwner {
                 #[cfg(windows)]
                 join_starting_job(&job, &mut child).await;
                 #[cfg(unix)]
-                if registered.is_some() {
+                if registered.is_some() || wait == StartupWait::FirstRegistration {
                     while let Err(error) = crate::utils::process::join_owned_process_group(
                         &mut child,
                         child_pid,
@@ -1231,11 +1238,22 @@ impl CodexSharedOwner {
         result
     }
 
+    /// Report this owner's exact exit to its cancellable launch attempt.
+    pub(crate) fn retain_startup(&self, startup: Arc<StartupAttempt>) {
+        let _ = self.startup.set(startup);
+    }
+
     /// Return only after process termination; registry removal must follow this result.
     pub async fn shutdown(&self) -> Result<(), CodexSharedError> {
         self.client.close().await;
         let mut owned = self.child.lock().await;
         let mut registered = self.registered_ownership.lock().await;
+        // Decide once whether this stop proves the whole tree exited. A later
+        // cancellation cannot turn a best-effort group kill into evidence.
+        let startup = self.startup.get();
+        let joins_tree = cfg!(windows)
+            || registered.is_some()
+            || startup.is_some_and(|startup| startup.is_cancelled());
         if let Some(child) = owned.as_mut() {
             #[cfg(windows)]
             {
@@ -1248,7 +1266,7 @@ impl CodexSharedOwner {
             }
             #[cfg(unix)]
             {
-                if registered.is_some() {
+                if joins_tree {
                     crate::utils::process::join_owned_process_group(
                         child,
                         self.process_group_id,
@@ -1279,6 +1297,9 @@ impl CodexSharedOwner {
             #[cfg(windows)]
             self.job.lock().await.take();
             owned.take();
+            if let Some(startup) = startup.filter(|_| joins_tree) {
+                startup.joined(StartupProcess::Owner);
+            }
         }
         drop(owned);
         if let Some(ownership) = registered.as_ref() {
@@ -1300,6 +1321,36 @@ impl CodexSharedOwner {
     }
 }
 
+/// The rule that ends one owner's wait for its private socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartupWait {
+    /// Resume and restore: the ordinary limit plus the bounded index grace.
+    Interactive,
+    /// A queued send: only the deadline it was admitted with.
+    Queued(tokio::time::Instant),
+    /// A new agent indexes the whole shared history before Codex listens. No
+    /// elapsed time or quiet period proves that this stalled, so only child
+    /// exit, cancellation, shutdown or a lost lease ends the wait.
+    FirstRegistration,
+}
+
+impl StartupWait {
+    fn queued_deadline(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Queued(deadline) => Some(deadline),
+            Self::Interactive | Self::FirstRegistration => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Queued(_) => "queued",
+            Self::FirstRegistration => "first_registration",
+        }
+    }
+}
+
 /// Keep a failed restore armed for an explicit retry or the guard's token-safe
 /// Drop fallback. Call only after policy validation or joined reader cleanup.
 fn restore_launch_overlay(
@@ -1317,7 +1368,7 @@ fn restore_launch_overlay(
 pub(super) async fn observe_socket_wait<C, F>(
     socket: &std::path::Path,
     deadline: tokio::time::Instant,
-    queued_deadline: Option<tokio::time::Instant>,
+    wait: StartupWait,
     cancelled: C,
     mut child_liveness: F,
     observe_backfill: impl FnMut(tokio::time::Instant) -> bool,
@@ -1331,7 +1382,7 @@ where
     let mut outcome = tokio::select! {
         biased;
         _ = &mut cancelled => SocketWaitOutcome::Cancelled,
-        outcome = wait_for_socket(|| socket_presence(socket), deadline, queued_deadline, &mut child_liveness, observe_backfill) => outcome,
+        outcome = wait_for_socket(|| socket_presence(socket), deadline, wait, &mut child_liveness, observe_backfill) => outcome,
     };
     // A cancellation or exit can arrive during a synchronous socket lookup.
     let child_liveness = child_liveness();
@@ -1356,40 +1407,46 @@ where
 async fn wait_for_socket(
     mut lookup: impl FnMut() -> SocketPresence,
     deadline: tokio::time::Instant,
-    queued_deadline: Option<tokio::time::Instant>,
+    wait: StartupWait,
     mut child_liveness: impl FnMut() -> ChildLiveness,
     mut observe_backfill: impl FnMut(tokio::time::Instant) -> bool,
 ) -> SocketWaitOutcome {
-    let hard_deadline = queued_deadline.unwrap_or(deadline + MAX_BACKFILL_EXTENSION);
+    let hard_deadline = match wait {
+        StartupWait::Interactive => Some(deadline + MAX_BACKFILL_EXTENSION),
+        StartupWait::Queued(queued) => Some(queued),
+        StartupWait::FirstRegistration => None,
+    };
+    let expired = |at| hard_deadline.is_some_and(|limit| at >= limit);
     loop {
         if let Some(failure) = child_liveness().failure() {
             return failure;
         }
-        if tokio::time::Instant::now() >= hard_deadline {
+        if expired(tokio::time::Instant::now()) {
             return SocketWaitOutcome::TimedOut;
         }
         let present = lookup() == SocketPresence::Present;
         let observed_at = tokio::time::Instant::now();
-        if observed_at >= hard_deadline {
+        if expired(observed_at) {
             return SocketWaitOutcome::TimedOut;
         }
-        if present && (queued_deadline.is_some() || observed_at < deadline) {
+        if present && (wait != StartupWait::Interactive || observed_at < deadline) {
             return SocketWaitOutcome::Ready;
         }
         let progressing = observe_backfill(observed_at);
         let now = tokio::time::Instant::now();
-        if now >= hard_deadline || (queued_deadline.is_none() && now >= deadline && !progressing) {
+        if expired(now) || (wait == StartupWait::Interactive && now >= deadline && !progressing) {
             return SocketWaitOutcome::TimedOut;
         }
         if present {
             return SocketWaitOutcome::Ready;
         }
-        let next_deadline = if queued_deadline.is_none() && now < deadline {
-            deadline
+        let next_deadline = if wait == StartupWait::Interactive && now < deadline {
+            Some(deadline)
         } else {
             hard_deadline
         };
-        tokio::time::sleep_until((now + Duration::from_millis(50)).min(next_deadline)).await;
+        let next_check = now + Duration::from_millis(50);
+        tokio::time::sleep_until(next_deadline.map_or(next_check, |at| next_check.min(at))).await;
     }
 }
 
@@ -1408,7 +1465,7 @@ async fn socket_lookup_cannot_admit_readiness_after_hard_deadline() {
             SocketPresence::Present
         },
         hard_deadline - MAX_BACKFILL_EXTENSION,
-        None,
+        StartupWait::Interactive,
         || ChildLiveness::Alive,
         |_| true,
     )

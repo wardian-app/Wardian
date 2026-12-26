@@ -8,6 +8,7 @@ use std::collections::HashSet;
 mod legacy_names;
 pub mod recovery;
 mod removal;
+pub mod startup;
 pub(crate) use legacy_names::delete_removed_agent_claims;
 pub use legacy_names::{
     abort_legacy_rename, begin_legacy_name_effects, complete_legacy_name, finalize_legacy_name,
@@ -116,6 +117,9 @@ pub struct AgentSpawnOperation {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Set once the current attempt accepted `spawn-cancel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_cancellation: Option<startup::StartupCancellation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +197,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     legacy_names::migrate(conn)?;
     recovery::migrate(conn)?;
+    startup::migrate(conn)?;
     Ok(())
 }
 
@@ -890,7 +895,8 @@ fn load_operation_with_conn(
     conn: &Connection,
     operation_id: &str,
 ) -> rusqlite::Result<Option<AgentSpawnOperation>> {
-    conn.query_row(
+    let operation = conn
+        .query_row(
         "SELECT operation_id, planned_agent_id, session_name, provider, class,
                 state, created_at, updated_at, error_code, error_message, attempt_id, provider_session_id
          FROM agent_spawn_operations WHERE operation_id = ?1",
@@ -909,10 +915,18 @@ fn load_operation_with_conn(
                 error_message: row.get(9)?,
                 attempt_id: row.get(10)?,
                 provider_session_id: row.get(11)?,
+                startup_cancellation: None,
             })
         },
     )
-    .optional()
+    .optional()?;
+    let Some(mut operation) = operation else {
+        return Ok(None);
+    };
+    if let Some(attempt_id) = operation.attempt_id.as_deref() {
+        operation.startup_cancellation = startup::cancellation(conn, operation_id, attempt_id)?;
+    }
+    Ok(Some(operation))
 }
 
 fn canonical_uuid(value: &str, label: &str) -> Result<String, String> {

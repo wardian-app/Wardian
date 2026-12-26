@@ -1,4 +1,5 @@
 use super::*;
+use crate::spawn_operations::startup::StartupAttempt;
 
 pub(crate) struct NewAgentIdentityPlan {
     pub(crate) wardian_session_id: String,
@@ -194,7 +195,7 @@ pub(crate) async fn launch_prepared_agent_spawn(
     state: &AppState,
     app: &AppHandle,
     legacy_name_claim_owner: Option<String>,
-    durable_operation: Option<(String, String)>,
+    startup: Option<std::sync::Arc<StartupAttempt>>,
     recovery: Option<RecoveryBootstrap>,
 ) -> Result<super::codex_onboarding::RegisteredAgentSpawn, String> {
     if let Some(owner_id) = legacy_name_claim_owner.as_deref() {
@@ -204,7 +205,7 @@ pub(crate) async fn launch_prepared_agent_spawn(
         )?;
     }
     let inherited_lease =
-        bootstrap_prepared_agent_spawn(&mut prepared, durable_operation.as_ref(), recovery).await?;
+        bootstrap_prepared_agent_spawn(&mut prepared, startup.as_deref(), recovery).await?;
     let session_name = prepared.config.session_name.clone();
     register_new_agent(
         prepared.config,
@@ -217,6 +218,7 @@ pub(crate) async fn launch_prepared_agent_spawn(
             name_claim_owner_id: legacy_name_claim_owner.as_deref(),
             placement: configured_new_agent_order_placement(),
             emit_roster_update: true,
+            startup,
         },
         prepared.codex_launch_context,
         inherited_lease,
@@ -228,7 +230,7 @@ pub(crate) async fn launch_prepared_agent_spawn(
 /// to provisional registration. The recovery branch cannot run Codex exec.
 pub(crate) async fn bootstrap_prepared_agent_spawn(
     prepared: &mut PreparedAgentSpawn,
-    durable_operation: Option<&(String, String)>,
+    startup: Option<&StartupAttempt>,
     recovery: Option<RecoveryBootstrap>,
 ) -> Result<Option<RecoveryRegistrationLease>, String> {
     use wardian_core::conversation_lease::CodexRecoveryLeaseScope;
@@ -276,8 +278,7 @@ pub(crate) async fn bootstrap_prepared_agent_spawn(
                 Some(&prepared.config.agent_class),
                 Some(&prepared.config),
                 context,
-                durable_operation
-                    .map(|(operation_id, attempt_id)| (operation_id.as_str(), attempt_id.as_str())),
+                startup.map(|attempt| (attempt.operation_id.as_str(), attempt.attempt_id.as_str())),
                 recovery
                     .as_ref()
                     .map(|recovery| recovery.heartbeat.as_ref()),
@@ -292,7 +293,12 @@ pub(crate) async fn bootstrap_prepared_agent_spawn(
             .await
         }
         .map_err(|error| format!("Failed to initialize the provider session: {error}"))?;
-        if let Some((operation_id, attempt_id)) = durable_operation {
+        if let Some(StartupAttempt {
+            operation_id,
+            attempt_id,
+            ..
+        }) = startup
+        {
             if !wardian_core::agent_spawn::record_provider_session_id(
                 operation_id,
                 attempt_id,

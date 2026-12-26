@@ -574,6 +574,17 @@ impl PendingRuntime {
         self.registration.take()
     }
 
+    /// Report this runtime's exact exit to its cancellable launch attempt.
+    pub(super) fn retain_startup(
+        &mut self,
+        startup: std::sync::Arc<crate::spawn_operations::startup::StartupAttempt>,
+    ) {
+        self.registration = self
+            .registration
+            .take()
+            .map(|registration| registration.with_startup(startup));
+    }
+
     pub(super) fn retain_recovery_owner(
         &mut self,
         broker: std::sync::Arc<crate::delivery::native_broker::NativeDeliveryBroker>,

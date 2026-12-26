@@ -1,7 +1,7 @@
 //! A cold, private Codex state index can gate the listener before any RPC.
 
 use super::{
-    observe_socket_wait, ChildLiveness, SocketWaitDiagnostic, SocketWaitOutcome,
+    observe_socket_wait, ChildLiveness, SocketWaitDiagnostic, SocketWaitOutcome, StartupWait,
     MAX_BACKFILL_EXTENSION,
 };
 use crate::utils::codex_home::acquire_preparation;
@@ -181,7 +181,7 @@ impl BackfillProbe {
         mut self,
         socket: &Path,
         deadline: Instant,
-        queued_deadline: Option<Instant>,
+        wait: StartupWait,
         cancelled: impl Future<Output = ()>,
         mut child_liveness: impl FnMut() -> ChildLiveness,
     ) -> (SocketWaitDiagnostic, serde_json::Value) {
@@ -189,7 +189,7 @@ impl BackfillProbe {
         let mut diagnostic = observe_socket_wait(
             socket,
             deadline,
-            queued_deadline,
+            wait,
             &mut cancelled,
             &mut child_liveness,
             |now| self.poll(now),
@@ -200,7 +200,7 @@ impl BackfillProbe {
         if let Some(pending) = &self.pending {
             pending.abort();
         }
-        if queued_deadline.is_some() {
+        if wait != StartupWait::Interactive {
             // The read owns its preparation fence until it exits. Neither its
             // completion nor a recent checkpoint is required for the proxy.
             return (diagnostic, self.diagnostic());
@@ -470,7 +470,7 @@ mod tests {
                     .wait_for_socket(
                         &socket,
                         deadline,
-                        None,
+                        StartupWait::Interactive,
                         async {
                             let _ = cancelled.await;
                         },
@@ -571,7 +571,11 @@ mod tests {
             let startup = probe.wait_for_socket(
                 &socket,
                 deadline,
-                queued.then_some(now + Duration::from_secs(300)),
+                if queued {
+                    StartupWait::Queued(now + Duration::from_secs(300))
+                } else {
+                    StartupWait::Interactive
+                },
                 async {
                     let _ = cancelled.await;
                 },
@@ -650,7 +654,7 @@ mod tests {
                 let startup = probe.wait_for_socket(
                     &socket,
                     Instant::now(),
-                    None,
+                    StartupWait::Interactive,
                     std::future::pending(),
                     || ChildLiveness::Alive,
                 );
@@ -814,7 +818,7 @@ mod tests {
                 observe_socket_wait(
                     &socket,
                     deadline,
-                    None,
+                    StartupWait::Interactive,
                     std::future::pending(),
                     || ChildLiveness::Alive,
                     |now| {

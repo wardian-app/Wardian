@@ -602,6 +602,31 @@ ends first, the error includes the operation key and a `spawn-status` command.
 60 seconds. Both include `operation.attempt_id` once an attempt exists.
 `--async` returns the operation receipt immediately.
 
+The first start of a new Codex agent indexes your whole Codex history and can
+take several minutes when that history is large. The operation stays `launching`
+during that time, and Wardian does not stop it for being slow. To stop it
+yourself, cancel the exact attempt shown by `spawn-status`:
+
+```bash
+wardian agent spawn-cancel <operation-id> --expected-attempt <attempt-id>
+```
+
+Once accepted, that attempt can no longer become an agent, even if the command
+is interrupted. `operation.startup_cancellation` in the reply and in
+`spawn-status` shows how far the stop has got:
+
+| Value | Meaning |
+| --- | --- |
+| `requested` | Accepted. Processes may still be running, so check again. On macOS and Linux this is final if the terminal had already started. |
+| `no_start` | The attempt ended before it reached its first process. |
+| `processes_joined` | Every process the attempt reached was seen to exit. |
+
+The command returns `spawn_already_published` if the agent already exists. Pause
+the agent instead. It returns `spawn_attempt_changed` for a different attempt,
+`spawn_not_starting` when nothing is launching, and `spawn_cancel_unsupported`
+for providers other than Codex. A cancelled operation ends as `outcome_unknown`
+and keeps its name reserved, like any other unconfirmed launch.
+
 Reuse `--operation-id <uuid>` with the same provider, class, name, workspace,
 model, and reasoning effort when retrying an uncertain submission. The key is
 bound to that typed request; changing the request with the same key is an

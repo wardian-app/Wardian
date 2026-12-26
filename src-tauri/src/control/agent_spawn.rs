@@ -186,6 +186,18 @@ pub(super) async fn dispatch(
             ok_json(&receipt)
         }
 
+        ControlRequest::AgentSpawnCancel {
+            operation_id,
+            expected_attempt,
+        } => {
+            let operation =
+                crate::spawn_operations::cancel_starting(operation_id, expected_attempt).await?;
+            ok_json(&AgentSpawnAdmissionResponse {
+                schema: wardian_core::control::CONTROL_SCHEMA,
+                operation,
+            })
+        }
+
         _ => unreachable!("spawn dispatch receives only spawn requests"),
     }
 }

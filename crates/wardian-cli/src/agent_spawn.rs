@@ -35,6 +35,15 @@ pub(super) fn dispatch(command: &AgentCommand, args: &AgentArgs) -> Result<Strin
             serde_json::to_string_pretty(&receipt)
                 .map_err(|error| CliError::generic(error.to_string()))
         }
+        AgentCommand::SpawnCancel {
+            operation_id,
+            expected_attempt,
+        } => {
+            let response =
+                live::agent_spawn_cancel(operation_id, expected_attempt).map_err(control_error)?;
+            serde_json::to_string_pretty(&response)
+                .map_err(|error| CliError::generic(error.to_string()))
+        }
         _ => unreachable!("spawn dispatch receives only spawn commands"),
     }
 }

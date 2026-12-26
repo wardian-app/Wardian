@@ -440,13 +440,13 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
             provider,
             force_refresh,
         } => ok_json(&crate::providers::models::model_catalog(&provider, force_refresh).await),
-
         request @ (ControlRequest::AgentSpawn { .. }
         | ControlRequest::AgentSpawnAsync { .. }
         | ControlRequest::AgentSpawnOperationGet { .. }
         | ControlRequest::AgentSpawnOperationWait { .. }
         | ControlRequest::AgentSpawnRecover { .. }
-        | ControlRequest::AgentSpawnAbandon { .. }) => agent_spawn::dispatch(request, app).await,
+        | ControlRequest::AgentSpawnAbandon { .. }
+        | ControlRequest::AgentSpawnCancel { .. }) => agent_spawn::dispatch(request, app).await,
 
         ControlRequest::AgentUpdate {
             target,

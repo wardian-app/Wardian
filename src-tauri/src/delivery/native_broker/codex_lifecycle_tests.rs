@@ -332,6 +332,48 @@ async fn agent_disposal_cancels_detached_creation_before_slot_registration() {
 }
 
 #[tokio::test]
+async fn cancelling_a_first_registration_stops_it_on_both_sides_of_slot_creation() {
+    use wardian_core::agent_spawn::startup::StartupCancellation;
+    let _home = crate::control::test_support::TestWardianHome::new_async().await;
+    for after_slot in [false, true] {
+        let broker = Arc::new(NativeDeliveryBroker::new());
+        let barrier = pause_creation(&broker, 7);
+        if after_slot {
+            let hooks = &broker.codex_creation_test;
+            hooks.before_gate.lock().unwrap().clear();
+            let mut slots = hooks.after_starting_slot.lock().unwrap();
+            slots.insert(7, barrier.clone());
+        }
+        let startup = StartupAttempt::register("operation", "attempt");
+        let creating = {
+            let (broker, startup) = (broker.clone(), startup.clone());
+            tokio::spawn(async move {
+                broker
+                    .create_shared_codex_with_context(
+                        spec(7),
+                        None,
+                        None,
+                        ColdOwnerAdmission::FirstRegistration(startup),
+                    )
+                    .await
+            })
+        };
+        barrier.reached.notified().await;
+        assert_eq!(broker.sessions.lock().await.len(), usize::from(after_slot));
+        startup.cancel();
+        barrier.release.notify_one();
+        assert!(creating.await.unwrap().is_err());
+        assert!(broker.sessions.lock().await.is_empty());
+        let attempts = &broker.codex_creation_test.start_attempts;
+        assert_eq!(attempts.load(Ordering::Acquire), 0);
+        // The empty slot is not evidence. The launch must end first.
+        assert_eq!(startup.evidence(), None);
+        startup.close();
+        assert_eq!(startup.evidence(), Some(StartupCancellation::NoStart));
+    }
+}
+
+#[tokio::test]
 async fn exact_generation_disposal_preserves_newer_detached_creation() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let broker = Arc::new(NativeDeliveryBroker::new());

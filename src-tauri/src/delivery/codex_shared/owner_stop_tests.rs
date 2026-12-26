@@ -156,6 +156,7 @@ pub(crate) async fn stop_fixture(
         verified_thread: StdMutex::new(
             (case != WriterCase::DaemonHosted).then(|| thread_id.to_owned()),
         ),
+        startup: std::sync::OnceLock::new(),
         registered_ownership: Mutex::new(None),
         job: Mutex::new(Some(job)),
     });
