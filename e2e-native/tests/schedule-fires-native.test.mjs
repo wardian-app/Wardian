@@ -279,6 +279,23 @@ test("the automation scheduler tick loop fires a scheduled run", { timeout: 1800
 
   prepareIsolatedHome(harness);
   seedBlueprint(harness.isolatedHome);
+  const schedulesPath = path.join(harness.isolatedHome, "library", "schedules.json");
+  const beforeStartup = Date.now() - 60_000;
+  fs.writeFileSync(schedulesPath, JSON.stringify({
+    schema: 1,
+    schedules: [{
+      id: "scheduler-startup-marker",
+      blueprint_id: "sched-fires",
+      name: "Scheduler startup marker",
+      schedule: {
+        schedule_type: "one_time",
+        run_at: new Date(beforeStartup).toISOString(),
+        active: true,
+      },
+      next_run_epoch_ms: beforeStartup,
+      is_paused: false,
+    }],
+  }));
 
   const prevScript = process.env.WARDIAN_MOCK_SCRIPT;
   const prevScenario = process.env.WARDIAN_MOCK_SCENARIO;
@@ -305,22 +322,46 @@ test("the automation scheduler tick loop fires a scheduled run", { timeout: 1800
   }
 
   await waitForAppShell(session.driver, 20000);
+  // A missed marker proves the scheduler has finished startup reconciliation.
+  await waitForSchedules(session.driver, (schedules) =>
+    schedules.some(({ id, last_run_status }) =>
+      id === "scheduler-startup-marker" && last_run_status === "missed"),
+  );
 
+  const dueAt = Date.now() + 5000;
   const created = await invokeTauri(session.driver, "schedule_create", {
     blueprintId: "sched-fires",
     name: "Native Scheduled Fire",
-    schedule: { schedule_type: "interval", interval_minutes: 60, active: true },
+    schedule: { schedule_type: "one_time", run_at: new Date(dueAt).toISOString(), active: true },
     provider: "mock",
     workspace: harness.isolatedHome,
     input: { symbol: "SPY" },
+    assignments: {
+      analyst: { target_type: "temporary_provider", provider: "mock", workspace: harness.isolatedHome },
+    },
   });
-  assert.ok(created.id, "schedule_create should return a schedule with an id");
-
-  await invokeTauri(session.driver, "schedule_run_now", { id: created.id });
+  assert.equal(created.next_run_epoch_ms, dueAt);
 
   const state = await waitForCompletedRun(harness.isolatedHome, "sched-fires");
-  assert.equal(state.status, "completed");
   assert.equal(state.registry?.trigger?.output?.symbol, "SPY");
+  assert.equal(state.nodes?.analyze, "completed");
+  assert.deepEqual(automationRunDirectories(harness.isolatedHome, "sched-fires"), [state.run_id]);
+
+  const invocationPath = path.join(
+    harness.isolatedHome, "logs", "automations", "sched-fires", state.run_id, "invocation.json",
+  );
+  const invocation = JSON.parse(fs.readFileSync(invocationPath, "utf8"));
+  assert.equal(invocation.schedule_id, created.id);
+  const run = await invokeTauri(session.driver, "automation_read_run", {
+    blueprintId: "sched-fires",
+    runId: state.run_id,
+  });
+  assert.equal(run.workers.length, 1);
+  const [worker] = run.workers;
+  assert.equal(worker.run_id, state.run_id);
+  assert.equal(worker.node_id, "analyze");
+  assert.equal(worker.provider, "mock");
+  assert.equal(worker.outcome, "completed");
 });
 
 function restore(key, value) {
