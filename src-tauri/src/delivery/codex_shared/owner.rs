@@ -1248,6 +1248,12 @@ impl CodexSharedOwner {
         self.client.close().await;
         let mut owned = self.child.lock().await;
         let mut registered = self.registered_ownership.lock().await;
+        // Decide once whether this stop proves the whole tree exited. A later
+        // cancellation cannot turn a best-effort group kill into evidence.
+        let startup = self.startup.get();
+        let joins_tree = cfg!(windows)
+            || registered.is_some()
+            || startup.is_some_and(|startup| startup.is_cancelled());
         if let Some(child) = owned.as_mut() {
             #[cfg(windows)]
             {
@@ -1260,12 +1266,7 @@ impl CodexSharedOwner {
             }
             #[cfg(unix)]
             {
-                if registered.is_some()
-                    || self
-                        .startup
-                        .get()
-                        .is_some_and(|startup| startup.is_cancelled())
-                {
+                if joins_tree {
                     crate::utils::process::join_owned_process_group(
                         child,
                         self.process_group_id,
@@ -1296,11 +1297,8 @@ impl CodexSharedOwner {
             #[cfg(windows)]
             self.job.lock().await.take();
             owned.take();
-            if let Some(startup) = self.startup.get() {
-                // Outside Windows, only a cancelled attempt joins the group.
-                if cfg!(windows) || startup.is_cancelled() {
-                    startup.joined(StartupProcess::Owner);
-                }
+            if let Some(startup) = startup.filter(|_| joins_tree) {
+                startup.joined(StartupProcess::Owner);
             }
         }
         drop(owned);

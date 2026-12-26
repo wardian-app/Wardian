@@ -88,6 +88,15 @@ async fn publication_that_wins_is_reported_and_left_running() {
     assert!(!startup.is_cancelled());
 }
 
+#[tokio::test]
+async fn a_refused_publication_is_cancelled_before_its_cleanup_starts() {
+    let (launch, startup) = Launch::new().await;
+    agent_spawn::startup::request_cancellation(&launch.operation, &launch.attempt).unwrap();
+    assert!(!startup.is_cancelled());
+    assert!(startup.claim_publication().await.is_err());
+    assert!(startup.is_cancelled());
+}
+
 #[tokio::test(start_paused = true)]
 async fn closure_is_reported_only_after_every_process_is_joined() {
     let (launch, startup) = Launch::new().await;

@@ -219,7 +219,9 @@ Object records their exit. The operation reports `processes_joined` only when th
 launch has ended and every recorded tree was joined, or `no_start` when none was
 recorded. A missing broker slot, a dropped future or a closed observer is not
 evidence, and the decision then stays `requested`. An app exit in that state
-leaves it `requested` permanently.
+leaves it `requested` permanently. Platforms without Job Objects join the
+app-server's process group, but cannot prove that the terminal's tree exited. An
+attempt that reached its terminal therefore stays `requested` there.
 
 A cancelled operation still ends in `outcome_unknown` and keeps its name claim.
 Cancellation does not authorize replay or release.

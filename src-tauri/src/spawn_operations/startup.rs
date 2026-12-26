@@ -159,7 +159,11 @@ impl StartupAttempt {
         .map_err(|error| error.to_string())??
         {
             true => Ok(()),
-            false => Err(CANCELLED.into()),
+            false => {
+                // Cleanup can start before the cancelling caller signals.
+                self.cancel();
+                Err(CANCELLED.into())
+            }
         }
     }
 }

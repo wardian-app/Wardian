@@ -617,7 +617,7 @@ is interrupted. `operation.startup_cancellation` in the reply and in
 
 | Value | Meaning |
 | --- | --- |
-| `requested` | Accepted. Processes may still be running, so check again. |
+| `requested` | Accepted. Processes may still be running, so check again. On macOS and Linux this is final if the terminal had already started. |
 | `no_start` | The attempt ended before it reached its first process. |
 | `processes_joined` | Every process the attempt reached was seen to exit. |
 

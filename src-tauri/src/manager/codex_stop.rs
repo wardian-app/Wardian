@@ -565,9 +565,9 @@ fn start(entry: &Arc<Entry>, allow_captured: bool) {
             // before ActiveAgent Drop and release of the retained stop fence.
             drop(runtime.take());
             if let Some(startup) = &worker.startup {
-                // Windows proves the whole tree through its Job Object. Elsewhere
-                // the joined child is the terminal's session leader.
-                if !cfg!(windows) || worker.tree_exited.load(std::sync::atomic::Ordering::Acquire) {
+                // Only a Job Object proves that the whole terminal tree exited.
+                // Elsewhere this observes the direct child, so nothing is claimed.
+                if worker.tree_exited.load(std::sync::atomic::Ordering::Acquire) {
                     startup.joined(StartupProcess::Terminal);
                 }
             }
