@@ -277,8 +277,28 @@ second one. Each variant supplies its own event identity:
 The poll case is the neat one: its idempotency key *is* its change-detection
 mechanism, so "fire on change" and "never run twice" are one property.
 
+**Amended for #2082: receipts, not run directories, decide a retry.** Reusing
+the event identity as the run id made a failed launch look like an accepted
+delivery, so a retry after a repair got `202` and started nothing. The event
+identity now names a receipt in `<wardian-home>/logs/listener-deliveries/`, and
+each attempt gets its own run id. One request holds the receipt's lock at a time.
+
+| Receipt phase | Written | A retry with the same identity |
+| --- | --- | --- |
+| `preparing` | before the run is prepared | starts a new attempt; the driver never got the old one |
+| `dispatching` | before the driver is given the run | gets `409`; the effect cannot be ruled out |
+| `accepted` | after the driver was given the run | gets `202` |
+
+The receipt is read before the rate ceiling and overlap policy. The attempt also
+takes the headless execution lock before the handoff, so a worktree deletion
+fails it while a retry is still safe. A failed attempt keeps its run directory.
+
+Runs from before receipts are read once from their event log. A lone
+`run_failed` at sequence 0 is a launch failure and can be retried. Any event the
+driver writes means the delivery was accepted. Everything else gets `409`.
+
 **The webhook response contract follows from this.** The handler replies `202
-Accepted` once the run is durably claimed and prepared, *before* it executes.
+Accepted` once the run is durably prepared and handed to the driver, *before* it finishes.
 Replying after completion would hold the sender open for the length of an agent
 run and guarantee a timeout-and-retry; replying before the claim would ack an
 event that might never become a run. A retry that lands on an already-claimed
@@ -295,6 +315,10 @@ failure â€” an unresolvable blueprint, an unclaimable run, a preparation error â
 gets `500`, because it is Wardian'''s fault and is worth retrying. This forces
 the code to keep a policy skip and a launch failure as distinct outcomes rather
 than one `Skipped` variant, which is what made the original mapping wrong.
+A delivery that another request is still deciding gets `503`.
+
+The webhook server keeps running while a listener is auto-disabled by the rate
+ceiling, so an accepted delivery still gets `202` and a new one gets `429`.
 
 ### Fingerprinting (web poll)
 

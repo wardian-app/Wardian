@@ -284,6 +284,9 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use wardian_core::listeners::{WebhookAuth, DEFAULT_WEBHOOK_MAX_BODY_BYTES};
+
     #[test]
     fn only_a_confirmed_handoff_is_accepted() {
         for (outcome, expected, expected_durable) in [
@@ -314,8 +317,6 @@ mod tests {
             assert_eq!(body["durable"], expected_durable);
         }
     }
-    use super::*;
-    use wardian_core::listeners::{WebhookAuth, DEFAULT_WEBHOOK_MAX_BODY_BYTES};
 
     #[tokio::test]
     async fn authenticated_duplicate_still_gets_accepted_after_rate_disable() {

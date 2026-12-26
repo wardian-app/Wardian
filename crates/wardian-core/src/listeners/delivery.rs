@@ -35,6 +35,8 @@ pub struct EventClaim {
 }
 
 impl EventClaim {
+    /// Claim one event, or return `None` while another request holds it.
+    /// `InvalidData` means a receipt exists but cannot be read as one.
     pub fn try_open(runs: &Path, event_id: &str) -> io::Result<Option<Self>> {
         let path = receipt_path(runs, event_id)?;
         if let Some(parent) = path.parent() {
@@ -140,7 +142,7 @@ fn read_receipt(path: &Path) -> io::Result<Option<DeliveryReceipt>> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(io::Error::other),
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }

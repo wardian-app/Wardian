@@ -151,7 +151,8 @@ If it matters that an event is never missed, use a poll.
 ## Webhook Setup
 
 The webhook server binds to loopback and starts automatically when at least one
-webhook listener is enabled. There is no separate switch to flip.
+webhook listener is enabled. There is no separate switch to flip. It keeps
+answering for a listener that the rate ceiling auto-disabled.
 
 Creating a webhook listener prints a **secret shown exactly once**. Configure
 the sender with it. Wardian stores it outside the inspectable listener config
@@ -163,26 +164,27 @@ and cannot show it again; generate a new one to rotate.
 - **Token** — the sender presents the secret in `X-Wardian-Token` or as
   `Authorization: Bearer <secret>`.
 
-Wardian answers **`202 Accepted`** after it has recorded the run and handed
-it to the workflow driver. A retry with the same delivery ID returns the prior
-acceptance before rate and overlap checks, even if the rate ceiling later
-auto-disabled the listener. If setup failed before handoff, the
-same delivery can start a new attempt after the problem is fixed. Each failed
-attempt remains in run history.
+Wardian answers **`202 Accepted`** after it has recorded the run and started it.
+A retry with the same delivery ID gets the same answer and never starts a second
+run, even if the rate ceiling has since auto-disabled the listener.
+
+If a run could not start, for example because the automation is invalid, Wardian
+answers `500`. Fix the problem and send the same delivery again to start a new
+attempt. Each failed attempt stays in run history.
 
 Other outcomes are reported honestly rather than all being called accepted:
 
 | Status | Meaning | Should the sender retry? |
 | --- | --- | --- |
-| `202` | a run was recorded and handed to the driver for this delivery | no |
+| `202` | a run was recorded and started for this delivery | no |
 | `200` | received, then dropped or superseded by the overlap policy | no |
 | `429` | the rate ceiling tripped and the listener auto-disabled | not until you re-enable it |
 | `401` / `413` | the credential did not verify, or the body was too large | not without fixing it |
-| `500` | setup failed before handoff | yes, with the same delivery ID |
+| `500` | the run could not start | yes, with the same delivery ID |
 | `503` | another request is deciding this delivery | yes, with the same delivery ID |
-| `409` | a prior handoff may have occurred and its outcome is unknown | inspect the run before sending a new event |
+| `409` | an earlier attempt may have started, and Wardian cannot tell | no; check run history before sending it as a new delivery |
 
-The `durable` field on delivery outcomes indicates confirmed acceptance.
+In the response, `durable` is `true` only for `202`.
 
 To receive deliveries from outside this machine, expose the loopback port with a
 tunnel you control (`cloudflared`, `ngrok`, `tailscale funnel`). Point the
