@@ -1076,13 +1076,8 @@ fn render_automation_schedule(command: AutomationScheduleCommand) -> Result<Stri
             schedule.next_run_epoch_ms = Some(current_epoch_ms());
         }),
         C::Remove { id } => {
-            let removed = mutate_schedules(|all| {
-                let before = all.len();
-                all.retain(|schedule| schedule.id != id);
-                let removed = before - all.len();
-                Ok((removed, removed != 0))
-            })
-            .map_err(|error| CliError::generic(error.to_string()))?;
+            let removed = wardian_core::schedule::remove_schedule(&id)
+                .map_err(|error| CliError::generic(error.to_string()))?;
             render_json(serde_json::json!({
                 "schema": 1,
                 "ok": true,

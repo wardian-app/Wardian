@@ -1,10 +1,11 @@
 //! Pure scheduling math + persistence for automation schedule invokers. No Tauri, no app state.
 
+use crate::durability::Durable;
 use crate::models::{AutomationAssignments, ScheduleDefinition};
 use chrono::{Datelike, TimeZone};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
@@ -424,6 +425,16 @@ struct ScheduleFile {
     schema: u8,
     #[serde(default)]
     schedules: Vec<AutomationSchedule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<FireRequest>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    latest: HashMap<String, ScheduledRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledRun {
+    pub run_id: String,
+    pub blueprint_id: String,
 }
 
 fn default_schema() -> u8 {
@@ -465,6 +476,70 @@ pub fn load_schedules() -> Vec<AutomationSchedule> {
 pub fn mutate_schedules<T>(
     mutate: impl FnOnce(&mut Vec<AutomationSchedule>) -> std::io::Result<(T, bool)>,
 ) -> std::io::Result<T> {
+    mutate_schedule_file(|file| {
+        let existing = file
+            .schedules
+            .iter()
+            .map(|schedule| schedule.id.clone())
+            .collect::<HashSet<_>>();
+        let (result, changed) = mutate(&mut file.schedules)?;
+        if changed {
+            let enabled = file
+                .schedules
+                .iter()
+                .filter(|schedule| schedule.schedule.active && !schedule.is_paused)
+                .map(|schedule| schedule.id.clone())
+                .collect::<HashSet<_>>();
+            // An explicit operator edit can veto a launch that has not been handed off.
+            // Entries already removed by automatic advancement are not operator removals.
+            let mut cancelled_latest = HashSet::new();
+            file.pending.retain(|request| {
+                let keep = !existing.contains(&request.schedule_id)
+                    || enabled.contains(&request.schedule_id);
+                if !keep
+                    && file
+                        .latest
+                        .get(&request.schedule_id)
+                        .is_some_and(|run| run.run_id == request.run_id)
+                {
+                    cancelled_latest.insert(request.schedule_id.clone());
+                }
+                keep
+            });
+            for schedule in &mut file.schedules {
+                if cancelled_latest.contains(&schedule.id) {
+                    schedule.last_run_status = None;
+                    schedule.last_run_error = None;
+                    schedule.last_run_epoch_ms = None;
+                }
+            }
+            file.latest.retain(|id, _| {
+                !cancelled_latest.contains(id)
+                    && file.schedules.iter().any(|schedule| &schedule.id == id)
+            });
+        }
+        Ok((result, changed))
+    })
+}
+
+/// Remove the schedule and veto any occurrence that has yet to hand off.
+/// A final occurrence may still be pending after automatic schedule removal.
+pub fn remove_schedule(id: &str) -> std::io::Result<usize> {
+    mutate_schedule_file(|file| {
+        let scheduled = file.schedules.len();
+        let pending = file.pending.len();
+        file.schedules.retain(|schedule| schedule.id != id);
+        file.pending.retain(|request| request.schedule_id != id);
+        file.latest.remove(id);
+        let removed =
+            (scheduled - file.schedules.len()).max(usize::from(pending != file.pending.len()));
+        Ok((removed, removed != 0))
+    })
+}
+
+fn mutate_schedule_file<T>(
+    mutate: impl FnOnce(&mut ScheduleFile) -> std::io::Result<(T, bool)>,
+) -> std::io::Result<T> {
     let path = crate::paths::schedules_path().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "Wardian home is unavailable")
     })?;
@@ -479,51 +554,194 @@ pub fn mutate_schedules<T>(
         .open(path.with_extension("lock"))?;
     FileExt::lock_exclusive(&lock)?;
 
-    let mut schedules = read_schedules_for_mutation(&path)?;
-    let (result, changed) = mutate(&mut schedules)?;
+    let mut file = read_schedules_for_mutation(&path)?;
+    let (result, changed) = mutate(&mut file)?;
     if changed {
-        write_schedules_to_path(&path, &schedules)?;
+        if let Some(parent) = path.parent() {
+            crate::atomic_file::create_dir_all_durable(parent)?;
+        }
+        crate::atomic_file::write_json_atomic(&path, &file)?;
     }
     Ok(result)
 }
 
-fn read_schedules_for_mutation(path: &std::path::Path) -> std::io::Result<Vec<AutomationSchedule>> {
+fn read_schedules_for_mutation(path: &Path) -> std::io::Result<ScheduleFile> {
     match std::fs::read_to_string(path) {
-        Ok(body) => serde_json::from_str::<ScheduleFile>(&body)
-            .map(|file| file.schedules)
-            .map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "refusing to overwrite malformed {}: {error}",
-                        path.display()
-                    ),
-                )
-            }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(body) => serde_json::from_str::<ScheduleFile>(&body).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite malformed {}: {error}",
+                    path.display()
+                ),
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ScheduleFile {
+            schema: default_schema(),
+            schedules: Vec::new(),
+            pending: Vec::new(),
+            latest: HashMap::new(),
+        }),
         Err(error) => Err(error),
     }
 }
 
-fn write_schedules_to_path(
-    path: &std::path::Path,
-    schedules: &[AutomationSchedule],
+/// Save the launch intents in the same replacement as schedule advancement.
+/// An earlier tick's unprepared occurrences remain eligible after restart.
+pub fn persist_tick(now_ms: u64) -> std::io::Result<(Vec<FireRequest>, bool)> {
+    mutate_schedule_file(|file| {
+        let before = file
+            .schedules
+            .iter()
+            .map(|schedule| (schedule.id.clone(), schedule.next_run_epoch_ms))
+            .collect::<HashMap<_, _>>();
+        let fires = plan_tick(&mut file.schedules, now_ms);
+        let changed = !fires.is_empty()
+            || before.len() != file.schedules.len()
+            || file
+                .schedules
+                .iter()
+                .any(|schedule| before.get(&schedule.id) != Some(&schedule.next_run_epoch_ms));
+        for request in &fires {
+            file.latest.insert(
+                request.schedule_id.clone(),
+                ScheduledRun {
+                    run_id: request.run_id.clone(),
+                    blueprint_id: request.blueprint_id.clone(),
+                },
+            );
+        }
+        file.latest
+            .retain(|id, _| file.schedules.iter().any(|schedule| &schedule.id == id));
+        file.pending.extend(fires);
+        Ok(((file.pending.clone(), changed), changed))
+    })
+}
+
+/// Prepare the checkpoint under the schedule store's cross-process lock.
+/// The caller may drive a run only after this transaction removes its intent.
+/// If preparation or saving fails, the next caller can inspect the same root.
+pub fn prepare_pending_fire<T>(
+    run_id: &str,
+    prepare: impl FnOnce(&FireRequest) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    mutate_schedule_file(|file| {
+        let Some(index) = file
+            .pending
+            .iter()
+            .position(|request| request.run_id == run_id)
+        else {
+            return Ok((None, false));
+        };
+        let result = prepare(&file.pending[index])?;
+        file.pending.remove(index);
+        Ok((Some(result), true))
+    })
+}
+
+pub fn current_scheduled_runs() -> std::io::Result<HashMap<String, ScheduledRun>> {
+    mutate_schedule_file(|file| {
+        let running = file
+            .schedules
+            .iter()
+            .filter(|schedule| schedule.last_run_status.as_deref() == Some("running"))
+            .filter_map(|schedule| {
+                Some((schedule.id.clone(), file.latest.get(&schedule.id)?.clone()))
+            })
+            .collect();
+        Ok((running, false))
+    })
+}
+
+/// Apply the host-closed skip policy without cancelling an occurrence already
+/// recorded by a live tick. A later Missed slot takes ownership of the summary.
+pub fn reconcile_persisted_startup(cutoff_ms: u64) -> std::io::Result<bool> {
+    mutate_schedule_file(|file| {
+        let earlier_due = file
+            .schedules
+            .iter()
+            .filter(|schedule| {
+                schedule
+                    .next_run_epoch_ms
+                    .is_some_and(|due| due < cutoff_ms)
+            })
+            .map(|schedule| schedule.id.clone())
+            .collect::<HashSet<_>>();
+        let changed = reconcile_startup_schedules(&mut file.schedules, cutoff_ms);
+        if changed {
+            file.latest.retain(|id, _| {
+                file.schedules.iter().any(|schedule| {
+                    &schedule.id == id
+                        && !(earlier_due.contains(id)
+                            && schedule.next_run_epoch_ms.is_none()
+                            && schedule.last_run_status.as_deref() == Some("missed"))
+                })
+            });
+        }
+        Ok((changed, changed))
+    })
+}
+
+pub fn schedule_preparation_directory(run_root: &Path) -> std::io::Result<PathBuf> {
+    let parent = run_root
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no schedule run parent"))?;
+    let staging = parent.join(".schedule-preparations");
+    crate::atomic_file::create_dir_all_durable(&staging)?;
+    Ok(staging)
+}
+
+/// Publish a fully prepared run directory before releasing its schedule intent.
+/// Use the same durable replacement as the schedule store and flush invocation metadata and the initial
+/// journal, which the general driver otherwise writes with ordinary append.
+pub fn publish_prepared_schedule_run(staged: &Path, run_root: &Path) -> std::io::Result<()> {
+    for file in ["events.jsonl", "invocation.json"] {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(staged.join(file))?
+            .durable_sync_all()?;
+    }
+    #[cfg(not(windows))]
+    std::fs::File::open(staged)?.durable_sync_all()?;
+    crate::atomic_file::replace_staged_atomic_durable(staged, run_root)
+}
+
+/// A prior occurrence may finish after the schedule has admitted another run.
+pub fn settle_scheduled_run(
+    schedule_id: &str,
+    run_id: &str,
+    status: String,
+    error: Option<String>,
 ) -> std::io::Result<()> {
-    let file = ScheduleFile {
-        schema: 1,
-        schedules: schedules.to_vec(),
-    };
-    let body = serde_json::to_string_pretty(&file)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    mutate_schedule_file(|file| {
+        let changed = if file
+            .latest
+            .get(schedule_id)
+            .is_some_and(|run| run.run_id == run_id)
+        {
+            file.schedules
+                .iter_mut()
+                .find(|schedule| schedule.id == schedule_id)
+                .is_some_and(|schedule| {
+                    let changed = schedule.last_run_status.as_deref() != Some(status.as_str())
+                        || schedule.last_run_error != error;
+                    schedule.last_run_status = Some(status);
+                    schedule.last_run_error = error;
+                    changed
+                })
+        } else {
+            false
+        };
+        Ok(((), changed))
+    })
 }
 
 /// What the effect layer must launch for one firing schedule.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FireRequest {
+    pub run_id: String,
+    pub due_at_epoch_ms: u64,
     pub schedule_id: String,
     pub blueprint_id: String,
     pub name: String,
@@ -572,8 +790,10 @@ fn next_startup_occurrence(schedule: &ScheduleDefinition, cutoff_ms: u64) -> Opt
         .filter(|candidate| candidate_within_end_condition(schedule, *candidate))
 }
 
-fn fire_request(schedule: &AutomationSchedule) -> FireRequest {
+fn fire_request(schedule: &AutomationSchedule, due_at_epoch_ms: u64) -> FireRequest {
     FireRequest {
+        run_id: crate::engine::driver::new_run_id(),
+        due_at_epoch_ms,
         schedule_id: schedule.id.clone(),
         blueprint_id: schedule.blueprint_id.clone(),
         name: schedule.name.clone(),
@@ -683,7 +903,7 @@ pub fn plan_tick(schedules: &mut Vec<AutomationSchedule>, now_ms: u64) -> Vec<Fi
             continue;
         }
 
-        fire_requests.push(fire_request(schedule));
+        fire_requests.push(fire_request(schedule, next_run));
         if advance_after_fire(schedule, now_ms) {
             remove_ids.push(schedule.id.clone());
         }
@@ -766,6 +986,127 @@ mod tests {
             active: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn concurrent_preparation_consumes_one_occurrence_and_old_completion_is_ignored() {
+        let _home = TestHome::new();
+        let due = 1_800_000_000_000;
+        let mut schedule = sample_schedule("overlap");
+        schedule.next_run_epoch_ms = Some(due);
+        mutate_schedules(|schedules| {
+            schedules.push(schedule);
+            Ok(((), true))
+        })
+        .unwrap();
+        let (first, _) = persist_tick(due).unwrap();
+        let first_id = &first[0].run_id;
+        let next = load_schedules()[0].next_run_epoch_ms.unwrap();
+        let (both, _) = persist_tick(next).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(&both[0].run_id, first_id);
+        assert_eq!(both[1].due_at_epoch_ms, next);
+
+        let attempts = std::thread::scope(|scope| {
+            let first = scope.spawn(|| prepare_pending_fire(first_id, |_| Ok(())).unwrap());
+            let second = scope.spawn(|| prepare_pending_fire(first_id, |_| Ok(())).unwrap());
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(attempts.into_iter().flatten().count(), 1);
+
+        settle_scheduled_run("overlap", &both[1].run_id, "completed".into(), None).unwrap();
+        settle_scheduled_run("overlap", first_id, "failed".into(), Some("older".into())).unwrap();
+        let stored = load_schedules().pop().unwrap();
+        assert_eq!(stored.last_run_epoch_ms, Some(next));
+        assert_eq!(stored.last_run_status.as_deref(), Some("completed"));
+        assert_eq!(stored.last_run_error, None);
+    }
+
+    #[test]
+    fn operator_pause_and_removal_cancel_unclaimed_intents() {
+        let _home = TestHome::new();
+        let due = 1_800_000_000_000;
+        let mut paused = sample_schedule("pause-me");
+        let mut removed = sample_schedule("remove-me");
+        paused.next_run_epoch_ms = Some(due);
+        removed.next_run_epoch_ms = Some(due);
+        mutate_schedules(|schedules| {
+            schedules.extend([paused, removed]);
+            Ok(((), true))
+        })
+        .unwrap();
+        let (fires, _) = persist_tick(due).unwrap();
+        assert_eq!(fires.len(), 2);
+        mutate_schedules(|schedules| {
+            schedules.retain(|schedule| schedule.id != "remove-me");
+            schedules[0].is_paused = true;
+            Ok(((), true))
+        })
+        .unwrap();
+        assert!(persist_tick(due + 1).unwrap().0.is_empty());
+        for fire in fires {
+            assert!(prepare_pending_fire::<()>(&fire.run_id, |_| panic!(
+                "operator vetoed this fire"
+            ))
+            .unwrap()
+            .is_none());
+        }
+        assert_eq!(load_schedules()[0].last_run_status, None);
+    }
+
+    #[test]
+    fn operator_removal_vetoes_a_pending_final_occurrence_after_automatic_removal() {
+        let _home = TestHome::new();
+        let due = 1_800_000_000_000;
+        let mut schedule = sample_schedule("final-fire");
+        schedule.schedule.schedule_type = "one_time".into();
+        schedule.next_run_epoch_ms = Some(due);
+        mutate_schedules(|schedules| {
+            schedules.push(schedule);
+            Ok(((), true))
+        })
+        .unwrap();
+
+        let (fires, _) = persist_tick(due).unwrap();
+        assert_eq!(fires.len(), 1);
+        assert!(load_schedules().is_empty());
+        assert_eq!(remove_schedule("final-fire").unwrap(), 1);
+        assert_eq!(remove_schedule("final-fire").unwrap(), 0);
+        assert!(persist_tick(due + 1).unwrap().0.is_empty());
+        assert!(prepare_pending_fire::<()>(&fires[0].run_id, |_| panic!(
+            "the pending final occurrence was removed"
+        ))
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn missed_final_specific_date_keeps_its_status_when_an_older_fire_finishes() {
+        let _home = TestHome::new();
+        let mut schedule = sample_schedule("two-dates");
+        schedule.schedule.schedule_type = "specific_dates".into();
+        schedule.schedule.specific_dates = Some(vec!["2029-01-15".into(), "2029-01-16".into()]);
+        schedule.schedule.time_of_day = Some("11:00".into());
+        let first = chrono::NaiveDate::from_ymd_opt(2029, 1, 15)
+            .and_then(|date| date.and_hms_opt(11, 0, 0))
+            .and_then(|date| chrono::Local.from_local_datetime(&date).single())
+            .unwrap()
+            .timestamp_millis() as u64;
+        schedule.next_run_epoch_ms = Some(first);
+        mutate_schedules(|stored| {
+            stored.push(schedule);
+            Ok(((), true))
+        })
+        .unwrap();
+        let (pending, _) = persist_tick(first).unwrap();
+        let second = load_schedules()[0].next_run_epoch_ms.unwrap();
+        assert!(reconcile_persisted_startup(second + 1).unwrap());
+        settle_scheduled_run("two-dates", &pending[0].run_id, "completed".into(), None).unwrap();
+        assert_eq!(
+            load_schedules()[0].last_run_status.as_deref(),
+            Some("missed")
+        );
+        assert_eq!(persist_tick(second + 1).unwrap().0, pending);
     }
 
     fn startup_transaction_then_operator_mutation(
