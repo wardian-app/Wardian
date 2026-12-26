@@ -97,6 +97,34 @@ struct PreparedLaunch {
     state: RunState,
 }
 
+const WITHHELD_LAUNCH: &str = "scheduled occurrence ended before dispatch";
+
+/// Resolve an abandoned in-process publication without touching any run that
+/// has since advanced. A failed metadata write can be retried without appending
+/// another failure event.
+fn settle_withheld_launch(launch: &PreparedLaunch) -> std::io::Result<bool> {
+    let root = &launch.resolved.run_root;
+    let Some(state) = read_checkpoint(root).map_err(std::io::Error::other)? else {
+        return Ok(false);
+    };
+    if state == launch.state {
+        runs::mark_run_failed(root, WITHHELD_LAUNCH).map_err(std::io::Error::other)?;
+    } else if state.run_id != launch.request.run_id
+        || state.blueprint_id != launch.request.blueprint_id
+        || state.status != RunStatus::Failed
+        || state.failure.as_deref() != Some(WITHHELD_LAUNCH)
+    {
+        return Ok(false);
+    }
+    settle_scheduled_run(
+        &launch.request.schedule_id,
+        &launch.request.run_id,
+        "failed".into(),
+        Some(WITHHELD_LAUNCH.into()),
+    )?;
+    Ok(true)
+}
+
 /// Prepare the checkpoint while the persisted occurrence is exclusively held.
 /// The driver is only called after the schedule file commits intent removal.
 fn prepare_fire(
@@ -266,11 +294,15 @@ async fn fire_request(
         return;
     };
     let mut retry = prepared.remove(&req.run_id);
+    let outcome = prepare_fire(req, &run_root, resolve_fire(req), &mut retry);
+    if let Some(launch) = retry {
+        prepared.insert(req.run_id.clone(), launch);
+    }
     let PreparedLaunch {
         resolved,
         state: run_state,
         ..
-    } = match prepare_fire(req, &run_root, resolve_fire(req), &mut retry) {
+    } = match outcome {
         Ok(Some(PreparedFire::Launch(launch))) => *launch,
         Ok(Some(PreparedFire::Settled)) => {
             mark_finished_from_checkpoint(&req.schedule_id, &req.run_id, &run_root);
@@ -280,9 +312,6 @@ async fn fire_request(
         }
         Ok(None) => return,
         Err(error) => {
-            if let Some(launch) = retry {
-                prepared.insert(req.run_id.clone(), launch);
-            }
             crate::utils::logging::log_debug(&format!(
                 "[automation] scheduled occurrence remains pending: {error}"
             ));
@@ -458,11 +487,35 @@ pub async fn start_scheduler(app: AppHandle) {
                     continue;
                 }
             };
-            prepared.retain(|run_id, _| fires.iter().any(|request| &request.run_id == run_id));
+            let mut withheld = false;
+            prepared.retain(|run_id, launch| {
+                if fires.iter().any(|request| &request.run_id == run_id) {
+                    return true;
+                }
+                match settle_withheld_launch(launch) {
+                    Ok(published) => {
+                        if published {
+                            withheld = true;
+                            runs::emit_automation_inbox_update_with_name(
+                                &app_clone,
+                                &launch.request.name,
+                                &launch.resolved.run_root,
+                            );
+                        }
+                        false
+                    }
+                    Err(error) => {
+                        crate::utils::logging::log_debug(&format!(
+                            "[automation] withheld schedule launch still needs settlement: {error}"
+                        ));
+                        true
+                    }
+                }
+            });
             for req in &fires {
                 fire_request(&app_clone, req, &mut prepared).await;
             }
-            if changed {
+            if changed || withheld {
                 let _ = app_clone.emit("schedules-updated", ());
             }
         }
@@ -717,6 +770,17 @@ edges:
     #[cfg(windows)]
     #[test]
     fn a_failed_intent_replacement_can_retry_the_same_published_start() {
+        assert_failed_intent_replacement(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removing_an_unhanded_occurrence_settles_its_published_checkpoint() {
+        assert_failed_intent_replacement(true);
+    }
+
+    #[cfg(windows)]
+    fn assert_failed_intent_replacement(remove: bool) {
         use std::os::windows::fs::OpenOptionsExt;
         use winapi::um::winnt::FILE_SHARE_READ;
 
@@ -724,8 +788,10 @@ edges:
         let _env = EnvGuard::set(home.path(), &mock_script_path());
         let blueprint = seed_blueprint(home.path(), "sched-test", SCHEDULED_BLUEPRINT);
         let now = chrono::Utc::now().timestamp_millis() as u64;
+        let mut once = schedule(false, now);
+        once.schedule.schedule_type = "one_time".into();
         mutate_schedules(|schedules| {
-            schedules.push(schedule(false, now));
+            schedules.push(once);
             Ok(((), true))
         })
         .unwrap();
@@ -747,6 +813,34 @@ edges:
         assert_eq!(initial.status, RunStatus::Running);
         assert!(retry.is_some());
         assert_eq!(persist_tick(now + 1).unwrap().0, fires);
+
+        if remove {
+            assert_eq!(
+                wardian_core::schedule::remove_schedule(&request.schedule_id).unwrap(),
+                1
+            );
+            assert!(
+                prepare_fire(request, &root, resolve_fire(request), &mut retry)
+                    .unwrap()
+                    .is_none()
+            );
+            let launch = retry.unwrap();
+            assert!(settle_withheld_launch(&launch).unwrap());
+            assert!(settle_withheld_launch(&launch).unwrap());
+            let terminal = read_checkpoint(&root).unwrap().unwrap();
+            assert_eq!(terminal.run_id, request.run_id);
+            assert_eq!(terminal.status, RunStatus::Failed);
+            assert_eq!(terminal.failure.as_deref(), Some(WITHHELD_LAUNCH));
+            assert!(matches!(
+                read_events(&root).unwrap().as_slice(),
+                [
+                    Event { kind: EventKind::RunStarted { .. }, .. },
+                    Event { kind: EventKind::RunFailed { error }, .. },
+                ] if error == WITHHELD_LAUNCH
+            ));
+            assert!(persist_tick(now + 2).unwrap().0.is_empty());
+            return;
+        }
 
         std::fs::remove_file(blueprint).unwrap();
         let Some(PreparedFire::Launch(launch)) =
