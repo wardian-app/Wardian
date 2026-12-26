@@ -12,7 +12,7 @@ async fn socket_wait_stays_pending_until_the_path_appears() {
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + Duration::from_secs(60),
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || {
             checks.set(checks.get() + 1);
@@ -57,7 +57,7 @@ async fn socket_wait_checks_child_exit_before_accepting_a_present_path() {
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + Duration::from_secs(60),
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || {
             if alive.get() {
@@ -102,7 +102,7 @@ async fn socket_wait_timeout_records_elapsed_and_bounded_diagnostic() {
     let diagnostic = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now(),
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || {
             checks.set(checks.get() + 1);
@@ -147,7 +147,7 @@ async fn observed_backfill_can_cross_the_ordinary_deadline_with_a_hard_limit() {
         owner::observe_socket_wait(
             &socket,
             deadline,
-            None,
+            owner::StartupWait::Interactive,
             std::future::pending(),
             || owner::ChildLiveness::Alive,
             |_| true,
@@ -161,7 +161,7 @@ async fn observed_backfill_can_cross_the_ordinary_deadline_with_a_hard_limit() {
     let expired = owner::observe_socket_wait(
         &socket,
         cutoff,
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |_| true,
@@ -208,7 +208,7 @@ async fn queued_cold_bind_at_198503_ms_uses_the_original_deadline_despite_slow_p
             let waiting = owner::observe_socket_wait(
                 &socket,
                 start + STARTUP_TIMEOUT,
-                Some(deadline),
+                owner::StartupWait::Queued(deadline),
                 async {
                     let _ = cancelled.await;
                 },
@@ -251,6 +251,98 @@ async fn queued_cold_bind_at_198503_ms_uses_the_original_deadline_despite_slow_p
     }
 }
 
+/// No checkpoint ever arrives here, as when the index is slow or unreadable.
+#[tokio::test(start_paused = true)]
+async fn first_registration_ends_only_on_readiness_exit_or_cancellation() {
+    use owner::SocketWaitOutcome::{Cancelled, ChildExited, Ready};
+
+    let directory = tempfile::tempdir().unwrap();
+    let finish = Duration::from_secs(3_600);
+    for expected in [Ready, Cancelled, ChildExited] {
+        let socket = directory.path().join(format!("{expected:?}.sock"));
+        let started = tokio::time::Instant::now();
+        let exited = std::cell::Cell::new(false);
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let ((), observed) = tokio::join!(
+            async {
+                tokio::time::sleep_until(started + finish).await;
+                match expected {
+                    Ready => std::fs::write(&socket, b"presence fixture").unwrap(),
+                    Cancelled => cancel.send(()).unwrap(),
+                    _ => exited.set(true),
+                }
+            },
+            owner::observe_socket_wait(
+                &socket,
+                started + STARTUP_TIMEOUT,
+                owner::StartupWait::FirstRegistration,
+                async {
+                    if cancelled.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                },
+                || {
+                    if exited.get() {
+                        owner::ChildLiveness::Exited
+                    } else {
+                        owner::ChildLiveness::Alive
+                    }
+                },
+                |_| false,
+            )
+        );
+        assert_eq!(observed.outcome, expected);
+        assert!(started.elapsed() >= finish);
+        assert!(started.elapsed() < finish + Duration::from_secs(1));
+    }
+}
+
+/// CPU use is not progress. A child that spins forever stays cancellable.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_busy_first_registration_without_checkpoints_is_cancelled_and_joined() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = crate::utils::process::new_silent_command("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "while ($true) {}",
+    ]);
+    let (mut child, job) = crate::utils::process::OwnedBootstrapChild::spawn_contained_runtime(
+        &mut command,
+        || Ok(()),
+    )
+    .unwrap();
+    let startup =
+        crate::spawn_operations::startup::StartupAttempt::register("operation", "attempt");
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let socket = directory.path().join("control.sock");
+    let ((), observed) = tokio::join!(
+        async {
+            tokio::time::sleep(Duration::from_secs(1_800)).await;
+            startup.cancel();
+        },
+        owner::observe_socket_wait(
+            &socket,
+            started + STARTUP_TIMEOUT,
+            owner::StartupWait::FirstRegistration,
+            startup.cancelled(),
+            || match child.try_wait() {
+                Ok(None) => owner::ChildLiveness::Alive,
+                _ => owner::ChildLiveness::Exited,
+            },
+            |_| false,
+        )
+    );
+    assert_eq!(observed.outcome, owner::SocketWaitOutcome::Cancelled);
+    assert!(started.elapsed() >= Duration::from_secs(1_800));
+    tokio::time::resume();
+    job.stop_and_join_tokio(&mut child).await.unwrap();
+    assert_eq!(json!(job.startup_accounting())["active_processes"], 0);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn queued_child_exit_keeps_its_failure_when_job_closure_follows_expiry() {
@@ -267,7 +359,7 @@ async fn queued_child_exit_keeps_its_failure_when_job_closure_follows_expiry() {
     let observed = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + STARTUP_TIMEOUT,
-        Some(deadline),
+        owner::StartupWait::Queued(deadline),
         std::future::pending(),
         || {
             if child.try_wait().unwrap().is_some() {
@@ -299,7 +391,7 @@ async fn loss_of_backfill_progress_ends_grace_before_the_hard_limit() {
     let expired = owner::observe_socket_wait(
         &socket,
         deadline,
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |now| now < loss,
@@ -320,7 +412,7 @@ async fn socket_first_seen_after_ordinary_deadline_requires_grace() {
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + STARTUP_TIMEOUT,
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |_| false,
@@ -348,7 +440,7 @@ async fn socket_present_after_hard_limit_is_rejected_even_if_wait_was_not_polled
     let waiting = owner::observe_socket_wait(
         &socket,
         tokio::time::Instant::now() + STARTUP_TIMEOUT,
-        None,
+        owner::StartupWait::Interactive,
         std::future::pending(),
         || owner::ChildLiveness::Alive,
         |_| true,
@@ -395,7 +487,7 @@ async fn cancellation_and_child_exit_preempt_socket_readiness_during_grace() {
                 owner::observe_socket_wait(
                     &socket,
                     deadline,
-                    None,
+                    owner::StartupWait::Interactive,
                     async {
                         let _ = cancelled.await;
                     },
@@ -431,7 +523,7 @@ async fn socket_wait_yields_to_caller_cancellation_without_advancing_startup() {
             let diagnostic = owner::observe_socket_wait(
                 &socket,
                 tokio::time::Instant::now() + Duration::from_secs(60),
-                None,
+                owner::StartupWait::Interactive,
                 async {
                     let _ = cancelled.await;
                 },

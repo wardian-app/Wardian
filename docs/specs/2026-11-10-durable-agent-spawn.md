@@ -189,6 +189,41 @@ operation and saved identity. Cleanup starts the retained TUI stop before waitin
 for the lifecycle lock and disposes the exact daemon after the TUI joins. A failed
 join retains both for explicit retry. Failure retains the acquisition until expiry.
 
+## First Codex registration
+
+A new agent's private Codex home indexes the entire shared history before Codex
+opens its socket. The time this takes depends on the user's history, so a fixed
+limit can end a healthy launch and leave an operation that cannot be replayed.
+
+An operation in `launching` therefore has no socket deadline. Elapsed time, index
+checkpoints, CPU and I/O are diagnostics. None of them proves readiness, a stall,
+or that a retry is safe. Resume, restart, restore and clone keep their bounded
+limits. The worker renews the exact provider lease while it waits, and losing
+that acquisition cancels the start.
+
+`spawn-cancel` names the operation and its current attempt. Each attempt has at
+most one durable startup decision:
+
+- Cancellation writes its decision before it signals any process.
+- Publication claims its decision before the runtime first enters the roster.
+  That precedes provisional persistence, the native thread binding and the final
+  registration commit.
+
+Whichever is written first wins. If publication won, the command reports it and
+the user pauses the agent. A cancelled attempt cannot begin another process,
+publish its native owner or enter the roster.
+
+Closure needs positive evidence. An attempt records each process tree before
+creating it. The code that joins the app-server Job Object and the terminal Job
+Object records their exit. The operation reports `processes_joined` only when the
+launch has ended and every recorded tree was joined, or `no_start` when none was
+recorded. A missing broker slot, a dropped future or a closed observer is not
+evidence, and the decision then stays `requested`. An app exit in that state
+leaves it `requested` permanently.
+
+A cancelled operation still ends in `outcome_unknown` and keeps its name claim.
+Cancellation does not authorize replay or release.
+
 ## Codex launch authority
 
 The worker selects current Codex policy and provider source during `preparing`,

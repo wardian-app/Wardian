@@ -113,6 +113,44 @@ async fn terminal_job_exit_without_writer_evidence_retains_prior_hold() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn a_cancelled_start_is_proved_by_its_exact_owner_and_terminal_jobs() {
+    use crate::delivery::codex_shared::test_support::{stop_fixture, WriterCase};
+    use wardian_core::agent_spawn::startup::StartupCancellation;
+    let _lock = crate::utils::wardian_test_env_lock_async().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = LeaseHome::set(home.path());
+    let startup = StartupAttempt::register("operation", "attempt");
+    startup.begin(StartupProcess::Owner).unwrap();
+    startup.begin(StartupProcess::Terminal).unwrap();
+    let fixture = stop_fixture(home.path(), "agent", 7, "thread", WriterCase::Owned).await;
+    fixture.owner.retain_startup(startup.clone());
+    let (job, child, _pty, _descendant) =
+        crate::utils::process::test_contained_pty_tree(home.path()).await;
+    let mut runtime = agent("agent", &Arc::new(Signals::default()));
+    runtime.process_id = child.process_id();
+    runtime.child_process = Some(child);
+    runtime.job_object = Some(job);
+    startup.cancel();
+    startup.close();
+    prepare_stop(home.path(), "agent")
+        .unwrap()
+        .with_startup(startup.clone())
+        .capture(runtime)
+        .begin_stop()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(startup.evidence(), None, "the owner is still running");
+    fixture.owner.shutdown().await.unwrap();
+    assert_eq!(
+        startup.evidence(),
+        Some(StartupCancellation::ProcessesJoined)
+    );
+    fixture.cleanup().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn late_tui_exit_cannot_bypass_failed_native_owner_join_without_a_hold() {
     use crate::delivery::codex_shared::test_support::{stop_fixture, WriterCase};
     let _lock = crate::utils::wardian_test_env_lock_async().await;

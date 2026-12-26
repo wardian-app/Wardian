@@ -1552,6 +1552,12 @@ pub enum AgentCommand {
         #[arg(long, required = true)]
         confirm_no_provider_effect: bool,
     },
+    /// Cancel an exact Codex spawn that is still starting; its outcome stays unconfirmed.
+    SpawnCancel {
+        operation_id: String,
+        #[arg(long)]
+        expected_attempt: String,
+    },
     /// Update live agent configuration without restarting the provider process.
     Update {
         /// Agent name or UUID.

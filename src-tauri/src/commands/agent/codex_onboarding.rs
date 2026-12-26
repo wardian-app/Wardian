@@ -139,12 +139,22 @@ impl Drop for RegistrationPublicationAttempt {
     }
 }
 
+pub(super) struct AgentRegistrationOptions<'a> {
+    pub(super) clone_name_base: Option<&'a str>,
+    pub(super) reserved_session_name: Option<&'a str>,
+    pub(super) name_claim_owner_id: Option<&'a str>,
+    pub(super) placement: super::AgentOrderPlacement<'a>,
+    pub(super) emit_roster_update: bool,
+    /// Present when a durable operation can cancel this registration.
+    pub(super) startup: Option<Arc<crate::spawn_operations::startup::StartupAttempt>>,
+}
+
 pub(super) async fn register_new_agent(
     mut config: AgentConfig,
     actual_resume: Option<String>,
     state: &AppState,
     app: &AppHandle,
-    options: super::AgentRegistrationOptions<'_>,
+    options: AgentRegistrationOptions<'_>,
     codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
     inherited_lease: Option<super::RecoveryRegistrationLease>,
 ) -> Result<RegisteredAgentSpawn, String> {
@@ -153,22 +163,27 @@ pub(super) async fn register_new_agent(
         &config.agent_class,
         &session_id,
     ));
-    let pending = PendingRuntime::prepare(&config, &state.terminal_sessions)?;
-    let publication =
-        RegistrationPublicationAttempt(Arc::new(if let Some(lease) = &inherited_lease {
-            let native_id = config
-                .resume_session
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or("Codex recovery registration needs an exact native identity")?;
-            manager::RegistrationPublicationState::for_recovery(
-                lease.lease.owner().clone(),
-                session_id.clone(),
-                native_id,
-            )
-        } else {
-            manager::RegistrationPublicationState::default()
-        }));
+    let mut pending = PendingRuntime::prepare(&config, &state.terminal_sessions)?;
+    let startup = options.startup.filter(|_| config.provider == "codex");
+    if let Some(startup) = &startup {
+        pending.retain_startup(startup.clone());
+    }
+    let mut publication = if let Some(lease) = &inherited_lease {
+        let native_id = config
+            .resume_session
+            .clone()
+            .filter(|id| !id.is_empty())
+            .ok_or("Codex recovery registration needs an exact native identity")?;
+        manager::RegistrationPublicationState::for_recovery(
+            lease.lease.owner().clone(),
+            session_id.clone(),
+            native_id,
+        )
+    } else {
+        manager::RegistrationPublicationState::default()
+    };
+    publication.startup = startup.clone();
+    let publication = RegistrationPublicationAttempt(Arc::new(publication));
     let (mut active_agent, mut completion) = spawn_for_registration(
         pending,
         app,
@@ -263,6 +278,14 @@ pub(super) async fn register_new_agent(
     {
         let mut cfg = active_agent.config.lock().unwrap();
         cfg.session_name = config.session_name.clone();
+    }
+    // From here the roster owns this runtime, and Pause stops it. A cancelled
+    // attempt never enters the roster.
+    if let Some(startup) = &startup {
+        if let Err(error) = startup.claim_publication().await {
+            publication.0.fail();
+            return Err(stop_uncommitted_agent(completion, active_agent, error).await);
+        }
     }
     if let Err((pending, error)) = commit_registered_agent(
         state,

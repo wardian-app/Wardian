@@ -3,6 +3,7 @@ use crate::state::AppState;
 use tauri::{AppHandle, Manager};
 
 pub(crate) mod recovery;
+pub(crate) mod startup;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -89,11 +90,8 @@ pub(crate) async fn recover_launch(
         recovery::replay_or_admit_launch(slots, request, |permit, request| async move {
             let state = app.state::<AppState>();
             let (receipt, prepared, bootstrap) = recovery::admit_launch(&state, request).await?;
-            let outcome = WorkerOutcomeGuard {
-                operation_id: receipt.operation_id.clone(),
-                attempt_id: receipt.accepted_attempt_id.clone(),
-                terminal: false,
-            };
+            let outcome =
+                WorkerOutcomeGuard::new(&receipt.operation_id, &receipt.accepted_attempt_id);
             tauri::async_runtime::spawn(async move {
                 let _permit = permit;
                 launch_operation(app, outcome, prepared, Some(bootstrap)).await;
@@ -158,6 +156,59 @@ pub(crate) async fn wait_for_operation(
     }
 }
 
+/// How long one request observes closure. The cancellation itself has no limit.
+const CANCEL_OBSERVATION: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Forbid publication of one exact starting attempt, then stop its processes.
+/// The returned operation shows closure only when it was positively observed.
+pub(crate) async fn cancel_starting(
+    operation_id: String,
+    expected_attempt: String,
+) -> Result<wardian_core::agent_spawn::AgentSpawnOperation, crate::control::ControlError> {
+    use crate::control::ControlError;
+    use wardian_core::agent_spawn::startup::{request_cancellation, CancelDecision};
+    let (id, attempt) = (operation_id.clone(), expected_attempt.clone());
+    let decision = tokio::task::spawn_blocking(move || request_cancellation(&id, &attempt))
+        .await
+        .map_err(|error| ControlError::request_failed(error.to_string()))?
+        .map_err(ControlError::request_failed)?
+        .ok_or_else(|| ControlError::not_found("spawn operation not found"))?;
+    let refuse = |code: &'static str, message: &str| Err(ControlError::coded(code, message));
+    match decision {
+        CancelDecision::Cancelled => {}
+        CancelDecision::Published => {
+            return refuse(
+                "spawn_already_published",
+                "The agent was already published. Pause the agent to stop it.",
+            )
+        }
+        CancelDecision::AttemptChanged => {
+            return refuse(
+                "spawn_attempt_changed",
+                "The spawn operation is not on the expected attempt.",
+            )
+        }
+        CancelDecision::NotLaunching => {
+            return refuse("spawn_not_starting", "The attempt is not starting.")
+        }
+        CancelDecision::UnsupportedProvider => {
+            return refuse(
+                "spawn_cancel_unsupported",
+                "Only a starting Codex agent can be cancelled.",
+            )
+        }
+    }
+    if let Some(recorded) = startup::signal_cancelled(operation_id.clone(), expected_attempt) {
+        // Dropping this observer leaves the recorder and the cleanup running.
+        let _ = tokio::time::timeout(CANCEL_OBSERVATION, recorded).await;
+    }
+    tokio::task::spawn_blocking(move || wardian_core::agent_spawn::get(&operation_id))
+        .await
+        .map_err(|error| ControlError::request_failed(error.to_string()))?
+        .map_err(ControlError::request_failed)?
+        .ok_or_else(|| ControlError::not_found("spawn operation not found"))
+}
+
 /// An observer budget never cancels or replays the admitted spawn worker.
 pub(crate) async fn observe_before_deadline<T>(
     deadline: tokio::time::Instant,
@@ -177,6 +228,18 @@ struct WorkerOutcomeGuard {
     operation_id: String,
     attempt_id: String,
     terminal: bool,
+    startup: std::sync::Arc<startup::StartupAttempt>,
+}
+
+impl WorkerOutcomeGuard {
+    fn new(operation_id: &str, attempt_id: &str) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            attempt_id: attempt_id.into(),
+            terminal: false,
+            startup: startup::StartupAttempt::register(operation_id, attempt_id),
+        }
+    }
 }
 
 impl Drop for WorkerOutcomeGuard {
@@ -187,6 +250,7 @@ impl Drop for WorkerOutcomeGuard {
                 &self.attempt_id,
             );
         }
+        self.startup.close();
     }
 }
 
@@ -222,11 +286,7 @@ async fn run_operation(app: AppHandle, operation_id: String) {
         .await;
         return;
     };
-    let mut outcome_guard = WorkerOutcomeGuard {
-        operation_id: operation_id.clone(),
-        attempt_id: attempt_id.clone(),
-        terminal: false,
-    };
+    let mut outcome_guard = WorkerOutcomeGuard::new(&operation_id, &attempt_id);
 
     let preparation_plan = plan.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -278,13 +338,13 @@ async fn launch_operation(
         outcome,
         prepared,
         recovery,
-        |prepared, recovery, keys| {
+        |prepared, recovery, startup| {
             crate::commands::agent::launch_prepared_agent_spawn(
                 prepared,
                 state.inner(),
                 &app,
                 None,
-                Some(keys),
+                Some(startup),
                 recovery,
             )
         },
@@ -297,7 +357,11 @@ async fn finish_prepared_operation<F>(
     mut outcome_guard: WorkerOutcomeGuard,
     prepared: PreparedAgentSpawn,
     recovery: Option<RecoveryBootstrap>,
-    launch: impl FnOnce(PreparedAgentSpawn, Option<RecoveryBootstrap>, (String, String)) -> F,
+    launch: impl FnOnce(
+        PreparedAgentSpawn,
+        Option<RecoveryBootstrap>,
+        std::sync::Arc<startup::StartupAttempt>,
+    ) -> F,
 ) where
     F: std::future::Future<Output = Result<RegisteredAgentSpawn, String>>,
 {
@@ -328,12 +392,7 @@ async fn finish_prepared_operation<F>(
         }
     }
 
-    let agent = launch(
-        prepared,
-        recovery,
-        (operation_id.clone(), attempt_id.clone()),
-    )
-    .await;
+    let agent = launch(prepared, recovery, outcome_guard.startup.clone()).await;
     let registration = match agent {
         Ok(agent) => agent,
         Err(error) => {

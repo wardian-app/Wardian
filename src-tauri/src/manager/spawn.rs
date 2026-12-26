@@ -288,6 +288,8 @@ struct RecoveryLeaseHandoff {
 pub(crate) struct RegistrationPublicationState {
     phase: std::sync::atomic::AtomicU8,
     recovery: Option<recovery_publication::RecoveryPublication>,
+    /// Present while a durable Codex attempt can still be cancelled.
+    pub(crate) startup: Option<std::sync::Arc<StartupAttempt>>,
 }
 
 impl RegistrationPublicationState {
@@ -331,6 +333,9 @@ impl RegistrationPublicationState {
 mod antigravity_status;
 #[path = "spawn/recovery_publication.rs"]
 mod recovery_publication;
+#[path = "spawn/startup_lease.rs"]
+mod startup_lease;
+use crate::spawn_operations::startup::{StartupAttempt, StartupProcess};
 
 #[cfg(test)]
 impl RegistrationPublicationState {
@@ -2253,7 +2258,12 @@ where
         )?
     };
     lease.retain_on_drop();
-    let owner = prepare().await.map_err(StartupRestoreSpawnError::Other)?;
+    let owner = if recovery_heartbeat.is_some() {
+        prepare().await
+    } else {
+        startup_lease::renew_while(lease.owner(), prepare(), startup_lease::renew).await
+    }
+    .map_err(StartupRestoreSpawnError::Other)?;
     Ok((lease, owner))
 }
 
@@ -3215,6 +3225,10 @@ async fn spawn_agent_inner(
             .map_err(|error| format!("Failed to reserve OpenCode native ownership: {error}"))?;
     }
 
+    let startup = gate
+        .registration
+        .as_ref()
+        .and_then(|state| state.startup.clone());
     let attachment_at = std::time::Instant::now();
     let (mut spawn_lease, codex_attachment) = if config.provider == "codex" {
         let (lease, attachment) = prepare_codex_owner_after_reservation(
@@ -3235,6 +3249,7 @@ async fn spawn_agent_inner(
                         },
                         codex_launch_context.clone(),
                         gate.recovery_heartbeat.clone(),
+                        startup.clone(),
                     )
                     .await
                     .map_err(|error| error.to_string())
@@ -3500,24 +3515,30 @@ async fn spawn_agent_inner(
     if let Some(context) = codex_launch_context.as_deref() {
         context.revalidate()?;
     }
-    let recovery_stop = if gate
+    let recovering = gate
         .registration
         .as_ref()
-        .is_some_and(|state| state.is_recovery())
-    {
+        .is_some_and(|state| state.is_recovery());
+    // A cancellable attempt needs the same exact Job, terminal and owner join.
+    let captured_stop = if recovering || startup.is_some() {
         let attachment = codex_attachment
             .as_ref()
-            .ok_or("Recovery has no prepared Codex owner")?;
+            .ok_or("Codex startup has no prepared owner")?;
         let recovery_home =
             crate::utils::fs::get_wardian_home().ok_or("Could not locate Wardian home")?;
-        Some(
-            super::codex_stop::prepare_stop(&recovery_home, &config.session_id)?
-                .with_recovery_terminal_cleanup(app_state.terminal_sessions.clone())?
-                .with_recovery_owner(app_state.native_delivery.clone(), attachment.generation),
-        )
+        let stop = super::codex_stop::prepare_stop(&recovery_home, &config.session_id)?
+            .with_recovery_terminal_cleanup(app_state.terminal_sessions.clone())?
+            .with_recovery_owner(app_state.native_delivery.clone(), attachment.generation);
+        Some(match &startup {
+            Some(startup) => stop.with_startup(startup.clone()),
+            None => stop,
+        })
     } else {
         None
     };
+    if let Some(startup) = &startup {
+        startup.begin(StartupProcess::Terminal)?;
+    }
     let launch = || {
         // Provider records written after this instant belong to this runtime.
         (
@@ -3571,11 +3592,11 @@ async fn spawn_agent_inner(
             )
         }),
     );
-    let recovery_starting = recovery_stop.is_some();
-    if let Some(registration) = recovery_stop {
+    let stop_captured = captured_stop.is_some();
+    if let Some(registration) = captured_stop {
         child.retain_recovery_stop(config.clone(), registration);
     }
-    if publication == SpawnPublication::Synchronous || recovery_starting {
+    if publication == SpawnPublication::Synchronous || recovering {
         if let Some(guard) = codex_attach_guard.as_mut() {
             // StartingCodexTui now owns joined PTY + owner cleanup on every error.
             guard.attached();
@@ -3633,7 +3654,7 @@ async fn spawn_agent_inner(
         }
     };
     #[cfg(windows)]
-    if recovery_starting {
+    if stop_captured {
         child.retain_recovery_job(job_object.take());
     }
     let mut reader = pair
@@ -3687,7 +3708,7 @@ async fn spawn_agent_inner(
         terminal_runtime
     };
     let terminal_sessions = &app_state.terminal_sessions;
-    let runtime_generation = if recovery_starting {
+    let runtime_generation = if stop_captured {
         terminal_sessions
             .start_or_replace_runtime_captured(
                 &config.session_id,

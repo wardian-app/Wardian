@@ -1,6 +1,7 @@
 //! Retained stop fences for captured Codex and Pi PTY/background runtimes.
 //! Lifecycle callers register synchronously before their first await. A waiter
 //! never owns the child handles; only observed exit releases the process fence.
+use crate::spawn_operations::startup::{StartupAttempt, StartupProcess};
 use crate::state::terminal_session::{TerminalBrokerError, TerminalSessionBroker};
 use crate::state::ActiveAgent;
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ struct Entry {
     tree_exited: std::sync::atomic::AtomicBool,
     codex_owner: Option<crate::delivery::native_broker::CapturedCodexStop>,
     recovery_owner: Option<RecoveryOwner>,
+    startup: Option<Arc<StartupAttempt>>,
     writer_exit: Mutex<Option<Arc<crate::delivery::codex_shared::CodexThreadExit>>>,
     thread_id: Option<String>,
     executor: Option<tokio::runtime::Handle>,
@@ -114,6 +116,7 @@ fn prepare_with_timeout(
         pause_confirmation: None,
         codex_owner: None,
         recovery_owner: None,
+        startup: None,
         executor: tokio::runtime::Handle::try_current().ok(),
     })
 }
@@ -129,10 +132,17 @@ pub(crate) struct StopRegistration {
     pause_confirmation: Option<(i64, PauseTarget)>,
     codex_owner: Option<crate::delivery::native_broker::CapturedCodexStop>,
     recovery_owner: Option<RecoveryOwner>,
+    startup: Option<Arc<StartupAttempt>>,
     executor: Option<tokio::runtime::Handle>,
 }
 
 impl StopRegistration {
+    /// Report this runtime's exact exit to its cancellable launch attempt.
+    pub(crate) fn with_startup(mut self, startup: Arc<StartupAttempt>) -> Self {
+        self.startup = Some(startup);
+        self
+    }
+
     /// Dispose the exact provisional daemon only after this captured TUI joins.
     /// A failed join retains this obligation with the same retryable stop.
     pub(crate) fn with_recovery_owner(
@@ -234,6 +244,7 @@ impl StopRegistration {
             tree_exited: std::sync::atomic::AtomicBool::new(false),
             codex_owner: self.codex_owner,
             recovery_owner: self.recovery_owner,
+            startup: self.startup,
             writer_exit: Mutex::new(None),
             thread_id,
             executor: self.executor,
@@ -507,7 +518,9 @@ fn start(entry: &Arc<Entry>, allow_captured: bool) {
                     terminal.terminate(&worker.keys[0].1)?;
                 }
                 worker.terminal_complete.store(true, std::sync::atomic::Ordering::Release);
-                if worker.recovery_owner.is_some() {
+                if worker.recovery_owner.is_some()
+                    || worker.startup.is_some()
+                {
                     stop_recovery_runtime(&worker, agent)?;
                 } else if worker.prior_hold.is_some() || worker.codex_owner.is_some() {
                     stop_held_runtime(&worker, agent)?;
@@ -551,6 +564,13 @@ fn start(entry: &Arc<Entry>, allow_captured: bool) {
             // Terminal cleanup (when captured) and every child exit completed
             // before ActiveAgent Drop and release of the retained stop fence.
             drop(runtime.take());
+            if let Some(startup) = &worker.startup {
+                // Windows proves the whole tree through its Job Object. Elsewhere
+                // the joined child is the terminal's session leader.
+                if !cfg!(windows) || worker.tree_exited.load(std::sync::atomic::Ordering::Acquire) {
+                    startup.joined(StartupProcess::Terminal);
+                }
+            }
             Ok(())
         })).unwrap_or_else(|_| Err("Codex stop worker panicked; runtime and fence retained".into()));
         match result {

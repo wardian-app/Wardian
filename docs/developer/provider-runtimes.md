@@ -500,7 +500,27 @@ processes and exited job members, and reports process counts, CPU time in
 microseconds, and operation counts since launch. The field is `null` when
 accounting is unavailable. It contains no process identifiers or paths.
 
-Codex can gate its listener on a cold private state-index backfill. On Windows,
+Codex can gate its listener on a cold private state-index backfill. How long the
+owner waits depends on why it started, reported as `socket_wait_policy`:
+
+- `interactive` covers restart, resume and restore. It uses the ordinary
+  120-second limit and the bounded checkpoint grace described below.
+- `queued` covers a queued send. Only the deadline admitted with that send ends it.
+- `first_registration` covers a durable spawn of a new agent, whose home has to
+  index the whole shared history. It has no time limit. Checkpoints can be
+  minutes apart on large or compressed history, and CPU, I/O or missing counters
+  cannot show that Codex stalled. The timing line reports them as diagnostics
+  only. Cloning has no cancellable operation, so it keeps the `interactive` rule.
+
+Child exit, cancellation, shutdown and loss of the conversation lease end every
+wait. While an ordinary owner starts, Wardian renews its exact conversation lease
+every 60 seconds, so a long start cannot outlive the 20-minute lease.
+
+`agent spawn-cancel` ends a first registration. The
+[durable spawn spec](../specs/2026-11-10-durable-agent-spawn.md#first-codex-registration)
+defines how it is arbitrated against publication and what counts as stopped.
+
+For an `interactive` start on Windows,
 the owner can wait at most 60 seconds beyond the ordinary socket deadline
 while it observes strictly advancing checkpoints from that launch's initially
 absent private state database. Checkpoints must come from the same file

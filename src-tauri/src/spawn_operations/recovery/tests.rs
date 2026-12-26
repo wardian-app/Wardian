@@ -523,21 +523,22 @@ async fn exercise_guarded_registration(case: Option<&str>) {
         .unwrap();
     let worker = finish_prepared_operation(
         &state,
-        WorkerOutcomeGuard {
-            operation_id: keys.0.clone(),
-            attempt_id: keys.1.clone(),
-            terminal: false,
-        },
+        WorkerOutcomeGuard::new(&keys.0, &keys.1),
         prepared,
         Some(bootstrap),
-        |mut prepared, recovery, keys| async move {
+        |mut prepared, recovery, startup| async move {
             calls.set(calls.get() + 1);
             assert_eq!(
-                agent_spawn::get(&keys.0).unwrap().unwrap().state,
+                agent_spawn::get(&startup.operation_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
                 AgentSpawnState::Launching
             );
-            assert!(!agent_spawn::mark_launching(&keys.0, &keys.1).unwrap());
-            let inherited = bootstrap_prepared_agent_spawn(&mut prepared, Some(&keys), recovery)
+            assert!(
+                !agent_spawn::mark_launching(&startup.operation_id, &startup.attempt_id).unwrap()
+            );
+            let inherited = bootstrap_prepared_agent_spawn(&mut prepared, Some(&startup), recovery)
                 .await
                 .unwrap()
                 .unwrap();
@@ -560,7 +561,7 @@ async fn exercise_guarded_registration(case: Option<&str>) {
                 CORRECTED_MODEL
             );
             assert_eq!(
-                agent_spawn::plan(&keys.0)
+                agent_spawn::plan(&startup.operation_id)
                     .unwrap()
                     .unwrap()
                     .provider_session_id
@@ -796,15 +797,11 @@ async fn exercise_guarded_registration(case: Option<&str>) {
     wardian_core::conversation_lease::save_leases(&leases).unwrap();
     finish_prepared_operation(
         &state,
-        WorkerOutcomeGuard {
-            operation_id: expired.operation_id.clone(),
-            attempt_id: expired.accepted_attempt_id.clone(),
-            terminal: false,
-        },
+        WorkerOutcomeGuard::new(&expired.operation_id, &expired.accepted_attempt_id),
         prepared,
         Some(bootstrap),
-        |mut prepared, recovery, keys| async move {
-            bootstrap_prepared_agent_spawn(&mut prepared, Some(&keys), recovery).await?;
+        |mut prepared, recovery, startup| async move {
+            bootstrap_prepared_agent_spawn(&mut prepared, Some(&startup), recovery).await?;
             panic!("an expired acquisition cannot create a recovery rollout");
         },
     )

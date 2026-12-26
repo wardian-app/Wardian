@@ -14,6 +14,8 @@ pub(crate) struct CodexBackgroundPreparation<'a> {
 enum ColdOwnerAdmission {
     #[default]
     Interactive,
+    /// A new agent, whose private Codex home has never been indexed.
+    FirstRegistration(Arc<StartupAttempt>),
     Registered {
         queued: QueuedCodexStart,
         registered: Box<RegisteredProcessStart>,
@@ -70,8 +72,9 @@ impl QueuedCodexStart {
 }
 use crate::delivery::codex_shared::{
     CodexSettingsUpdate, CodexSharedError, CodexSharedOwner, CodexSharedReceipt, CodexThreadExit,
-    CodexTuiAttachment, CodexTurnActivity,
+    CodexTuiAttachment, CodexTurnActivity, StartupWait,
 };
+use crate::spawn_operations::startup::{StartupAttempt, StartupProcess};
 use std::time::Duration;
 
 fn publish_codex_tui_binding(
@@ -209,6 +212,13 @@ impl CapturedCodexStop {
                 .ok_or("Captured Codex owner generation is absent")?,
             on_verified_exit,
         )
+    }
+}
+
+async fn startup_cancelled(startup: Option<&StartupAttempt>) {
+    match startup {
+        Some(startup) => startup.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -560,7 +570,9 @@ impl NativeDeliveryBroker {
     ) -> Result<Arc<CodexSharedOwner>, CodexSharedError> {
         // Capture disposal revisions before the first await or detached spawn.
         let kind = match &admission {
-            ColdOwnerAdmission::Interactive => CodexCreationKind::Attached,
+            ColdOwnerAdmission::Interactive | ColdOwnerAdmission::FirstRegistration(_) => {
+                CodexCreationKind::Attached
+            }
             ColdOwnerAdmission::Registered { .. } => CodexCreationKind::RegisteredDispatch,
         };
         let request = self
@@ -583,7 +595,7 @@ impl NativeDeliveryBroker {
             let agent_id = spec.target_agent_id.clone();
             let generation = spec.generation;
             let registered_ownership = match &admission {
-                ColdOwnerAdmission::Interactive => None,
+                ColdOwnerAdmission::Interactive | ColdOwnerAdmission::FirstRegistration(_) => None,
                 ColdOwnerAdmission::Registered { registered, .. } => {
                     Some(registered.ownership.clone())
                 }
@@ -676,11 +688,18 @@ impl NativeDeliveryBroker {
         request: CodexCreationRequest,
         admission: ColdOwnerAdmission,
     ) -> Result<(Arc<CodexSharedOwner>, bool), CodexSharedError> {
-        let (queued, registered) = match admission {
-            ColdOwnerAdmission::Interactive => (None, None),
-            ColdOwnerAdmission::Registered { queued, registered } => {
-                (Some(queued), Some(*registered))
+        let mut startup = None;
+        let (wait, queued, registered) = match admission {
+            ColdOwnerAdmission::Interactive => (StartupWait::Interactive, None, None),
+            ColdOwnerAdmission::FirstRegistration(attempt) => {
+                startup = Some(attempt);
+                (StartupWait::FirstRegistration, None, None)
             }
+            ColdOwnerAdmission::Registered { queued, registered } => (
+                StartupWait::Queued(queued.deadline),
+                Some(queued),
+                Some(*registered),
+            ),
         };
         #[cfg(test)]
         {
@@ -701,6 +720,7 @@ impl NativeDeliveryBroker {
             tokio::select! {
                 _ = cancelled => {},
                 _ = request.cancelled() => {},
+                _ = startup_cancelled(startup.as_deref()) => {},
             }
         };
         tokio::pin!(cancelled);
@@ -803,6 +823,11 @@ impl NativeDeliveryBroker {
             }
         };
         let start = async {
+            if let Some(startup) = &startup {
+                startup
+                    .begin(StartupProcess::Owner)
+                    .map_err(CodexSharedError::unsupported)?;
+            }
             #[cfg(test)]
             if self
                 .codex_creation_test
@@ -825,15 +850,23 @@ impl NativeDeliveryBroker {
                 &spec,
                 codex_launch_context,
                 recovery_heartbeat,
-                queued_deadline,
+                wait,
                 cancellation,
                 registered,
             )
             .await
         };
         let owner = match start.await {
-            Ok(owner) => owner,
+            Ok(owner) => {
+                if let Some(startup) = &startup {
+                    owner.retain_startup(startup.clone());
+                }
+                owner
+            }
             Err(error) => {
+                if let Some(startup) = &startup {
+                    startup.joined(StartupProcess::Owner);
+                }
                 // start returns only after its child (if any) has exited. A
                 // panic drops the false acknowledgement and leaves the slot
                 // fenced instead of authorizing a second provider process.
@@ -856,6 +889,9 @@ impl NativeDeliveryBroker {
             let revision = request.revision.borrow();
             (|| {
                 if *revision != request.observed_revision
+                    || startup
+                        .as_ref()
+                        .is_some_and(|startup| startup.is_cancelled())
                     || self
                         .shutting_down
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -933,13 +969,18 @@ impl NativeDeliveryBroker {
         spec: NativeSessionSpec,
         codex_launch_context: Option<Arc<crate::utils::codex_home::CodexLaunchContext>>,
         recovery_heartbeat: Option<Arc<crate::commands::agent::LifecycleLeaseHeartbeat>>,
+        startup: Option<Arc<StartupAttempt>>,
     ) -> Result<CodexTuiAttachment, CodexSharedError> {
+        let admission = startup.map_or(
+            ColdOwnerAdmission::Interactive,
+            ColdOwnerAdmission::FirstRegistration,
+        );
         Ok(self
             .create_shared_codex_with_context(
                 spec,
                 codex_launch_context,
                 recovery_heartbeat,
-                ColdOwnerAdmission::default(),
+                admission,
             )
             .await?
             .attachment
@@ -2115,6 +2156,7 @@ mod tests {
                             },
                             None,
                             Some(heartbeat),
+                            None,
                         )
                         .await
                 })

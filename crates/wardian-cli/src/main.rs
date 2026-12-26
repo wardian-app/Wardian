@@ -225,7 +225,6 @@ fn resolve_conversation_agent_target(target: &str) -> Result<String, CliError> {
 // ---------------------------------------------------------------------------
 // wardian agent
 // ---------------------------------------------------------------------------
-
 fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
     match &args.command {
         Some(AgentCommand::Show { target }) => handle_show(target.as_deref(), &args),
@@ -266,7 +265,8 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
             | AgentCommand::SpawnStatus { .. }
             | AgentCommand::SpawnWait { .. }
             | AgentCommand::SpawnRecover { .. }
-            | AgentCommand::SpawnAbandon { .. }),
+            | AgentCommand::SpawnAbandon { .. }
+            | AgentCommand::SpawnCancel { .. }),
         ) => agent_spawn::dispatch(command, &args),
         Some(AgentCommand::Update {
             target,

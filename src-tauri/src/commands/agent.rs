@@ -64,9 +64,9 @@ use agent_naming::{
     generated_agent_name, persisted_agent_session_names, resolve_requested_spawn_session_name,
     validate_agent_name,
 };
-use codex_onboarding::register_new_agent;
 #[cfg(test)]
 pub(crate) use codex_onboarding::RecoveryPendingRegistration;
+use codex_onboarding::{register_new_agent, AgentRegistrationOptions};
 pub(crate) use codex_onboarding::{
     rollback_captured_recovery, rollback_provisional_codex, RegisteredAgentSpawn,
 };
@@ -1299,14 +1299,6 @@ enum AgentOrderPlacement<'a> {
     After(&'a str),
 }
 
-struct AgentRegistrationOptions<'a> {
-    clone_name_base: Option<&'a str>,
-    reserved_session_name: Option<&'a str>,
-    name_claim_owner_id: Option<&'a str>,
-    placement: AgentOrderPlacement<'a>,
-    emit_roster_update: bool,
-}
-
 fn new_agent_order_placement_for_setting(value: &str) -> AgentOrderPlacement<'static> {
     match value.trim() {
         "bottom" => AgentOrderPlacement::Bottom,
@@ -2424,6 +2416,7 @@ pub async fn clone_agent(
             name_claim_owner_id: Some(&name_claim_owner_id),
             placement: AgentOrderPlacement::After(&source_session_id),
             emit_roster_update: false,
+            startup: None,
         },
         None,
         None,
