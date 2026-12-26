@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -85,6 +85,13 @@ const disabledSetupCheck = {
   setup_command: null,
 } satisfies RemoteSetupCheckResult;
 
+const occupiedPort = "Loopback port 41241 is already in use.";
+const blockedGatewayCheck = {
+  ...readySetupCheck,
+  overall_status: "needs_action",
+  checks: [{ id: "local_gateway_bind", label: "Wardian local gateway", status: "error", message: occupiedPort, details: null }],
+} satisfies RemoteSetupCheckResult;
+
 describe("RemoteAccessSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -113,6 +120,59 @@ describe("RemoteAccessSettings", () => {
           return null;
       }
     });
+  });
+
+  it("shows a gateway bind failure and clears it after automatic recovery", async () => {
+    let bindFailure: string | null = occupiedPort;
+    let setupCheck: RemoteSetupCheckResult = blockedGatewayCheck;
+    const invokeDefaults = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (command, options) => {
+      if (command === "load_remote_gateway_bind_failure") return bindFailure;
+      if (command === "load_remote_setup_check") return setupCheck;
+      return invokeDefaults(command, options);
+    });
+    vi.useFakeTimers();
+    try {
+      render(<RemoteAccessSettings />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText("Retrying")).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent(occupiedPort);
+      expect(within(screen.getByLabelText("Remote setup checks")).getByText(occupiedPort)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Create pairing code" })).toBeDisabled();
+
+      bindFailure = "Remote gateway could not bind 127.0.0.1:41241. Access denied.";
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(screen.getByRole("alert")).toHaveTextContent(bindFailure);
+      expect(screen.queryByLabelText("Remote setup checks")).toBeNull();
+
+      bindFailure = null;
+      setupCheck = readySetupCheck;
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByText(occupiedPort)).toBeNull();
+      expect(screen.getByText("The HTTPS remote gateway is reachable.")).toBeVisible();
+      expect(screen.getByText("Enabled")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Create pairing code" })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes a setup check that reports an earlier bind failure after recovery", async () => {
+    let finishStaleCheck!: (value: RemoteSetupCheckResult) => void;
+    const staleCheck = new Promise<RemoteSetupCheckResult>((resolve) => { finishStaleCheck = resolve; });
+    const setupResult = vi.fn().mockReturnValueOnce(staleCheck).mockResolvedValue(readySetupCheck);
+    const invokeDefaults = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((command, options) => command === "load_remote_setup_check"
+      ? setupResult() : invokeDefaults(command, options));
+    render(<RemoteAccessSettings />);
+    expect(await screen.findByText("Enabled")).toBeVisible();
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("load_remote_gateway_bind_failure"));
+
+    await act(async () => { finishStaleCheck(blockedGatewayCheck); });
+    expect(await screen.findByText("The HTTPS remote gateway is reachable.")).toBeVisible();
+    expect(screen.queryByText(occupiedPort)).toBeNull();
+    expect(setupResult).toHaveBeenCalledTimes(2);
   });
 
   it("shows the full-control warning before creating a pairing offer", async () => {

@@ -43,7 +43,9 @@ struct TailscaleServeHandler {
     proxy: Option<String>,
 }
 
-pub async fn load_remote_setup_check() -> RemoteSetupCheckResult {
+pub async fn load_remote_setup_check(
+    listener: &super::listener::RemoteListener,
+) -> RemoteSetupCheckResult {
     let config = match crate::remote::storage::load_remote_config() {
         Ok(config) => config,
         Err(error) => {
@@ -103,7 +105,7 @@ pub async fn load_remote_setup_check() -> RemoteSetupCheckResult {
         Some(format!("{}:{}", config.loopback_host, config.loopback_port)),
     )];
 
-    checks.push(local_gateway_check(&config).await);
+    checks.push(local_gateway_check(&config, listener.bind_failure(&config).await).await);
 
     let status_output = run_tailscale_json(&["status", "--json"]).await;
     let inferred_origin = match status_output {
@@ -320,7 +322,19 @@ fn serve_host_matches(host: &str, expected_host: Option<&str>) -> bool {
         || host.eq_ignore_ascii_case(&format!("{expected_host}:443"))
 }
 
-async fn local_gateway_check(config: &RemoteGatewayConfig) -> RemoteSetupCheck {
+async fn local_gateway_check(
+    config: &RemoteGatewayConfig,
+    bind_failure: Option<String>,
+) -> RemoteSetupCheck {
+    if let Some(failure) = bind_failure {
+        return check(
+            "local_gateway_bind",
+            "Wardian local gateway",
+            RemoteSetupCheckStatus::Error,
+            &failure,
+            None,
+        );
+    }
     let url = format!(
         "http://{}:{}/remote/api/health",
         config.loopback_host, config.loopback_port
@@ -476,6 +490,15 @@ mod tests {
             gateway_identity_public_key: "pub".to_string(),
             gateway_identity_fingerprint: "fp".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn local_gateway_setup_check_reports_the_bind_failure() {
+        let failure = "Loopback port 41241 is already in use.";
+        let status = local_gateway_check(&config(), Some(failure.into())).await;
+        assert_eq!(status.id, "local_gateway_bind");
+        assert_eq!(status.status, RemoteSetupCheckStatus::Error);
+        assert_eq!(status.message, failure);
     }
 
     #[test]
