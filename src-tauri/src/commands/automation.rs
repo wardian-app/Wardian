@@ -1831,13 +1831,7 @@ pub async fn schedule_resume(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn schedule_remove(app: AppHandle, id: String) -> Result<(), String> {
-    mutate_schedules(|schedules| {
-        let before = schedules.len();
-        schedules.retain(|schedule| schedule.id != id);
-        let changed = schedules.len() != before;
-        Ok(((), changed))
-    })
-    .map_err(|error| error.to_string())?;
+    wardian_core::schedule::remove_schedule(&id).map_err(|error| error.to_string())?;
     emit_schedules_updated(&app);
     Ok(())
 }

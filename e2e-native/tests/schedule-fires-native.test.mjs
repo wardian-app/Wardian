@@ -99,7 +99,7 @@ function automationRunDirectories(home, blueprintId) {
   const base = path.join(home, "logs", "automations", blueprintId);
   if (!fs.existsSync(base)) return [];
   return fs.readdirSync(base, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
     .map((entry) => entry.name);
 }
 

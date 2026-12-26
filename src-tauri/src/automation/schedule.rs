@@ -87,8 +87,14 @@ pub fn resolve_fire(req: &FireRequest) -> Result<ResolvedFire, String> {
 }
 
 enum PreparedFire {
-    Launch(Box<RunState>),
+    Launch(Box<PreparedLaunch>),
     Settled,
+}
+
+struct PreparedLaunch {
+    request: FireRequest,
+    resolved: ResolvedFire,
+    state: RunState,
 }
 
 /// Prepare the checkpoint while the persisted occurrence is exclusively held.
@@ -96,13 +102,15 @@ enum PreparedFire {
 fn prepare_fire(
     request: &FireRequest,
     run_root: &std::path::Path,
-    resolved: Result<&ResolvedFire, &str>,
+    resolved: Result<ResolvedFire, String>,
+    retry: &mut Option<PreparedLaunch>,
 ) -> std::io::Result<Option<PreparedFire>> {
-    prepare_pending_fire(&request.run_id, |request| {
+    let claimed = prepare_pending_fire(&request.run_id, |request| {
         let failed = staged_failure_root(request, run_root)?;
         if failed.try_exists()? {
+            *retry = None;
             publish_staged_failure(request, run_root, &failed)?;
-            return Ok(PreparedFire::Settled);
+            return Ok(());
         }
 
         if let Some(state) = read_checkpoint(run_root).map_err(std::io::Error::other)? {
@@ -113,8 +121,22 @@ fn prepare_fire(
             }
             if state.status == RunStatus::Running {
                 let complete = match read_events(run_root) {
-                    Ok(events) => Engine::validate_event_sequence(&events)
-                        .is_ok_and(|next_seq| next_seq >= state.next_seq),
+                    Ok(events) => {
+                        let complete = Engine::validate_event_sequence(&events)
+                            .is_ok_and(|next_seq| next_seq >= state.next_seq);
+                        if complete
+                            && events.len() == 1
+                            && matches!(&events[0].kind, EventKind::RunStarted { .. })
+                            && retry.as_ref().is_some_and(|launch| {
+                                &launch.request == request && launch.state == state
+                            })
+                        {
+                            // This scheduler published the exact initial checkpoint
+                            // but could not retire the intent. It still owes the handoff.
+                            return Ok(());
+                        }
+                        complete
+                    }
                     Err(EngineError::Serde(error)) if !error.is_io() => false,
                     Err(error) => return Err(std::io::Error::other(error)),
                 };
@@ -130,17 +152,19 @@ fn prepare_fire(
                     publish_staged_failure(request, run_root, &failed)?;
                 }
             }
-            return Ok(PreparedFire::Settled);
+            *retry = None;
+            return Ok(());
         }
 
+        *retry = None;
         // The persisted intent has not crossed the driver boundary. Preserve
         // any incomplete directory from an earlier prepare, even a torn journal.
         if run_root.try_exists()? {
             std::fs::rename(run_root, staging_run_root(run_root)?)?;
         }
         let staged = staging_run_root(run_root)?;
-        let result = match resolved {
-            Ok(resolved) => runs::prepare_new_scheduled_run_with_assignments(
+        let result = resolved.and_then(|resolved| {
+            let state = runs::prepare_new_scheduled_run_with_assignments(
                 &resolved.blueprint,
                 &resolved.run_id,
                 &staged,
@@ -150,22 +174,31 @@ fn prepare_fire(
                 &resolved.assignments,
                 &request.schedule_id,
                 resolved.input.clone(),
-            ),
-            Err(message) => Err(message.into()),
-        };
+            )?;
+            Ok(PreparedLaunch {
+                request: request.clone(),
+                resolved,
+                state,
+            })
+        });
 
         match result {
-            Ok(state) => {
+            Ok(launch) => {
                 publish_prepared_schedule_run(&staged, run_root)?;
-                Ok(PreparedFire::Launch(Box::new(state)))
+                *retry = Some(launch);
             }
             Err(message) => {
                 let failed = stage_schedule_launch_failure(request, run_root, &message)?;
                 publish_staged_failure(request, run_root, &failed)?;
-                Ok(PreparedFire::Settled)
             }
         }
-    })
+        Ok(())
+    })?;
+    Ok(claimed.map(|()| {
+        retry.take().map_or(PreparedFire::Settled, |launch| {
+            PreparedFire::Launch(Box::new(launch))
+        })
+    }))
 }
 
 fn stage_schedule_launch_failure(
@@ -223,14 +256,22 @@ fn staged_failure_root(
     Ok(schedule_preparation_directory(run_root)?.join(format!("{}-failed", request.run_id)))
 }
 
-async fn fire_request(app: &AppHandle, req: &FireRequest) {
+async fn fire_request(
+    app: &AppHandle,
+    req: &FireRequest,
+    prepared: &mut HashMap<String, PreparedLaunch>,
+) {
     let Some(run_root) = wardian_core::paths::automation_run_dir(&req.blueprint_id, &req.run_id)
     else {
         return;
     };
-    let resolved = resolve_fire(req);
-    let run_state = match prepare_fire(req, &run_root, resolved.as_ref().map_err(String::as_str)) {
-        Ok(Some(PreparedFire::Launch(run_state))) => run_state,
+    let mut retry = prepared.remove(&req.run_id);
+    let PreparedLaunch {
+        resolved,
+        state: run_state,
+        ..
+    } = match prepare_fire(req, &run_root, resolve_fire(req), &mut retry) {
+        Ok(Some(PreparedFire::Launch(launch))) => *launch,
         Ok(Some(PreparedFire::Settled)) => {
             mark_finished_from_checkpoint(&req.schedule_id, &req.run_id, &run_root);
             runs::emit_automation_inbox_update_with_name(app, &req.name, &run_root);
@@ -239,14 +280,14 @@ async fn fire_request(app: &AppHandle, req: &FireRequest) {
         }
         Ok(None) => return,
         Err(error) => {
+            if let Some(launch) = retry {
+                prepared.insert(req.run_id.clone(), launch);
+            }
             crate::utils::logging::log_debug(&format!(
                 "[automation] scheduled occurrence remains pending: {error}"
             ));
             return;
         }
-    };
-    let Ok(resolved) = resolved else {
-        return;
     };
     crate::utils::logging::log_debug(&format!(
         "[automation] scheduler firing '{}' -> blueprint {} run {}",
@@ -272,7 +313,7 @@ async fn fire_request(app: &AppHandle, req: &FireRequest) {
         let result = runs::drive_started_run_with_catalog_and_assignments(
             Some(app_for_run),
             resolved.blueprint,
-            *run_state,
+            run_state,
             resolved.run_root,
             resolved.workspace,
             resolved.provider,
@@ -399,6 +440,7 @@ pub async fn start_scheduler(app: AppHandle) {
 
     let app_clone = app.clone();
     let handle = tokio::spawn(async move {
+        let mut prepared = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(TICK_SECS)).await;
             let state = app_clone.state::<crate::state::AppState>();
@@ -416,8 +458,9 @@ pub async fn start_scheduler(app: AppHandle) {
                     continue;
                 }
             };
+            prepared.retain(|run_id, _| fires.iter().any(|request| &request.run_id == run_id));
             for req in &fires {
-                fire_request(&app_clone, req).await;
+                fire_request(&app_clone, req, &mut prepared).await;
             }
             if changed {
                 let _ = app_clone.emit("schedules-updated", ());
@@ -636,18 +679,25 @@ edges:
         assert_eq!(request.run_id, original_id);
         let resolved = resolve_fire(request).unwrap();
         let run_root = resolved.run_root.clone();
-        let Some(PreparedFire::Launch(run_state)) =
-            prepare_fire(request, &run_root, Ok(&resolved)).unwrap()
+        let Some(PreparedFire::Launch(launch)) =
+            prepare_fire(request, &run_root, Ok(resolved), &mut None).unwrap()
         else {
             panic!("recovered occurrence should prepare its original checkpoint");
         };
-        assert!(prepare_fire(request, &run_root, Ok(&resolved))
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare_fire(request, &run_root, resolve_fire(request), &mut None)
+                .unwrap()
+                .is_none()
+        );
+        let PreparedLaunch {
+            resolved,
+            state: run_state,
+            ..
+        } = *launch;
         runs::drive_started_run_with_catalog_and_assignments(
             None,
             resolved.blueprint,
-            *run_state,
+            run_state,
             resolved.run_root,
             resolved.workspace,
             resolved.provider,
@@ -662,6 +712,54 @@ edges:
         assert_eq!(state.status, RunStatus::Completed);
         assert_eq!(state.registry["trigger"]["output"]["symbol"], "SPY");
         assert!(state.node_output("analyze").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_intent_replacement_can_retry_the_same_published_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::um::winnt::FILE_SHARE_READ;
+
+        let home = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(home.path(), &mock_script_path());
+        let blueprint = seed_blueprint(home.path(), "sched-test", SCHEDULED_BLUEPRINT);
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        mutate_schedules(|schedules| {
+            schedules.push(schedule(false, now));
+            Ok(((), true))
+        })
+        .unwrap();
+        let (fires, _) = persist_tick(now).unwrap();
+        let request = &fires[0];
+        let resolved = resolve_fire(request).unwrap();
+        let root = resolved.run_root.clone();
+        let schedules = wardian_core::paths::schedules_path().unwrap();
+        // Deny delete sharing so only the final replacement fails.
+        let open_store = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(schedules)
+            .unwrap();
+        let mut retry = None;
+        assert!(prepare_fire(request, &root, Ok(resolved), &mut retry).is_err());
+        drop(open_store);
+        let initial = read_checkpoint(&root).unwrap().unwrap();
+        assert_eq!(initial.status, RunStatus::Running);
+        assert!(retry.is_some());
+        assert_eq!(persist_tick(now + 1).unwrap().0, fires);
+
+        std::fs::remove_file(blueprint).unwrap();
+        let Some(PreparedFire::Launch(launch)) =
+            prepare_fire(request, &root, resolve_fire(request), &mut retry).unwrap()
+        else {
+            panic!("the exact published start should still be eligible");
+        };
+        assert_eq!(launch.state, initial);
+        assert_eq!(launch.resolved.provider, "mock");
+        assert_eq!(launch.resolved.blueprint.id, "sched-test");
+        assert!(retry.is_none());
+        assert_eq!(read_events(&root).unwrap().len(), 1);
+        assert!(persist_tick(now + 2).unwrap().0.is_empty());
     }
 
     #[test]
@@ -687,11 +785,12 @@ edges:
         std::fs::write(root.join("events.jsonl"), fragment).unwrap();
 
         reconcile_persisted_startup(now + 1).unwrap();
-        let Some(PreparedFire::Launch(state)) = prepare_fire(request, root, Ok(&resolved)).unwrap()
+        let Some(PreparedFire::Launch(launch)) =
+            prepare_fire(request, root, resolve_fire(request), &mut None).unwrap()
         else {
             panic!("pre-dispatch intent should still be recoverable");
         };
-        assert_eq!(state.run_id, request.run_id);
+        assert_eq!(launch.state.run_id, request.run_id);
         let events = read_events(root).unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0].kind, EventKind::RunStarted { .. }));
@@ -705,9 +804,11 @@ edges:
             std::fs::read_to_string(quarantined.join("events.jsonl")).unwrap(),
             fragment
         );
-        assert!(prepare_fire(request, root, Ok(&resolved))
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare_fire(request, root, resolve_fire(request), &mut None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -766,7 +867,7 @@ edges:
             reconcile_persisted_startup(now + 1).unwrap();
         }
         assert!(matches!(
-            prepare_fire(request, root, Ok(&resolved)).unwrap(),
+            prepare_fire(request, root, resolve_fire(request), &mut None).unwrap(),
             Some(PreparedFire::Settled)
         ));
         let state = read_checkpoint(root).unwrap().unwrap();
@@ -785,9 +886,11 @@ edges:
         assert!(std::fs::read(quarantined.join("events.jsonl"))
             .unwrap()
             .ends_with(fragment));
-        assert!(prepare_fire(request, root, Ok(&resolved))
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare_fire(request, root, resolve_fire(request), &mut None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

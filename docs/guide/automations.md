@@ -135,7 +135,8 @@ that run or show its interruption in history. A run that may have started
 keeps its recorded outcome and is never started again automatically. When
 scheduled runs overlap, the schedule shows the latest occurrence's status.
 Pausing or removing a schedule cancels recorded occurrences that are still
-waiting to launch.
+waiting to launch. Removing a schedule by ID also cancels its pending final
+occurrence after the schedule has advanced past its last slot.
 
 Agent selection also scopes this view. With no agents selected, Monitor and the
 left automation rail show all automation activity. With one or more agents

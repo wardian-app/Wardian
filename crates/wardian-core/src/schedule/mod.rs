@@ -522,6 +522,21 @@ pub fn mutate_schedules<T>(
     })
 }
 
+/// Remove the schedule and veto any occurrence that has yet to hand off.
+/// A final occurrence may still be pending after automatic schedule removal.
+pub fn remove_schedule(id: &str) -> std::io::Result<usize> {
+    mutate_schedule_file(|file| {
+        let scheduled = file.schedules.len();
+        let pending = file.pending.len();
+        file.schedules.retain(|schedule| schedule.id != id);
+        file.pending.retain(|request| request.schedule_id != id);
+        file.latest.remove(id);
+        let removed =
+            (scheduled - file.schedules.len()).max(usize::from(pending != file.pending.len()));
+        Ok((removed, removed != 0))
+    })
+}
+
 fn mutate_schedule_file<T>(
     mutate: impl FnOnce(&mut ScheduleFile) -> std::io::Result<(T, bool)>,
 ) -> std::io::Result<T> {
@@ -1037,6 +1052,32 @@ mod tests {
             .is_none());
         }
         assert_eq!(load_schedules()[0].last_run_status, None);
+    }
+
+    #[test]
+    fn operator_removal_vetoes_a_pending_final_occurrence_after_automatic_removal() {
+        let _home = TestHome::new();
+        let due = 1_800_000_000_000;
+        let mut schedule = sample_schedule("final-fire");
+        schedule.schedule.schedule_type = "one_time".into();
+        schedule.next_run_epoch_ms = Some(due);
+        mutate_schedules(|schedules| {
+            schedules.push(schedule);
+            Ok(((), true))
+        })
+        .unwrap();
+
+        let (fires, _) = persist_tick(due).unwrap();
+        assert_eq!(fires.len(), 1);
+        assert!(load_schedules().is_empty());
+        assert_eq!(remove_schedule("final-fire").unwrap(), 1);
+        assert_eq!(remove_schedule("final-fire").unwrap(), 0);
+        assert!(persist_tick(due + 1).unwrap().0.is_empty());
+        assert!(prepare_pending_fire::<()>(&fires[0].run_id, |_| panic!(
+            "the pending final occurrence was removed"
+        ))
+        .unwrap()
+        .is_none());
     }
 
     #[test]
