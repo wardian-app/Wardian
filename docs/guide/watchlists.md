@@ -52,7 +52,7 @@ Click the **gear icon** (⚙) in the watchlist header to open the column picker.
 | Status | Off | Current agent status label |
 | Query Count | Off | Number of prompts sent this session |
 | Uptime | Off | Time since the agent process started |
-| Provider / Model | Off | Provider name and model identifier |
+| Provider | Off | Provider name. Sorting by this column also orders agents by model within each provider |
 | Last Queried | On | Time elapsed since the last user prompt was sent |
 
 ### Sorting

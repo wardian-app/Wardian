@@ -823,9 +823,10 @@ export default function AgentWatchlist({
     const statusColor = getStatusColorClass(status);
     const metrics = telemetry[agentId];
     const observed = observedModelFor(agent, metrics, offAgentIds.has(agentId));
-    const showModel = observed || showProvider;
-    const modelName = observedModelName(observed, agent.model);
-    const modelDetail = observedModelDetails(observed, agent.model || "Provider default");
+    // The model has no visible label in the row; assistive technology gets it as the description.
+    const modelDescription = observed || showProvider
+      ? `${observedModelName(observed, agent.model)}. ${observedModelDetails(observed, agent.model || "Provider default")}`
+      : undefined;
     const team = teams.find((candidate) => candidate.agentIds.includes(agentId));
     const isDragTarget = dropTarget?.type === "agent" && dropTarget.agentId === agentId && draggedAgentId !== agentId;
     const isBeingDragged = isDragging && draggedAgentId === agentId;
@@ -907,7 +908,7 @@ export default function AgentWatchlist({
         onContextMenu={(e) => handleContextMenu(e, agentId)}
         tabIndex={0}
         aria-label={`Agent ${agent.session_name}`}
-        aria-description={showModel ? modelName + ". " + modelDetail : undefined}
+        aria-description={modelDescription}
         data-selected={isSelected ? "true" : "false"}
         className={`watchlist-row ${isSelected ? "selected" : ""} ${isDragTarget ? `drag-over-${dropTarget?.type === "agent" ? dropTarget.position : "before"}` : ""} ${isNestedTeamDropTarget ? "bg-[var(--color-wardian-accent)]/10" : ""} ${isBeingDragged ? "opacity-50" : ""} ${options.nested ? "ml-2 border-l border-wardian-border/40" : ""} select-none`}
         style={{ gridTemplateColumns: gridTemplate }}
@@ -1002,14 +1003,6 @@ export default function AgentWatchlist({
           );
           return null;
         })}
-        {showModel && (
-          <span
-            className="col-start-2 col-end-[-1] -mt-1.5 min-w-0 text-[10px] text-muted-neutral [overflow-wrap:anywhere]"
-            title={modelName + " · " + modelDetail}
-          >
-            {modelName}
-          </span>
-        )}
       </div>
     );
   };

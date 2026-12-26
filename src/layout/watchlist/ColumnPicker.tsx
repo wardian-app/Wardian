@@ -5,7 +5,7 @@ const COLUMN_LABELS: Record<OptionalColumnId, string> = {
   status_label: "Status",
   query_count: "Query Count",
   uptime: "Uptime",
-  provider_model: "Provider / Model",
+  provider_model: "Provider",
   last_queried: "Last Queried",
 };
 

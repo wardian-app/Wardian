@@ -607,14 +607,12 @@ test.describe("Custom Agent Clone", () => {
     }, model);
     const form = page.locator("form").filter({ has: page.getByLabel("Provider", { exact: true }) });
     await changeModel("claude-sonnet-4-6");
-    await expect(sourceRow.getByText("claude-sonnet-4-6", { exact: true })).toBeVisible();
+    await expect(sourceRow).toHaveAccessibleDescription(/^claude-sonnet-4-6\. /);
     await changeModel("claude-opus-4-6");
-    const rowModel = sourceRow.getByText("claude-opus-4-6", { exact: true });
     const modelReadout = form.locator("summary").filter({ hasText: /^claude-opus-4-6$/ });
     const detail = "Reported on the last turn. Saved model: Provider default.";
-    await expect(rowModel).toBeVisible();
-    await expect(rowModel).toHaveAttribute("title", "claude-opus-4-6 · " + detail);
     await expect(sourceRow).toHaveAccessibleDescription("claude-opus-4-6. " + detail);
+    await expect(sourceRow).not.toContainText("claude-");
     await expect(modelReadout).toBeVisible();
     await expect(form.getByText(detail, { exact: true })).not.toBeVisible();
     const screenshots = process.env.WARDIAN_MODEL_READOUT_SCREENSHOTS;

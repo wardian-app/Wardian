@@ -211,9 +211,10 @@ recent observed primary turn. It may still show the preceding model until
 the next turn. Changing the model in the terminal leaves the saved preference
 and any unsaved edits alone.
 
-The Desktop and Remote Watchlists show the model name. Hover over it for its
-source, or focus the agent row to hear the source with a screen reader. In
-Remote, open the agent and tap the model name for the source. Desktop Chat
+The Desktop agent list does not show the model; focus an agent row to hear a
+reported model and its source with a screen reader. The Remote Watchlist shows
+the model name. Hover over it for its source, or open the agent and tap the
+name. Desktop Chat
 and **Configure** let you expand the model name for the source and saved
 preference. Garden shows the name on the identity card and lists its source and
 saved preference in the identity record.

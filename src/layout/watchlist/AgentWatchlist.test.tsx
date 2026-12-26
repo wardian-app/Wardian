@@ -1430,7 +1430,43 @@ describe('AgentWatchlist', () => {
     expect(screen.queryByText('Up')).not.toBeInTheDocument();
   });
 
-  it('shows observed models by default and reorders by the same model when sorting', () => {
+  it.each([
+    ['observed', 'configured-model', 'observed-model'],
+    ['configured', 'configured-model', undefined],
+    ['default', undefined, undefined],
+  ])('shows no %s model line in team or plain rows', (_, model, observedModel) => {
+    const agents = sampleAgents.map((agent) => ({ ...agent, provider: 'codex', is_off: false, model }));
+    seedProjections({ telemetry: Object.fromEntries(agents.map(({ session_id }) => [session_id, {
+      ...sampleTelemetry['agent-1'],
+      session_id,
+      observed_model: observedModel ? {
+        model: observedModel, source: 'selected' as const, provider: 'codex', provider_session_id: 'conversation', generation: 1,
+      } : undefined,
+    }])) });
+    for (const showProvider of [false, true]) {
+      const columns = defaultPrefs.columns.map((column) =>
+        column.id === 'provider_model' ? { ...column, visible: showProvider } : column);
+      const { unmount } = render(
+        <AgentWatchlist
+          {...defaultProps}
+          agents={agents}
+          offAgentIds={new Set<string>()}
+          teams={[{ id: 'team-1', name: 'Team', agentIds: ['agent-1'] }]}
+          prefs={{ ...defaultPrefs, columns }}
+        />,
+      );
+      for (const name of ['Alpha', 'Beta']) {
+        const row = screen.getByLabelText(`Agent ${name}`);
+        // Status dot, name and one cell per visible column. Anything more adds a grid line.
+        expect(row.children).toHaveLength(2 + columns.filter(({ visible }) => visible).length);
+        expect(row).not.toHaveTextContent(/configured-model|observed-model|Model not reported/);
+      }
+      expect(screen.queryAllByTitle('Codex')).toHaveLength(showProvider ? 2 : 0);
+      unmount();
+    }
+  });
+
+  it('describes models to assistive technology and sorts by them', () => {
     const agents = sampleAgents.map((agent, index) => ({
       ...agent, provider: 'codex', is_off: false, model: index ? 'beta' : 'alpha',
     }));
@@ -1439,7 +1475,6 @@ describe('AgentWatchlist', () => {
     seedProjections({ telemetry: { 'agent-1': metrics } });
     const props = { ...defaultProps, agents, offAgentIds: new Set<string>() };
     const { rerender } = render(<AgentWatchlist {...props} />);
-    expect(screen.getByText('zeta', { exact: true })).toBeVisible();
     expect(screen.getByLabelText('Agent Alpha')).toHaveAccessibleDescription(
       'zeta. Selected in the provider. Saved model: alpha.',
     );
@@ -1452,20 +1487,20 @@ describe('AgentWatchlist', () => {
     rerender(<AgentWatchlist {...props} prefs={prefs} />);
     const order = () => screen.getAllByLabelText(/^Agent (Alpha|Beta)$/).map(row => row.getAttribute('aria-label'));
     expect(order()).toEqual(['Agent Beta', 'Agent Alpha']);
-    expect(screen.getByText('beta', { exact: true })).toBeVisible();
     expect(screen.getByLabelText('Agent Beta')).toHaveAccessibleDescription(
       'beta. Provider has not reported a model. Saved model: beta.',
     );
     rerender(<AgentWatchlist {...props} prefs={prefs} offAgentIds={new Set(['agent-1'])} />);
-    expect(screen.getByText('alpha', { exact: true, selector: 'span' })).toBeVisible();
-    expect(screen.queryByText(/zeta/)).toBeNull();
+    expect(screen.getByLabelText('Agent Alpha')).toHaveAccessibleDescription(
+      'alpha. Provider has not reported a model. Saved model: alpha.',
+    );
     expect(order()).toEqual(['Agent Alpha', 'Agent Beta']);
     rerender(<AgentWatchlist {...props} prefs={prefs} />);
     act(() => seedProjections({ telemetry: {
       'agent-1': { ...metrics, observed_model: { ...observed, source: 'last_turn', model: 'aardvark' } },
     } }));
-    expect(screen.getByText('aardvark', { exact: true })).toHaveAttribute(
-      'title', 'aardvark · Reported on the last turn. Saved model: alpha.',
+    expect(screen.getByLabelText('Agent Alpha')).toHaveAccessibleDescription(
+      'aardvark. Reported on the last turn. Saved model: alpha.',
     );
     expect(order()).toEqual(['Agent Alpha', 'Agent Beta']);
   });
@@ -1493,7 +1528,6 @@ describe('AgentWatchlist', () => {
     );
 
     expect(screen.getByText('Antigravity')).toBeInTheDocument();
-    expect(screen.getByText('planner', { exact: true })).toBeVisible();
   });
 
   describe('drag activation', () => {
