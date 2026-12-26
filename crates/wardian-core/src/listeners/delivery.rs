@@ -40,7 +40,7 @@ impl EventClaim {
     pub fn try_open(runs: &Path, event_id: &str) -> io::Result<Option<Self>> {
         let path = receipt_path(runs, event_id)?;
         if let Some(parent) = path.parent() {
-            crate::atomic_file::create_dir_all_durable(parent)?;
+            crate::atomic_file::create_dir_all_durable(parent, home_of(runs))?;
         }
         let lock = OpenOptions::new()
             .create(true)
@@ -123,6 +123,11 @@ pub fn read_event_receipt(runs: &Path, event_id: &str) -> io::Result<Option<Deli
     read_receipt(&receipt_path(runs, event_id)?)
 }
 
+/// The home that contains `<home>/logs/automations`.
+fn home_of(runs: &Path) -> &Path {
+    runs.ancestors().nth(2).unwrap_or(runs)
+}
+
 fn receipt_path(runs: &Path, event_id: &str) -> io::Result<PathBuf> {
     let valid = event_id.strip_prefix("listener-").is_some_and(|digest| {
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -153,7 +158,8 @@ pub fn listener_preparation_directory(run_root: &Path) -> io::Result<PathBuf> {
         .parent()
         .ok_or_else(|| io::Error::other("listener run has no parent directory"))?;
     let directory = parent.join(".listener-preparations");
-    crate::atomic_file::create_dir_all_durable(&directory)?;
+    let runs = parent.parent().unwrap_or(parent);
+    crate::atomic_file::create_dir_all_durable(&directory, home_of(runs))?;
     Ok(directory)
 }
 

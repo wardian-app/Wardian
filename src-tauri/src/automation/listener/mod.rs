@@ -286,8 +286,10 @@ mod tests {
         });
         subject.runtime.disabled_reason = Some("rate ceiling".into());
         assert!(super::wants_webhook(std::slice::from_ref(&subject)));
+        let answering = arming_fingerprint(std::slice::from_ref(&subject));
         subject.enabled = false;
-        assert!(!super::wants_webhook(&[subject]));
+        assert!(!super::wants_webhook(std::slice::from_ref(&subject)));
+        assert_ne!(answering, arming_fingerprint(&[subject]));
     }
 
     #[test]

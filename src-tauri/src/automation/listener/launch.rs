@@ -70,14 +70,19 @@ pub fn listener_run_id(listener_id: &str, event_identity: &str) -> String {
     format!("listener-{digest:x}")
 }
 
+/// Classify a receipt that could not be opened or read.
+fn receipt_error(error: std::io::Error) -> FireOutcome {
+    match error.kind() {
+        // The receipt exists but cannot say what happened.
+        std::io::ErrorKind::InvalidData => FireOutcome::SubmissionUnknown(error.to_string()),
+        // This request started nothing, and a retry reads the receipt again.
+        _ => FireOutcome::Failed(error.to_string()),
+    }
+}
+
 fn preflight(runs_dir: &Path, event_id: &str) -> Result<EventClaim, FireOutcome> {
     let claim = EventClaim::try_open(runs_dir, event_id)
-        .map_err(|error| match error.kind() {
-            // The receipt exists but cannot say what happened.
-            std::io::ErrorKind::InvalidData => FireOutcome::SubmissionUnknown(error.to_string()),
-            // This request started nothing, and a retry reads the receipt again.
-            _ => FireOutcome::Failed(error.to_string()),
-        })?
+        .map_err(receipt_error)?
         .ok_or(FireOutcome::InProgress)?;
     match claim.receipt().map(|receipt| receipt.phase) {
         Some(DeliveryPhase::Accepted) => return Err(FireOutcome::AlreadyClaimed),
@@ -174,7 +179,7 @@ pub fn replay_rate_disabled(listener: &AutomationListener, fire: &ListenerFire) 
         Ok(None) => inspect_legacy_runs(&runs_dir, &event)
             .err()
             .unwrap_or(FireOutcome::RateLimited),
-        Err(error) => FireOutcome::SubmissionUnknown(error.to_string()),
+        Err(error) => receipt_error(error),
     }
 }
 
@@ -321,7 +326,14 @@ pub async fn fire(app: AppHandle, listener: AutomationListener, fire: ListenerFi
     let event_id = listener_run_id(&listener.id, &fire.event_identity);
     let claim = match preflight(&runs_dir, &event_id) {
         Ok(claim) => claim,
-        Err(outcome) => return outcome,
+        Err(outcome) => {
+            // File and poll listeners have no sender to report this to.
+            if let FireOutcome::Failed(error) | FireOutcome::SubmissionUnknown(error) = &outcome {
+                mark_error(&listener.id, error);
+                emit_listeners_updated(&app);
+            }
+            return outcome;
+        }
     };
     let supervisor = app.state::<super::ListenerSupervisor>();
 

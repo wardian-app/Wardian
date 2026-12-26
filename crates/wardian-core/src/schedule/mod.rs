@@ -540,11 +540,12 @@ pub fn remove_schedule(id: &str) -> std::io::Result<usize> {
 fn mutate_schedule_file<T>(
     mutate: impl FnOnce(&mut ScheduleFile) -> std::io::Result<(T, bool)>,
 ) -> std::io::Result<T> {
-    let path = crate::paths::schedules_path().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "Wardian home is unavailable")
-    })?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let unavailable =
+        || std::io::Error::new(std::io::ErrorKind::NotFound, "Wardian home is unavailable");
+    let home = crate::paths::wardian_home().ok_or_else(unavailable)?;
+    let path = crate::paths::schedules_path().ok_or_else(unavailable)?;
+    if let Some(parent) = path.parent().filter(|parent| !parent.is_dir()) {
+        crate::atomic_file::create_dir_all_durable(parent, &home)?;
     }
     let lock = OpenOptions::new()
         .create(true)
@@ -558,7 +559,8 @@ fn mutate_schedule_file<T>(
     let (result, changed) = mutate(&mut file)?;
     if changed {
         if let Some(parent) = path.parent() {
-            crate::atomic_file::create_dir_all_durable(parent)?;
+            // An earlier flush of these links may have failed.
+            crate::atomic_file::create_dir_all_durable(parent, &home)?;
         }
         crate::atomic_file::write_json_atomic(&path, &file)?;
     }
@@ -686,8 +688,13 @@ pub fn schedule_preparation_directory(run_root: &Path) -> std::io::Result<PathBu
     let parent = run_root
         .parent()
         .ok_or_else(|| std::io::Error::other("no schedule run parent"))?;
+    // `<home>/logs/automations/<blueprint>/<run>`
+    let home = run_root
+        .ancestors()
+        .nth(4)
+        .ok_or_else(|| std::io::Error::other("no home for schedule run"))?;
     let staging = parent.join(".schedule-preparations");
-    crate::atomic_file::create_dir_all_durable(&staging)?;
+    crate::atomic_file::create_dir_all_durable(&staging, home)?;
     Ok(staging)
 }
 
@@ -1202,6 +1209,33 @@ mod tests {
             serde_json::json!({"release": "operator-edit"})
         );
         assert!(schedules[0].assignments.contains_key("reviewer"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schedules_are_saved_when_a_directory_above_home_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = TestHome::new();
+        let above = fixture._home.path().join("users");
+        let home = above.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("WARDIAN_HOME", &home);
+        std::fs::set_permissions(&above, std::fs::Permissions::from_mode(0o311)).unwrap();
+        // Root can open it regardless, which leaves nothing to prove.
+        let restricted = std::fs::File::open(&above).is_err();
+        let saved = mutate_schedules(|schedules| {
+            schedules.push(sample_schedule("restricted"));
+            Ok(((), true))
+        });
+        let run_root = crate::paths::automation_run_dir("heartbeat", "run-1").unwrap();
+        let staging = schedule_preparation_directory(&run_root);
+        std::fs::set_permissions(&above, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if restricted {
+            saved.unwrap();
+            assert_eq!(load_schedules().len(), 1);
+            assert!(staging.unwrap().starts_with(&home));
+        }
     }
 
     #[test]
