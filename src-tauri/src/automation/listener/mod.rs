@@ -95,9 +95,7 @@ pub async fn reconcile(app: &AppHandle) {
     // ---- webhook server ----
     // Arming domains are independent: a port conflict must not stop the file
     // and poll listeners from running.
-    let wants_webhook = listeners.iter().any(|listener| {
-        listener.should_arm() && matches!(listener.trigger, ListenerTrigger::Webhook(_))
-    });
+    let wants_webhook = wants_webhook(&listeners);
     let webhook_state = reconcile_webhook(app, wants_webhook).await;
     for listener in &listeners {
         if !matches!(listener.trigger, ListenerTrigger::Webhook(_)) {
@@ -123,6 +121,14 @@ pub async fn reconcile(app: &AppHandle) {
     persist_arming(&arm_results);
     prune_orphan_secrets(&listeners);
     launch::emit_listeners_updated(app);
+}
+
+/// A rate-disabled webhook starts no runs, but its senders still need answers:
+/// `202` for a delivery accepted earlier and `429` for a new one.
+fn wants_webhook(listeners: &[AutomationListener]) -> bool {
+    listeners
+        .iter()
+        .any(|listener| listener.enabled && matches!(listener.trigger, ListenerTrigger::Webhook(_)))
 }
 
 async fn reconcile_webhook(app: &AppHandle, wanted: bool) -> Result<(), String> {
@@ -241,7 +247,7 @@ pub async fn start(app: AppHandle) {
 mod tests {
     use wardian_core::listeners::{
         arming_fingerprint, AutomationListener, FileWatchTrigger, ListenerRuntime, ListenerTrigger,
-        DEFAULT_DEBOUNCE_MS,
+        WebhookAuth, WebhookTrigger, DEFAULT_DEBOUNCE_MS, DEFAULT_WEBHOOK_MAX_BODY_BYTES,
     };
 
     fn listener(id: &str, enabled: bool) -> AutomationListener {
@@ -266,6 +272,24 @@ mod tests {
             overlap: None,
             runtime: ListenerRuntime::default(),
         }
+    }
+
+    #[test]
+    fn a_rate_disabled_webhook_keeps_answering_until_the_user_disables_it() {
+        let mut subject = listener("a", true);
+        assert!(!super::wants_webhook(std::slice::from_ref(&subject)));
+        subject.trigger = ListenerTrigger::Webhook(WebhookTrigger {
+            path_segment: "ci".into(),
+            auth: WebhookAuth::Token,
+            signature_header: None,
+            max_body_bytes: DEFAULT_WEBHOOK_MAX_BODY_BYTES,
+        });
+        subject.runtime.disabled_reason = Some("rate ceiling".into());
+        assert!(super::wants_webhook(std::slice::from_ref(&subject)));
+        let answering = arming_fingerprint(std::slice::from_ref(&subject));
+        subject.enabled = false;
+        assert!(!super::wants_webhook(std::slice::from_ref(&subject)));
+        assert_ne!(answering, arming_fingerprint(&[subject]));
     }
 
     #[test]

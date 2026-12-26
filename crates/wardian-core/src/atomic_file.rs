@@ -45,9 +45,13 @@ pub(crate) fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -
     write_bytes_atomic_durable(path, &bytes)
 }
 
+/// Create `path` so that its links survive a crash.
+///
+/// Only links below `home` are flushed. A user may pass through a directory
+/// above it without being allowed to open it, and Wardian did not create those.
 #[cfg(not(windows))]
-pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
-    create_dir_all_with_parent_sync(path, &mut |parent| {
+pub(crate) fn create_dir_all_durable(path: &Path, home: &Path) -> io::Result<()> {
+    create_dir_all_with_parent_sync(path, home, &mut |parent| {
         fs::File::open(parent)?.durable_sync_all()
     })
 }
@@ -55,23 +59,17 @@ pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn create_dir_all_with_parent_sync(
     path: &Path,
+    home: &Path,
     sync_parent: &mut impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    if path == Path::new(".") || path.parent().is_none() {
-        return if fs::metadata(path)?.is_dir() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "expected a directory",
-            ))
-        };
+    if path == home || !path.starts_with(home) {
+        return fs::create_dir_all(path);
     }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    create_dir_all_with_parent_sync(parent, sync_parent)?;
+    create_dir_all_with_parent_sync(parent, home, sync_parent)?;
     if !path.is_dir() {
         match fs::create_dir(path) {
             Ok(()) => {}
@@ -84,8 +82,10 @@ fn create_dir_all_with_parent_sync(
     sync_parent(parent)
 }
 
+/// Create `path` so that its links below `home` survive a crash. Existing
+/// directories need no flush here, so the walk ends at the first one.
 #[cfg(windows)]
-pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+pub(crate) fn create_dir_all_durable(path: &Path, home: &Path) -> io::Result<()> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
         Ok(_) => {
@@ -97,6 +97,9 @@ pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    if path == home || !path.starts_with(home) {
+        return fs::create_dir_all(path);
+    }
     let parent = path
         .parent()
         .map(|parent| {
@@ -107,7 +110,7 @@ pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
             }
         })
         .ok_or_else(|| io::Error::other("no parent for durable directory"))?;
-    create_dir_all_durable(parent)?;
+    create_dir_all_durable(parent, home)?;
     // Publish the empty directory with the same write-through move used
     // for other atomic state. mkdir alone does not publish its entry durably.
     let staged = parent.join(format!(".directory-{}.tmp", uuid::Uuid::new_v4().simple()));
@@ -140,11 +143,11 @@ fn an_existing_directory_retries_a_failed_parent_sync_before_publication() {
             Ok(())
         }
     };
-    assert!(create_dir_all_with_parent_sync(&receipts, &mut fail_parent).is_err());
+    assert!(create_dir_all_with_parent_sync(&receipts, temp.path(), &mut fail_parent).is_err());
     assert!(receipts.is_dir());
 
     let receipt = receipts.join("accepted.json");
-    let result = create_dir_all_with_parent_sync(&receipts, &mut fail_parent)
+    let result = create_dir_all_with_parent_sync(&receipts, temp.path(), &mut fail_parent)
         .and_then(|()| write_json_atomic(&receipt, &true));
     assert!(result.is_err());
     assert!(
@@ -152,9 +155,30 @@ fn an_existing_directory_retries_a_failed_parent_sync_before_publication() {
         "an existing directory is not proof of a durable link"
     );
 
-    create_dir_all_durable(&receipts).unwrap();
+    create_dir_all_durable(&receipts, temp.path()).unwrap();
     write_json_atomic(&receipt, &true).unwrap();
     assert!(receipt.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_directory_above_home_that_cannot_be_opened_does_not_stop_creation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let above = temp.path().join("users");
+    let home = above.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o311)).unwrap();
+    // Root can open it regardless, which leaves nothing to prove.
+    let restricted = fs::File::open(&above).is_err();
+    let receipts = home.join("logs/listener-deliveries");
+    let created = create_dir_all_durable(&receipts, &home);
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o755)).unwrap();
+    if restricted {
+        created.unwrap();
+        assert!(receipts.is_dir());
+    }
 }
 
 pub(crate) fn tmp_path_for(path: &Path) -> PathBuf {

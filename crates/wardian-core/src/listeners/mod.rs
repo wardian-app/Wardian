@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 
+pub mod delivery;
 pub mod file;
 pub mod poll;
 pub mod secrets;
@@ -477,7 +478,9 @@ pub fn arming_fingerprint(listeners: &[AutomationListener]) -> String {
     ids.sort_by(|left, right| left.id.cmp(&right.id));
     for listener in ids {
         hasher.update(listener.id.as_bytes());
-        hasher.update([u8::from(listener.should_arm())]);
+        // Both matter: a rate-disabled webhook still answers its senders until
+        // the user turns it off.
+        hasher.update([u8::from(listener.enabled), u8::from(listener.should_arm())]);
         // Serialization of the trigger is the config surface that arming
         // depends on; runtime deliberately is not hashed.
         let trigger = serde_json::to_string(&listener.trigger).unwrap_or_default();

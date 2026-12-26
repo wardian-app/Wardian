@@ -119,7 +119,7 @@ fn find_listener(segment: &str) -> Option<(AutomationListener, WebhookTrigger)> 
     listeners::load_listeners()
         .into_iter()
         .find_map(|listener| {
-            if !listener.should_arm() {
+            if !listener.enabled {
                 return None;
             }
             match &listener.trigger {
@@ -140,9 +140,29 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    handle_delivery(
+        &segment,
+        headers,
+        body,
+        |listener, fire| launch::fire(app.clone(), listener, fire),
+        || launch::emit_listeners_updated(&app),
+    )
+    .await
+}
+
+async fn handle_delivery<F>(
+    segment: &str,
+    headers: HeaderMap,
+    body: Bytes,
+    dispatch: impl FnOnce(AutomationListener, ListenerFire) -> F,
+    notify_rejection: impl FnOnce(),
+) -> (StatusCode, Json<Value>)
+where
+    F: std::future::Future<Output = FireOutcome>,
+{
     // An unknown path answers exactly like a wrong secret would, so an
     // unauthenticated peer cannot enumerate which listeners exist.
-    let Some((listener, trigger)) = find_listener(&segment) else {
+    let Some((listener, trigger)) = find_listener(segment) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "not found" })),
@@ -168,7 +188,7 @@ async fn receive(
             webhook_rules::WebhookRejection::BodyTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::UNAUTHORIZED,
         };
-        launch::emit_listeners_updated(&app);
+        notify_rejection();
         return (status, Json(serde_json::json!({ "error": "rejected" })));
     }
 
@@ -182,40 +202,33 @@ async fn receive(
     // cannot be sent before the run exists. Waiting for the run to *finish*
     // would instead hold the sender open for the length of an agent session
     // and guarantee a timeout-and-retry.
-    let outcome = launch::fire(app.clone(), listener, fire).await;
+    let outcome = if listener.should_arm() {
+        dispatch(listener, fire).await
+    } else {
+        launch::replay_rate_disabled(&listener, &fire)
+    };
 
-    // `202 Accepted` is reserved for a delivery that produced a durable run, so
-    // the code never promises processing that will not happen. A retry landing
-    // on an already-claimed delivery is one of those: answering with an error
-    // would drive an infinite retry for a request Wardian handled correctly.
-    //
-    // Overlap outcomes get `200 OK` instead. The delivery was received and then
-    // deliberately dropped or superseded by the listener's own policy, so a
-    // retry would be pointless, but claiming durable acceptance would be false.
-    // A launch failure is Wardian's fault, so it is reported as retryable.
-    let status = match outcome {
-        FireOutcome::Started(_) | FireOutcome::AlreadyClaimed => StatusCode::ACCEPTED,
-        FireOutcome::Skipped | FireOutcome::Coalesced => StatusCode::OK,
-        FireOutcome::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        FireOutcome::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    delivery_response(outcome)
+}
+
+fn delivery_response(outcome: FireOutcome) -> (StatusCode, Json<Value>) {
+    let (status, outcome, durable, run_id) = match outcome {
+        FireOutcome::Started(run_id) => (StatusCode::ACCEPTED, "started", true, Some(run_id)),
+        FireOutcome::AlreadyClaimed => (StatusCode::ACCEPTED, "already_accepted", true, None),
+        FireOutcome::InProgress => (StatusCode::SERVICE_UNAVAILABLE, "in_progress", false, None),
+        FireOutcome::SubmissionUnknown(_) => {
+            (StatusCode::CONFLICT, "submission_unknown", false, None)
+        }
+        FireOutcome::Skipped => (StatusCode::OK, "skipped", false, None),
+        FireOutcome::Coalesced => (StatusCode::OK, "coalesced", false, None),
+        FireOutcome::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", false, None),
+        FireOutcome::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed", false, None),
     };
-    let described = match &outcome {
-        FireOutcome::Started(run_id) => {
-            serde_json::json!({ "outcome": "started", "durable": true, "run_id": run_id })
-        }
-        FireOutcome::AlreadyClaimed => {
-            serde_json::json!({ "outcome": "already_accepted", "durable": true })
-        }
-        FireOutcome::Skipped => serde_json::json!({ "outcome": "skipped", "durable": false }),
-        FireOutcome::Coalesced => serde_json::json!({ "outcome": "coalesced", "durable": false }),
-        FireOutcome::RateLimited => {
-            serde_json::json!({ "outcome": "rate_limited", "durable": false })
-        }
-        // The reason stays out of the response: an authenticated sender still
-        // does not need Wardian's internal failure detail.
-        FireOutcome::Failed(_) => serde_json::json!({ "outcome": "failed", "durable": false }),
-    };
-    (status, Json(described))
+    let mut response = serde_json::json!({ "outcome": outcome, "durable": durable });
+    if let Some(run_id) = run_id {
+        response["run_id"] = Value::String(run_id);
+    }
+    (status, Json(response))
 }
 
 async fn health() -> impl IntoResponse {
@@ -273,6 +286,111 @@ pub async fn serve(
 mod tests {
     use super::*;
     use wardian_core::listeners::{WebhookAuth, DEFAULT_WEBHOOK_MAX_BODY_BYTES};
+
+    #[test]
+    fn only_a_confirmed_handoff_is_accepted() {
+        for (outcome, expected, expected_durable) in [
+            (
+                FireOutcome::Failed("invalid blueprint".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+            ),
+            (
+                FireOutcome::InProgress,
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+            ),
+            (
+                FireOutcome::SubmissionUnknown("lost receipt".into()),
+                StatusCode::CONFLICT,
+                false,
+            ),
+            (FireOutcome::AlreadyClaimed, StatusCode::ACCEPTED, true),
+            (
+                FireOutcome::Started("run-1".into()),
+                StatusCode::ACCEPTED,
+                true,
+            ),
+        ] {
+            let (status, Json(body)) = delivery_response(outcome);
+            assert_eq!(status, expected);
+            assert_eq!(body["durable"], expected_durable);
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_duplicate_still_gets_accepted_after_rate_disable() {
+        use wardian_core::listeners::delivery::EventClaim;
+
+        let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let mut configured = listener();
+        if let ListenerTrigger::Webhook(trigger) = &mut configured.trigger {
+            trigger.auth = WebhookAuth::Token;
+        }
+        let event = launch::listener_run_id(&configured.id, "accepted-delivery");
+        let runs = wardian_core::paths::automation_runs_dir().unwrap();
+        let mut claim = EventClaim::try_open(&runs, &event).unwrap().unwrap();
+        claim
+            .prepare(configured.blueprint_id.clone(), "test-run".into())
+            .unwrap();
+        claim.record_dispatching().unwrap();
+        claim.record_accepted().unwrap();
+        drop(claim);
+
+        secrets::set_secret(
+            &configured.id,
+            secrets::ListenerSecret {
+                webhook_secret: Some("synthetic-secret".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        configured.runtime.disabled_reason = Some("test rate ceiling".into());
+        listeners::mutate_listeners(|stored| {
+            stored.push(configured);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-delivery", "accepted-delivery".parse().unwrap());
+        let unexpected_dispatch =
+            |_, _| async { FireOutcome::Failed("rate-disabled route must not dispatch".into()) };
+        let (status, _) = handle_delivery(
+            "ci",
+            headers.clone(),
+            Bytes::from_static(b"{}"),
+            unexpected_dispatch,
+            || {},
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        headers.insert("x-wardian-token", "synthetic-secret".parse().unwrap());
+        let (status, Json(body)) = handle_delivery(
+            "ci",
+            headers.clone(),
+            Bytes::from_static(b"{}"),
+            unexpected_dispatch,
+            || {},
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["outcome"], "already_accepted");
+
+        headers.insert("x-github-delivery", "fresh-delivery".parse().unwrap());
+        let (status, _) = handle_delivery(
+            "ci",
+            headers,
+            Bytes::from_static(b"{}"),
+            unexpected_dispatch,
+            || {},
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let stored = listeners::load_listeners().pop().unwrap();
+        assert_eq!(stored.runtime.fire_count, 0);
+    }
 
     fn listener() -> AutomationListener {
         AutomationListener {

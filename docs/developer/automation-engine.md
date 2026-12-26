@@ -71,10 +71,10 @@ Three properties of the listener design are load-bearing:
 - **Arming is gated on a configuration fingerprint.** Each fire writes `runtime`
   back to the same file, so keying re-arm on file change alone would make a
   listener disarm its own watcher by working.
-- **Run identity comes from the event.** A deterministic run id derived from
-  `(listener_id, event_identity)` plus a claim lock makes a retried webhook
-  delivery, a replayed file burst, and a repeated poll fingerprint resolve to
-  the run that already exists.
+- **Delivery identity comes from the event.** A receipt keyed by
+  `(listener_id, event_identity)` records whether an attempt was handed to the
+  driver. An accepted event never runs again, an attempt that failed before the
+  handoff can be retried under a new run id, and an uncertain one is refused.
 
 Credentials live in `library/listener-secrets.json`, separate from the
 inspectable listener config. HMAC verification needs the raw secret, so the file

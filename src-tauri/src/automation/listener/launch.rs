@@ -7,15 +7,21 @@
 //! write-back — is this module's job, so a fix here reaches all three.
 
 use crate::automation::runs;
-use fs2::FileExt;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
+use wardian_core::automation_execution_lock::{
+    acquire_headless_execution_guard, HeadlessExecutionGuard,
+};
 use wardian_core::engine::{
-    store::{append_event, read_checkpoint, write_checkpoint},
-    Event, EventKind, RunState, RunStatus,
+    store::{append_event, read_checkpoint, read_events, write_checkpoint},
+    Engine, Event, EventKind, RunState, RunStatus,
+};
+use wardian_core::listeners::delivery::{
+    listener_preparation_directory, publish_prepared_listener_run, read_event_receipt,
+    DeliveryPhase, EventClaim,
 };
 use wardian_core::listeners::{
     self, AutomationListener, ListenerRejection, ListenerRuntime, OverlapPolicy,
@@ -40,6 +46,10 @@ pub enum FireOutcome {
     Started(String),
     /// The same event already has a run; a retry is not a second run.
     AlreadyClaimed,
+    /// Another request is still choosing an outcome for this event.
+    InProgress,
+    /// The durable evidence cannot establish whether submission occurred.
+    SubmissionUnknown(String),
     /// `skip` overlap, with a run already active. The event was deliberately
     /// dropped by policy, not lost.
     Skipped,
@@ -54,54 +64,123 @@ pub enum FireOutcome {
     Failed(String),
 }
 
-/// Deterministic run id for one listener event.
-///
-/// Deriving it from the event rather than generating a fresh id is what makes
-/// a retried delivery idempotent: the second attempt resolves to a run
-/// directory that already exists and is refused by the claim.
+/// Stable event receipt key and deterministic run id used by older hosts.
 pub fn listener_run_id(listener_id: &str, event_identity: &str) -> String {
     let digest = Sha256::digest(format!("{listener_id}\0{event_identity}").as_bytes());
     format!("listener-{digest:x}")
 }
 
-/// Claim a deterministic run directory, or report that it is already taken.
-///
-/// Returns the held lock so the caller keeps exclusivity until the run's
-/// durable state exists. A partially created directory from a crashed earlier
-/// attempt is repaired rather than inherited.
-pub fn claim_deterministic_run(
-    run_root: &Path,
-    run_id: &str,
-    label: &str,
-) -> Result<Option<std::fs::File>, String> {
-    let parent = run_root
-        .parent()
-        .ok_or_else(|| format!("{label} run has no parent directory"))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create {label} run directory: {error}"))?;
-    let claim_path = parent.join(format!(".{run_id}.claim.lock"));
-    let claim = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&claim_path)
-        .map_err(|error| format!("could not open {label} run claim: {error}"))?;
-    FileExt::lock_exclusive(&claim)
-        .map_err(|error| format!("could not lock {label} run claim: {error}"))?;
-    if run_root.join("state.json").is_file() {
-        return Ok(None);
+/// Classify a receipt that could not be opened or read.
+fn receipt_error(error: std::io::Error) -> FireOutcome {
+    match error.kind() {
+        // The receipt exists but cannot say what happened.
+        std::io::ErrorKind::InvalidData => FireOutcome::SubmissionUnknown(error.to_string()),
+        // This request started nothing, and a retry reads the receipt again.
+        _ => FireOutcome::Failed(error.to_string()),
     }
-    if run_root.exists() {
-        if run_root.file_name() != Some(std::ffi::OsStr::new(run_id)) {
-            return Err(format!("refusing to repair an unexpected {label} run path"));
+}
+
+fn preflight(runs_dir: &Path, event_id: &str) -> Result<EventClaim, FireOutcome> {
+    let claim = EventClaim::try_open(runs_dir, event_id)
+        .map_err(receipt_error)?
+        .ok_or(FireOutcome::InProgress)?;
+    match claim.receipt().map(|receipt| receipt.phase) {
+        Some(DeliveryPhase::Accepted) => return Err(FireOutcome::AlreadyClaimed),
+        Some(DeliveryPhase::Dispatching) => {
+            return Err(FireOutcome::SubmissionUnknown(
+                "prior listener dispatch may have started".into(),
+            ));
         }
-        std::fs::remove_dir_all(run_root)
-            .map_err(|error| format!("could not repair partial {label} run: {error}"))?;
+        Some(DeliveryPhase::Preparing) => {}
+        None => inspect_legacy_runs(runs_dir, event_id)?,
     }
-    std::fs::create_dir(run_root)
-        .map_err(|error| format!("could not create {label} run: {error}"))?;
-    Ok(Some(claim))
+    Ok(claim)
+}
+
+/// Existing event directories predate receipts. The old launch-failure path
+/// wrote exactly a Failed checkpoint and a single RunFailed event at sequence
+/// zero. Recognize that proof while fencing partial or ambiguous histories.
+fn inspect_legacy_runs(runs_dir: &Path, event_id: &str) -> Result<(), FireOutcome> {
+    let unknown = |error: &dyn std::fmt::Display| {
+        FireOutcome::SubmissionUnknown(format!("could not verify prior listener run: {error}"))
+    };
+    let blueprints = match std::fs::read_dir(runs_dir) {
+        Ok(blueprints) => blueprints,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(unknown(&error)),
+    };
+    for blueprint in blueprints {
+        let blueprint = blueprint.map_err(|error| unknown(&error))?;
+        if !blueprint
+            .file_type()
+            .map_err(|error| unknown(&error))?
+            .is_dir()
+        {
+            continue;
+        }
+        let root = blueprint.path().join(event_id);
+        if !root.try_exists().map_err(|error| unknown(&error))? {
+            continue;
+        }
+        let state = read_checkpoint(&root).map_err(|error| unknown(&error))?;
+        let events = read_events(&root).map_err(|error| unknown(&error))?;
+        let next_seq = Engine::validate_event_sequence(&events).map_err(|error| unknown(&error))?;
+        let Some(state) = state.filter(|state| {
+            state.run_id == event_id
+                && blueprint.file_name().as_os_str() == std::ffi::OsStr::new(&state.blueprint_id)
+        }) else {
+            return Err(unknown(&"missing or mismatched checkpoint"));
+        };
+        if let [Event {
+            kind: EventKind::RunFailed { error },
+            ..
+        }] = events.as_slice()
+        {
+            if state.status == RunStatus::Failed
+                && next_seq == 1
+                && state.next_seq == 1
+                && state.failure.as_ref() == Some(error)
+            {
+                continue;
+            }
+        }
+        // Only the driver writes anything beyond these two events.
+        if matches!(
+            events.first().map(|event| &event.kind),
+            Some(EventKind::RunStarted { .. })
+        ) && events.iter().any(|event| {
+            !matches!(
+                &event.kind,
+                EventKind::RunStarted { .. } | EventKind::RunFailed { .. }
+            )
+        }) {
+            return Err(FireOutcome::AlreadyClaimed);
+        }
+        return Err(unknown(&"prior listener effect is uncertain"));
+    }
+    Ok(())
+}
+
+/// Look up previously accepted deliveries on an authenticated rate-disabled route.
+/// A read through this path never claims a delivery or charges the ceiling.
+pub fn replay_rate_disabled(listener: &AutomationListener, fire: &ListenerFire) -> FireOutcome {
+    let Some(runs_dir) = wardian_core::paths::automation_runs_dir() else {
+        return FireOutcome::SubmissionUnknown("automation runs directory unavailable".into());
+    };
+    let event = listener_run_id(&listener.id, &fire.event_identity);
+    match read_event_receipt(&runs_dir, &event) {
+        Ok(Some(receipt)) => match receipt.phase {
+            DeliveryPhase::Preparing => FireOutcome::RateLimited,
+            DeliveryPhase::Dispatching => {
+                FireOutcome::SubmissionUnknown("prior listener dispatch may have started".into())
+            }
+            DeliveryPhase::Accepted => FireOutcome::AlreadyClaimed,
+        },
+        Ok(None) => inspect_legacy_runs(&runs_dir, &event)
+            .err()
+            .unwrap_or(FireOutcome::RateLimited),
+        Err(error) => receipt_error(error),
+    }
 }
 
 /// In-flight accounting behind the overlap policy.
@@ -124,10 +203,23 @@ pub struct SlotGuard {
     listener_id: String,
 }
 
+impl SlotGuard {
+    async fn release_now(mut self) {
+        let app = self.app.clone();
+        let id = std::mem::take(&mut self.listener_id);
+        // A webhook sender that disconnects drops this future. The release
+        // must still finish, or the listener stays occupied forever.
+        let _ = tauri::async_runtime::spawn(async move { release(&app, &id).await }).await;
+    }
+}
+
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         let app = self.app.clone();
         let listener_id = std::mem::take(&mut self.listener_id);
+        if listener_id.is_empty() {
+            return;
+        }
         // Drop cannot await, so the release runs as its own task. Unwinding
         // from a panic and an abort-driven drop both reach here.
         tauri::async_runtime::spawn(async move {
@@ -228,6 +320,21 @@ pub fn emit_listeners_updated(app: &AppHandle) {
 /// Fire a listener, producing a durable run unless overlap, idempotency, or
 /// the rate ceiling says otherwise.
 pub async fn fire(app: AppHandle, listener: AutomationListener, fire: ListenerFire) -> FireOutcome {
+    let Some(runs_dir) = wardian_core::paths::automation_runs_dir() else {
+        return FireOutcome::SubmissionUnknown("automation runs directory unavailable".into());
+    };
+    let event_id = listener_run_id(&listener.id, &fire.event_identity);
+    let claim = match preflight(&runs_dir, &event_id) {
+        Ok(claim) => claim,
+        Err(outcome) => {
+            // File and poll listeners have no sender to report this to.
+            if let FireOutcome::Failed(error) | FireOutcome::SubmissionUnknown(error) = &outcome {
+                mark_error(&listener.id, error);
+                emit_listeners_updated(&app);
+            }
+            return outcome;
+        }
+    };
     let supervisor = app.state::<super::ListenerSupervisor>();
 
     // Overlap is resolved before any durable work so a skipped fire costs
@@ -257,7 +364,7 @@ pub async fn fire(app: AppHandle, listener: AutomationListener, fire: ListenerFi
         listener_id: listener.id.clone(),
     };
 
-    let outcome = launch(&app, &listener, &fire, guard).await;
+    let outcome = launch(&app, &listener, &fire, guard, claim).await;
     emit_listeners_updated(&app);
     outcome
 }
@@ -295,97 +402,60 @@ fn spawn_fire(app: AppHandle, listener: AutomationListener, pending: ListenerFir
     tauri::async_runtime::spawn(future);
 }
 
-/// Take `guard` by value so every early return drops it and frees the slot,
-/// and so the started-run path can hand it to the task that owns the run.
+/// Hand off a prepared run only after persisting the point of possible effect.
+///
+/// Nothing between preparation and handoff may await: a sender that disconnects
+/// drops this future, and that must not strand a published run.
 async fn launch(
     app: &AppHandle,
     listener: &AutomationListener,
     fire: &ListenerFire,
     guard: SlotGuard,
+    mut claim: EventClaim,
 ) -> FireOutcome {
-    let now = now_ms();
-
-    // The ceiling is evaluated against durable state, so a loop that survives
-    // a restart is still caught.
-    let mut within_ceiling = true;
-    write_runtime(&listener.id, |runtime| {
-        within_ceiling = listeners::record_fire_within_ceiling(runtime, now);
+    let charge = listeners::mutate_listeners(|stored| {
+        let listener = stored
+            .iter_mut()
+            .find(|stored| stored.id == listener.id)
+            .ok_or_else(|| std::io::Error::other("listener was removed before dispatch"))?;
+        if !listener.should_arm() {
+            return Ok(false);
+        }
+        Ok(listeners::record_fire_within_ceiling(
+            &mut listener.runtime,
+            now_ms(),
+        ))
     });
-    if !within_ceiling {
-        crate::utils::logging::log_debug(&format!(
-            "[automation] listener {} auto-disabled by the rate ceiling",
-            listener.id
-        ));
-        return FireOutcome::RateLimited;
+    match charge {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(claim);
+            guard.release_now().await;
+            return FireOutcome::RateLimited;
+        }
+        Err(error) => {
+            drop(claim);
+            guard.release_now().await;
+            return FireOutcome::Failed(error.to_string());
+        }
     }
 
-    let resolved = match resolve(listener, fire) {
-        Ok(resolved) => resolved,
-        Err(message) => {
+    let PreparedAttempt {
+        resolved,
+        run_state,
+        execution,
+    } = match prepare_attempt(listener, fire, &mut claim) {
+        Ok(prepared) => prepared,
+        Err((message, failed_root)) => {
             mark_error(&listener.id, &message);
-            match record_launch_failure(listener, fire, &message) {
-                Ok(run_root) => {
-                    runs::emit_automation_inbox_update_with_name(app, &listener.name, &run_root)
-                }
-                Err(error) => crate::utils::logging::log_debug(&format!(
-                    "[automation] listener could not write failed run artifact: {error}"
-                )),
+            if let Some(root) = failed_root {
+                runs::emit_automation_inbox_update_with_name(app, &listener.name, &root);
             }
+            drop(claim);
+            guard.release_now().await;
             return FireOutcome::Failed(message);
         }
     };
-
-    let claim = match claim_deterministic_run(&resolved.run_root, &resolved.run_id, "listener") {
-        Ok(Some(claim)) => claim,
-        Ok(None) => {
-            crate::utils::logging::log_debug(&format!(
-                "[automation] listener {} already has a run for this event",
-                listener.id
-            ));
-            return FireOutcome::AlreadyClaimed;
-        }
-        Err(error) => {
-            mark_error(&listener.id, &error);
-            return FireOutcome::Failed(error);
-        }
-    };
-
-    let state = app.state::<crate::state::AppState>();
-    let agent_catalog = runs::agent_catalog_from_state_with_assignments(
-        &state,
-        &resolved.bindings,
-        &resolved.assignments,
-        &resolved.workspace,
-        &resolved.provider,
-    )
-    .await;
-
-    let run_state = match runs::prepare_new_listener_run(
-        runs::ListenerRunSetup {
-            blueprint: &resolved.blueprint,
-            run_id: &resolved.run_id,
-            run_root: &resolved.run_root,
-            workspace: &resolved.workspace,
-            default_provider: &resolved.provider,
-            bindings: &resolved.bindings,
-            assignments: &resolved.assignments,
-            listener_id: &listener.id,
-        },
-        resolved.input.clone(),
-    ) {
-        Ok(run_state) => run_state,
-        Err(error) => {
-            drop(claim);
-            mark_error(&listener.id, &error);
-            return FireOutcome::Failed(error);
-        }
-    };
-    drop(claim);
-
-    crate::utils::logging::log_debug(&format!(
-        "[automation] listener '{}' firing -> blueprint {} run {}",
-        listener.name, resolved.blueprint.id, resolved.run_id
-    ));
 
     let run_id = resolved.run_id.clone();
     let listener_id = listener.id.clone();
@@ -393,36 +463,164 @@ async fn launch(
     let blueprint_for_inbox = resolved.blueprint.clone();
     let app_for_run = app.clone();
     let app_for_emit = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let result = runs::drive_started_run_with_catalog_and_assignments(
-            Some(app_for_run),
-            resolved.blueprint,
+    let undispatched_root = run_root.clone();
+    let mut dispatched = false;
+    let outcome = handoff_attempt(&mut claim, run_id, || {
+        dispatched = true;
+        tauri::async_runtime::spawn(async move {
+            let _execution = execution;
+            let agent_catalog = {
+                let state = app_for_run.state::<crate::state::AppState>();
+                runs::agent_catalog_from_state_with_assignments(
+                    &state,
+                    &resolved.bindings,
+                    &resolved.assignments,
+                    &resolved.workspace,
+                    &resolved.provider,
+                )
+                .await
+            };
+            let result = runs::drive_started_run_with_catalog_and_assignments(
+                Some(app_for_run),
+                resolved.blueprint,
+                run_state,
+                resolved.run_root,
+                resolved.workspace,
+                resolved.provider,
+                resolved.bindings,
+                resolved.assignments,
+                agent_catalog,
+            )
+            .await;
+            match result {
+                Ok(()) => mark_from_checkpoint(&listener_id, &run_root),
+                Err(error) => {
+                    crate::utils::logging::log_debug(&format!(
+                        "[automation] listener run failed: {error}"
+                    ));
+                    mark_error(&listener_id, &error);
+                }
+            }
+
+            runs::emit_automation_inbox_update(&app_for_emit, &blueprint_for_inbox, &run_root);
+            drop(guard);
+            emit_listeners_updated(&app_for_emit);
+        });
+    });
+    if !dispatched {
+        let message = match &outcome {
+            FireOutcome::Failed(error) | FireOutcome::SubmissionUnknown(error) => error.as_str(),
+            _ => "listener handoff was not recorded",
+        };
+        fail_undispatched_run(&undispatched_root, message);
+        mark_error(&listener.id, message);
+        runs::emit_automation_inbox_update_with_name(app, &listener.name, &undispatched_root);
+    }
+    outcome
+}
+
+/// Close a published run that no driver was given. Without this it would show
+/// as running until the next restart.
+fn fail_undispatched_run(run_root: &Path, message: &str) {
+    if let Err(error) = runs::mark_run_failed(run_root, message) {
+        crate::utils::logging::log_debug(&format!(
+            "[automation] could not close an undispatched listener run: {error}"
+        ));
+    }
+}
+
+fn handoff_attempt(claim: &mut EventClaim, run_id: String, dispatch: impl FnOnce()) -> FireOutcome {
+    handoff_attempt_with(claim, run_id, EventClaim::record_dispatching, dispatch)
+}
+
+fn handoff_attempt_with(
+    claim: &mut EventClaim,
+    run_id: String,
+    record_dispatching: impl FnOnce(&mut EventClaim) -> std::io::Result<()>,
+    dispatch: impl FnOnce(),
+) -> FireOutcome {
+    if let Err(error) = record_dispatching(claim) {
+        return if claim.verifies_no_dispatch() {
+            FireOutcome::Failed(error.to_string())
+        } else {
+            FireOutcome::SubmissionUnknown(error.to_string())
+        };
+    }
+    dispatch();
+    if let Err(error) = claim.record_accepted() {
+        // The run did start, so this sender must not be told to try again. The
+        // receipt stays at `dispatching`, which refuses any later attempt.
+        crate::utils::logging::log_debug(&format!(
+            "[automation] listener run {run_id} started without an accepted receipt: {error}"
+        ));
+    }
+    FireOutcome::Started(run_id)
+}
+
+struct PreparedAttempt {
+    resolved: ResolvedFire,
+    run_state: RunState,
+    /// The driver takes this lock again. Holding it from before the handoff
+    /// means a worktree deletion cannot refuse a delivery already accepted.
+    execution: HeadlessExecutionGuard,
+}
+
+/// Prepare one run while the event claim is held. A failed attempt keeps its
+/// run directory, and no caller can dispatch it while the receipt is Preparing.
+fn prepare_attempt(
+    listener: &AutomationListener,
+    fire: &ListenerFire,
+    claim: &mut EventClaim,
+) -> Result<PreparedAttempt, (String, Option<PathBuf>)> {
+    prepare_attempt_with(listener, fire, claim, publish_prepared_listener_run)
+}
+
+fn prepare_attempt_with(
+    listener: &AutomationListener,
+    fire: &ListenerFire,
+    claim: &mut EventClaim,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PreparedAttempt, (String, Option<PathBuf>)> {
+    let run_id = format!("listener-{}", wardian_core::engine::driver::new_run_id());
+    claim
+        .prepare(listener.blueprint_id.clone(), run_id.clone())
+        .map_err(|error| (error.to_string(), None))?;
+
+    let result = resolve(listener, fire, &run_id).and_then(|resolved| {
+        let execution = acquire_headless_execution_guard()?;
+        let staged = staging_run_root(&resolved.run_root)?;
+        let run_state = runs::prepare_new_listener_run(
+            runs::ListenerRunSetup {
+                blueprint: &resolved.blueprint,
+                run_id: &resolved.run_id,
+                run_root: &staged,
+                workspace: &resolved.workspace,
+                default_provider: &resolved.provider,
+                bindings: &resolved.bindings,
+                assignments: &resolved.assignments,
+                listener_id: &listener.id,
+            },
+            resolved.input.clone(),
+        )?;
+        publish(&staged, &resolved.run_root).map_err(|error| error.to_string())?;
+        Ok(PreparedAttempt {
+            resolved,
             run_state,
-            resolved.run_root,
-            resolved.workspace,
-            resolved.provider,
-            resolved.bindings,
-            resolved.assignments,
-            agent_catalog,
-        )
-        .await;
-        match result {
-            Ok(()) => mark_from_checkpoint(&listener_id, &run_root),
+            execution,
+        })
+    });
+    result.map_err(|message| {
+        let run_root = match record_launch_failure(listener, &run_id, &message) {
+            Ok(run_root) => Some(run_root),
             Err(error) => {
                 crate::utils::logging::log_debug(&format!(
-                    "[automation] listener run failed: {error}"
+                    "[automation] listener could not write failed run artifact: {error}"
                 ));
-                mark_error(&listener_id, &error);
+                None
             }
-        }
-        runs::emit_automation_inbox_update(&app_for_emit, &blueprint_for_inbox, &run_root);
-        // Dropping the guard here releases the slot and starts any coalesced
-        // fire, on the success path and on an abort or panic alike.
-        drop(guard);
-        emit_listeners_updated(&app_for_emit);
-    });
-
-    FireOutcome::Started(run_id)
+        };
+        (message, run_root)
+    })
 }
 
 #[derive(Debug)]
@@ -437,7 +635,11 @@ struct ResolvedFire {
     assignments: wardian_core::models::AutomationAssignments,
 }
 
-fn resolve(listener: &AutomationListener, fire: &ListenerFire) -> Result<ResolvedFire, String> {
+fn resolve(
+    listener: &AutomationListener,
+    fire: &ListenerFire,
+    run_id: &str,
+) -> Result<ResolvedFire, String> {
     let path = wardian_core::automation::resolve_blueprint_path(&listener.blueprint_id)
         .ok_or_else(|| {
             format!(
@@ -456,7 +658,7 @@ fn resolve(listener: &AutomationListener, fire: &ListenerFire) -> Result<Resolve
             listener.blueprint_id
         ));
     }
-    let run_id = listener_run_id(&listener.id, &fire.event_identity);
+    let run_id = run_id.to_string();
     let run_root = wardian_core::paths::automation_run_dir(&blueprint.id, &run_id)
         .ok_or_else(|| "could not resolve run directory".to_string())?;
     let provider = resolve_provider(listener);
@@ -481,16 +683,21 @@ fn resolve(listener: &AutomationListener, fire: &ListenerFire) -> Result<Resolve
     })
 }
 
+fn staging_run_root(run_root: &Path) -> Result<PathBuf, String> {
+    let directory = listener_preparation_directory(run_root).map_err(|error| error.to_string())?;
+    Ok(directory.join(uuid::Uuid::new_v4().simple().to_string()))
+}
+
 /// Persist a failed run artifact for a fire that could not launch.
 ///
 /// Without this a broken blueprint makes a listener look silently inert, which
 /// is the hardest listener failure to diagnose.
 fn record_launch_failure(
     listener: &AutomationListener,
-    fire: &ListenerFire,
+    run_id: &str,
     message: &str,
 ) -> Result<PathBuf, String> {
-    let run_id = listener_run_id(&listener.id, &fire.event_identity);
+    let run_id = run_id.to_string();
     let run_root = wardian_core::paths::automation_run_dir(&listener.blueprint_id, &run_id)
         .ok_or_else(|| "could not resolve failed listener run directory".to_string())?;
     let provider = resolve_provider(listener);
@@ -505,8 +712,17 @@ fn record_launch_failure(
         InvocationKind::Listener,
     );
 
+    if let Some(state) = read_checkpoint(&run_root).map_err(|error| error.to_string())? {
+        if state.run_id != run_id || state.blueprint_id != listener.blueprint_id {
+            return Err("failed listener checkpoint has a different identity".to_string());
+        }
+        runs::mark_run_failed(&run_root, message)?;
+        return Ok(run_root);
+    }
+
+    let staged = staging_run_root(&run_root)?;
     runs::write_run_invocation_with_authority(
-        &run_root,
+        &staged,
         &provider,
         &workspace,
         &listener.bindings,
@@ -514,20 +730,19 @@ fn record_launch_failure(
         runs::InvokerAttribution::listener(&listener.id),
         None,
     )?;
-
     let event = Event::new(
         0,
         EventKind::RunFailed {
             error: message.to_string(),
         },
     );
-    append_event(&run_root, &event).map_err(|error| error.to_string())?;
-
+    append_event(&staged, &event).map_err(|error| error.to_string())?;
     let mut state = RunState::new(run_id, &listener.blueprint_id);
     state.status = RunStatus::Failed;
     state.failure = Some(message.to_string());
     state.next_seq = event.seq + 1;
-    write_checkpoint(&run_root, &state).map_err(|error| error.to_string())?;
+    write_checkpoint(&staged, &state).map_err(|error| error.to_string())?;
+    publish_prepared_listener_run(&staged, &run_root).map_err(|error| error.to_string())?;
     Ok(run_root)
 }
 
@@ -565,6 +780,7 @@ fn mark_from_checkpoint(listener_id: &str, run_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wardian_core::automation_execution_lock::try_acquire_worktree_mutation_guard;
 
     const BLUEPRINT: &str = r#"---
 schema: 2
@@ -675,7 +891,7 @@ edges:
         std::fs::create_dir_all(&nested).expect("nested dir");
         std::fs::write(nested.join("unrelated-name.md"), BLUEPRINT).expect("blueprint");
 
-        let resolved = resolve(&listener("l1"), &sample_fire()).expect("resolve");
+        let resolved = resolve(&listener("l1"), &sample_fire(), "fixture-run").expect("resolve");
         assert_eq!(resolved.blueprint.id, "listener-audit");
         assert_eq!(resolved.provider, "mock");
         assert_eq!(resolved.input["paths"], serde_json::json!(["src/main.rs"]));
@@ -690,7 +906,7 @@ edges:
             .bindings
             .insert("analyst".to_string(), "agent-123".to_string());
 
-        let resolved = resolve(&subject, &sample_fire()).expect("resolve");
+        let resolved = resolve(&subject, &sample_fire(), "fixture-run").expect("resolve");
         assert_eq!(
             resolved.assignments.get("analyst"),
             Some(&wardian_core::models::AutomationRoleAssignment::Agent {
@@ -706,7 +922,7 @@ edges:
     #[test]
     fn a_missing_blueprint_is_an_error_rather_than_a_silent_no_op() {
         let _home = TestHome::new();
-        let error = resolve(&listener("l1"), &sample_fire()).unwrap_err();
+        let error = resolve(&listener("l1"), &sample_fire(), "fixture-run").unwrap_err();
         assert!(
             error.contains("could not resolve blueprint path"),
             "{error}"
@@ -734,7 +950,7 @@ edges:
 # Listener Audit
 "#,
         );
-        let error = resolve(&listener("l1"), &sample_fire()).unwrap_err();
+        let error = resolve(&listener("l1"), &sample_fire(), "fixture-run").unwrap_err();
         assert!(error.contains("is invalid"), "{error}");
     }
 
@@ -744,8 +960,12 @@ edges:
         let subject = listener("l1");
         let fire = sample_fire();
 
-        let run_root =
-            record_launch_failure(&subject, &fire, "blueprint went missing").expect("artifact");
+        let run_root = record_launch_failure(
+            &subject,
+            &listener_run_id(&subject.id, &fire.event_identity),
+            "blueprint went missing",
+        )
+        .expect("artifact");
 
         let state = read_checkpoint(&run_root)
             .expect("checkpoint readable")
@@ -765,18 +985,262 @@ edges:
     }
 
     #[test]
-    fn the_failure_artifact_reuses_the_event_run_id_so_a_retry_does_not_duplicate_it() {
-        let _home = TestHome::new();
+    fn rejected_attempt_can_retry_after_restart_without_erasing_history() {
+        let home = TestHome::new();
         let subject = listener("l1");
         let fire = sample_fire();
+        let event = listener_run_id(&subject.id, &fire.event_identity);
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let mut claim = preflight(&root, &event).unwrap();
+        let (message, failure) = prepare_attempt(&subject, &fire, &mut claim).err().unwrap();
+        let failure = failure.expect("first attempt retained");
+        assert!(message.contains("could not resolve blueprint path"));
+        assert_eq!(
+            read_checkpoint(&failure).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+        drop(claim);
 
-        let first = record_launch_failure(&subject, &fire, "boom").expect("artifact");
-        let second = record_launch_failure(&subject, &fire, "boom").expect("artifact");
-        assert_eq!(first, second);
+        home.seed_blueprint("listener-audit", BLUEPRINT);
+        let mut claim = preflight(&root, &event).unwrap();
+        let deletion = try_acquire_worktree_mutation_guard().unwrap().unwrap();
+        let (_, blocked) = prepare_attempt(&subject, &fire, &mut claim).err().unwrap();
+        assert_eq!(
+            read_checkpoint(&blocked.unwrap()).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+        assert!(claim.verifies_no_dispatch());
+        drop((deletion, claim));
+
+        let mut claim = preflight(&root, &event).unwrap();
+        let PreparedAttempt {
+            resolved: prepared, ..
+        } = prepare_attempt(&subject, &fire, &mut claim).unwrap();
+        assert_ne!(prepared.run_root, failure);
+        std::thread::scope(|scope| {
+            let duplicate = scope.spawn(|| preflight(&root, &event));
+            assert!(matches!(
+                duplicate.join().unwrap(),
+                Err(FireOutcome::InProgress)
+            ));
+        });
+
+        let mut handoffs = 0;
+        let result = handoff_attempt(&mut claim, prepared.run_id.clone(), || handoffs += 1);
+        assert_eq!(result, FireOutcome::Started(prepared.run_id));
+        drop(claim);
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::AlreadyClaimed)
+        ));
+        assert_eq!(handoffs, 1);
+        assert_eq!(
+            read_checkpoint(&failure).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
     }
 
     #[test]
-    fn one_event_maps_to_one_run_id_regardless_of_retries() {
+    fn legacy_pre_dispatch_failure_is_retryable_but_ambiguous_history_is_fenced() {
+        let _home = TestHome::new();
+        let subject = listener("l1");
+        let event = listener_run_id(&subject.id, "old-delivery");
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let failed_root = record_launch_failure(&subject, &event, "missing blueprint").unwrap();
+        assert!(preflight(&root, &event).is_ok());
+
+        let other = listener_run_id(&subject.id, "older-ambiguous");
+        let partial =
+            wardian_core::paths::automation_run_dir(&subject.blueprint_id, &other).unwrap();
+        std::fs::create_dir_all(&partial).unwrap();
+        let evidence = partial.join("partial.json");
+        std::fs::write(&evidence, "retained").unwrap();
+        assert!(matches!(
+            preflight(&root, &other),
+            Err(FireOutcome::SubmissionUnknown(_))
+        ));
+        assert!(evidence.is_file());
+        assert!(failed_root.join("state.json").is_file());
+
+        // A run that began with an approval step never logged a node start.
+        let approval = listener_run_id(&subject.id, "older-approval");
+        let waiting =
+            wardian_core::paths::automation_run_dir(&subject.blueprint_id, &approval).unwrap();
+        let blueprint = wardian_core::automation::parse::parse_str(BLUEPRINT).unwrap();
+        let mut state =
+            Engine::initialize_with_id(&blueprint, &approval, serde_json::json!({}), &waiting)
+                .unwrap();
+        assert!(matches!(
+            preflight(&root, &approval),
+            Err(FireOutcome::SubmissionUnknown(_))
+        ));
+        let step = Event::new(
+            state.next_seq,
+            EventKind::AwaitingApproval {
+                node: "review".into(),
+            },
+        );
+        append_event(&waiting, &step).unwrap();
+        state.next_seq += 1;
+        state.status = RunStatus::AwaitingApproval;
+        write_checkpoint(&waiting, &state).unwrap();
+        assert!(matches!(
+            preflight(&root, &approval),
+            Err(FireOutcome::AlreadyClaimed)
+        ));
+    }
+
+    #[test]
+    fn only_an_unreadable_receipt_makes_an_unopened_claim_uncertain() {
+        let _home = TestHome::new();
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let event = listener_run_id("l1", "delivery");
+        let receipts = root.with_file_name("listener-deliveries");
+
+        std::fs::create_dir_all(receipts.parent().unwrap()).unwrap();
+        std::fs::write(&receipts, "not a directory").unwrap();
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::Failed(_))
+        ));
+        std::fs::remove_file(&receipts).unwrap();
+
+        std::fs::create_dir(&receipts).unwrap();
+        std::fs::write(receipts.join(format!("{event}.json")), "{").unwrap();
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::SubmissionUnknown(_))
+        ));
+    }
+
+    #[test]
+    fn dispatch_marker_write_failure_uses_the_exact_retained_phase() {
+        let _home = TestHome::new();
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        for replacement_committed in [false, true] {
+            let key = listener_run_id("l1", &format!("marker-{replacement_committed}"));
+            let mut claim = preflight(&root, &key).unwrap();
+            claim
+                .prepare("listener-audit".into(), "marker-run".into())
+                .unwrap();
+            let outcome = handoff_attempt_with(
+                &mut claim,
+                "marker-run".into(),
+                |claim| {
+                    if replacement_committed {
+                        claim.record_dispatching()?;
+                    }
+                    Err(std::io::Error::other("synthetic marker write error"))
+                },
+                || panic!("a failed marker write must not hand off"),
+            );
+            drop(claim);
+            if replacement_committed {
+                assert!(matches!(outcome, FireOutcome::SubmissionUnknown(_)));
+                assert!(matches!(
+                    preflight(&root, &key),
+                    Err(FireOutcome::SubmissionUnknown(_))
+                ));
+            } else {
+                assert!(matches!(outcome, FireOutcome::Failed(_)));
+                assert!(preflight(&root, &key).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn unsuccessful_run_publication_leaves_a_safe_retry_and_failed_history() {
+        let home = TestHome::new();
+        home.seed_blueprint("listener-audit", BLUEPRINT);
+        let subject = listener("l1");
+        let fire = sample_fire();
+        let event = listener_run_id(&subject.id, &fire.event_identity);
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let mut claim = preflight(&root, &event).unwrap();
+
+        let (_, failed) =
+            prepare_attempt_with(&subject, &fire, &mut claim, |staged, final_root| {
+                assert!(matches!(
+                    &read_events(staged).unwrap()[0].kind,
+                    EventKind::RunStarted { .. }
+                ));
+                assert!(read_checkpoint(staged).unwrap().is_some());
+                let input = runs::read_run_invocation(staged).unwrap().unwrap();
+                assert_eq!(input.provider, "mock");
+                assert_eq!(input.listener_id.as_deref(), Some("l1"));
+                assert!(!final_root.exists());
+                Err(std::io::Error::other("synthetic run publication failure"))
+            })
+            .err()
+            .unwrap();
+        let failed = failed.expect("preserve failed attempt");
+        assert_eq!(
+            read_checkpoint(&failed).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+        assert!(claim.verifies_no_dispatch());
+        drop(claim);
+
+        let mut retry = preflight(&root, &event).unwrap();
+        let PreparedAttempt { resolved, .. } =
+            prepare_attempt(&subject, &fire, &mut retry).unwrap();
+        assert_ne!(resolved.run_root, failed);
+        let mut handoffs = 0;
+        assert_eq!(
+            handoff_attempt(&mut retry, resolved.run_id.clone(), || {
+                assert!(read_checkpoint(&resolved.run_root).unwrap().is_some());
+                let input = runs::read_run_invocation(&resolved.run_root)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(input.provider, "mock");
+                assert_eq!(input.listener_id.as_deref(), Some("l1"));
+                assert!(matches!(
+                    &read_events(&resolved.run_root).unwrap()[0].kind,
+                    EventKind::RunStarted { .. }
+                ));
+                handoffs += 1;
+            }),
+            FireOutcome::Started(resolved.run_id),
+        );
+        assert_eq!(handoffs, 1);
+        assert_eq!(
+            read_checkpoint(&failed).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+    }
+
+    #[test]
+    fn a_lost_post_dispatch_receipt_is_unknown_after_restart_and_never_replayed() {
+        let home = TestHome::new();
+        home.seed_blueprint("listener-audit", BLUEPRINT);
+        let subject = listener("l1");
+        let fire = sample_fire();
+        let event = listener_run_id(&subject.id, &fire.event_identity);
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let mut claim = preflight(&root, &event).unwrap();
+        let PreparedAttempt {
+            resolved: prepared, ..
+        } = prepare_attempt(&subject, &fire, &mut claim).unwrap();
+        let mut handoffs = 0;
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handoff_attempt(&mut claim, prepared.run_id, || {
+                handoffs += 1;
+                panic!("synthetic interruption after handoff");
+            })
+        }));
+        assert!(stopped.is_err());
+        drop(claim);
+
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::SubmissionUnknown(_))
+        ));
+        assert_eq!(handoffs, 1);
+        assert!(prepared.run_root.join("state.json").is_file());
+    }
+
+    #[test]
+    fn event_receipt_keys_are_stable_across_retries() {
         let first = listener_run_id("listener-a", "delivery-1");
         assert_eq!(first, listener_run_id("listener-a", "delivery-1"));
         assert_ne!(first, listener_run_id("listener-a", "delivery-2"));
@@ -809,26 +1273,6 @@ edges:
             .expect("object");
         let merged = merge_input(&Value::Null, &payload);
         assert_eq!(merged["paths"], serde_json::json!(["a"]));
-    }
-
-    #[test]
-    fn a_claimed_run_is_refused_a_second_time_and_a_partial_one_is_repaired() {
-        let temp = tempfile::tempdir().expect("temp run root");
-        let run_id = listener_run_id("listener-a", "delivery-1");
-        let run_root = temp.path().join(&run_id);
-        std::fs::create_dir(&run_root).expect("partial run");
-        std::fs::write(run_root.join("partial.txt"), "incomplete").expect("partial marker");
-
-        let claim = claim_deterministic_run(&run_root, &run_id, "listener")
-            .expect("repair")
-            .expect("claimable");
-        assert!(!run_root.join("partial.txt").exists());
-        std::fs::write(run_root.join("state.json"), "{}").expect("durable state");
-        drop(claim);
-
-        assert!(claim_deterministic_run(&run_root, &run_id, "listener")
-            .expect("recognize")
-            .is_none());
     }
 
     #[test]
