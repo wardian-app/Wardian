@@ -4,6 +4,59 @@ All notable changes to Wardian will be documented in this file. The format is ba
 
 Entries from `0.3.0` onward are generated automatically by release-please from Conventional Commits. Entries for `0.1.0` through `0.2.1` were backfilled from git history and are thematic summaries rather than exhaustive commit lists.
 
+## [0.6.3](https://github.com/wardian-app/Wardian/compare/v0.6.2...v0.6.3) (2026-12-26)
+
+
+### Features
+
+* **agents:** add privileged owner roster proof ([#2093](https://github.com/wardian-app/Wardian/issues/2093)) ([8df5093](https://github.com/wardian-app/Wardian/commit/8df5093e736f73c1ae5f3f8a1570f827f7f3bf1b))
+* **agents:** persist Pause across runtime recovery ([#2098](https://github.com/wardian-app/Wardian/issues/2098)) ([1f5146e](https://github.com/wardian-app/Wardian/commit/1f5146e6453400c7211f7bd43938bcebe92e76a2))
+* **garden:** navigate large rosters with semantic zoom ([#2074](https://github.com/wardian-app/Wardian/issues/2074)) ([fe85917](https://github.com/wardian-app/Wardian/commit/fe859171b70eea1ba93e5b4719f75a6f4e5412a0)), closes [#2068](https://github.com/wardian-app/Wardian/issues/2068)
+* **inbox:** group verified restart recovery failures ([#2083](https://github.com/wardian-app/Wardian/issues/2083)) ([c15eb39](https://github.com/wardian-app/Wardian/commit/c15eb39c11469b9887f66d5412c045789f34adf2)), closes [#2069](https://github.com/wardian-app/Wardian/issues/2069)
+* **inbox:** publish standard completions for Claude turns ([#1993](https://github.com/wardian-app/Wardian/issues/1993)) ([4f73214](https://github.com/wardian-app/Wardian/commit/4f7321416c3d5b32b19d1fb266cc07ee19382db9))
+* **inbox:** title workflow items by their first agent ([#2006](https://github.com/wardian-app/Wardian/issues/2006)) ([d7578b3](https://github.com/wardian-app/Wardian/commit/d7578b339e813ae675f264abc0cedf279f6e5416))
+* **messaging:** add scoped execution causality ([#2075](https://github.com/wardian-app/Wardian/issues/2075)) ([e19c104](https://github.com/wardian-app/Wardian/commit/e19c104d23f7febb026faacadd4f410744de7038)), closes [#2070](https://github.com/wardian-app/Wardian/issues/2070)
+
+
+### Bug Fixes
+
+* **antigravity:** track queued turns from the PTY footer ([#1994](https://github.com/wardian-app/Wardian/issues/1994)) ([4d48cd7](https://github.com/wardian-app/Wardian/commit/4d48cd733113ef51925d36676015e4588d2a2339))
+* **automation:** persist due schedule occurrences ([#2107](https://github.com/wardian-app/Wardian/issues/2107)) ([c826625](https://github.com/wardian-app/Wardian/commit/c826625551466d95e414166b4436b5c4606e7d70))
+* **automation:** retry failed webhook deliveries without repeating accepted ones ([#2108](https://github.com/wardian-app/Wardian/issues/2108)) ([c811998](https://github.com/wardian-app/Wardian/commit/c811998114f78f9441cc63727d6841e806c1ddde))
+* **chat:** follow live replies smoothly without moving readers ([#2047](https://github.com/wardian-app/Wardian/issues/2047)) ([de443ea](https://github.com/wardian-app/Wardian/commit/de443eab7919c85bc5f3a2df5b015b4813895412))
+* **chat:** keep composers editable and queue follow-ups until idle ([#2043](https://github.com/wardian-app/Wardian/issues/2043)) ([0e204b8](https://github.com/wardian-app/Wardian/commit/0e204b860235b48127b9074e6ddd11e6a2bda1e1))
+* **chat:** keep large adoption grants and checkpoints readable ([#2034](https://github.com/wardian-app/Wardian/issues/2034)) ([5832204](https://github.com/wardian-app/Wardian/commit/58322043b71d5760751a5689815b50157856f3fb))
+* **chat:** keep the latest archived answer visible across long work tails ([#2039](https://github.com/wardian-app/Wardian/issues/2039)) ([710ab1c](https://github.com/wardian-app/Wardian/commit/710ab1cae949adeaad694696c29d06bf2fc7c104))
+* **chat:** open local HTML links in the system browser ([#2050](https://github.com/wardian-app/Wardian/issues/2050)) ([5452f75](https://github.com/wardian-app/Wardian/commit/5452f7526b9c4c8497af91188166e3ae329e7c23))
+* **chat:** preserve approved archive vacancies during Codex replay ([#2038](https://github.com/wardian-app/Wardian/issues/2038)) ([2739522](https://github.com/wardian-app/Wardian/commit/27395228731b36ed3797a7af4dd7b7f3b3247a19))
+* **chat:** recover Codex mirror turns and publish queued final answers ([#2030](https://github.com/wardian-app/Wardian/issues/2030)) ([d17beb2](https://github.com/wardian-app/Wardian/commit/d17beb251a4637c69cd57aa6e1173edf7400fbb2))
+* **chat:** refresh saved Antigravity answers on database commits ([#2035](https://github.com/wardian-app/Wardian/issues/2035)) ([aca4dd1](https://github.com/wardian-app/Wardian/commit/aca4dd12290cfb1abdcf9e81ba0ea4f005550e20))
+* **chat:** show one committed Codex final across Older pages ([#2051](https://github.com/wardian-app/Wardian/issues/2051)) ([41b8bd0](https://github.com/wardian-app/Wardian/commit/41b8bd0ea706ccc59a45d652d6cf1158154cd64b))
+* **claude:** grant configured optional directories without the trust prompt ([#1989](https://github.com/wardian-app/Wardian/issues/1989)) ([950f4ad](https://github.com/wardian-app/Wardian/commit/950f4ad64e56ae25da703a59714a9168e43ff082))
+* **claude:** resolve owned transcripts for workspaces with spaces ([#2032](https://github.com/wardian-app/Wardian/issues/2032)) ([f756154](https://github.com/wardian-app/Wardian/commit/f756154f9b3e15443eeab70154649ea05a286b47))
+* **codex:** hold bootstrap preparation through draft creation ([#2102](https://github.com/wardian-app/Wardian/issues/2102)) ([a110b7a](https://github.com/wardian-app/Wardian/commit/a110b7aedb08e51b7f7dfc23d001c6012e6dadf4))
+* **codex:** keep a new agent's first start pending until it ends or is cancelled ([#2106](https://github.com/wardian-app/Wardian/issues/2106)) ([9bf4535](https://github.com/wardian-app/Wardian/commit/9bf4535afa999f59a9bd5d268f9807b6b20109e7))
+* **codex:** queue cold native delivery before socket bind ([#2096](https://github.com/wardian-app/Wardian/issues/2096)) ([8997407](https://github.com/wardian-app/Wardian/commit/8997407470f175047eaecf1ec84d426bda829139))
+* **codex:** release Windows session handles during preparation ([#2101](https://github.com/wardian-app/Wardian/issues/2101)) ([727fa8f](https://github.com/wardian-app/Wardian/commit/727fa8f069db10415d54f32f8d9b062d2d718202))
+* **codex:** stop passing workspace trust as a -c override ([#2058](https://github.com/wardian-app/Wardian/issues/2058)) ([8f69de4](https://github.com/wardian-app/Wardian/commit/8f69de47d73b32a9340dda4e2af72918837544aa))
+* **delivery:** preserve activation authority and delivery receipts ([#2094](https://github.com/wardian-app/Wardian/issues/2094)) ([45fe9b2](https://github.com/wardian-app/Wardian/commit/45fe9b2b9338f681f3aab45dd21cc99ec1b5d871))
+* **deps:** update ecdsa to 0.17.1 for the Rust audit ([#2045](https://github.com/wardian-app/Wardian/issues/2045)) ([56afc1e](https://github.com/wardian-app/Wardian/commit/56afc1e5c7ddb146cfec9ec17d880b338f05632f))
+* **garden:** name landmarks at fit and preserve focus across roster changes ([#2087](https://github.com/wardian-app/Wardian/issues/2087)) ([d16e005](https://github.com/wardian-app/Wardian/commit/d16e00598af516f5496c9e32b6bedd7c3b2e21d8)), closes [#2078](https://github.com/wardian-app/Wardian/issues/2078)
+* **release:** allow publishing without macOS ([#2065](https://github.com/wardian-app/Wardian/issues/2065)) ([c804571](https://github.com/wardian-app/Wardian/commit/c804571ba15cb8cbcdb7ed2484b28d6f1904ae20))
+* **release:** keep the chat cache tool out of the app bundle ([#2066](https://github.com/wardian-app/Wardian/issues/2066)) ([05390c3](https://github.com/wardian-app/Wardian/commit/05390c3fdb1a85d0a0fae08f9884c7659eb8fbe7))
+* **remote:** preserve drafts across agent navigation ([#2086](https://github.com/wardian-app/Wardian/issues/2086)) ([995956f](https://github.com/wardian-app/Wardian/commit/995956f14d83e10b12c392e594cb93353f09cc6d)), closes [#2085](https://github.com/wardian-app/Wardian/issues/2085)
+* **remote:** read visible assistant answers without an extra tap ([#2027](https://github.com/wardian-app/Wardian/issues/2027)) ([dd92a52](https://github.com/wardian-app/Wardian/commit/dd92a5253566c9ef1b36f6c4dbc6d5a24e818ca3))
+* **spawn:** confirm durable registration from saved identity ([#1969](https://github.com/wardian-app/Wardian/issues/1969)) ([f3171e9](https://github.com/wardian-app/Wardian/commit/f3171e96ff2f2165ea39520ad1f748594e4e8152))
+* **ui:** remove the model line from the desktop agent list ([#2105](https://github.com/wardian-app/Wardian/issues/2105)) ([a5e8131](https://github.com/wardian-app/Wardian/commit/a5e81317a44eb93fff698200f9c37a513b67fea4))
+* **ui:** show model names without source prefixes ([#2092](https://github.com/wardian-app/Wardian/issues/2092)) ([2a5e360](https://github.com/wardian-app/Wardian/commit/2a5e360c3db189d99de9f4fd7ec54bb960009ec8))
+* **watch:** preserve terminal cursor-forward spacing ([#1985](https://github.com/wardian-app/Wardian/issues/1985)) ([1e0ef5b](https://github.com/wardian-app/Wardian/commit/1e0ef5ba84cd4f2954fbcc4b5dec6f0ffb287ffc))
+
+
+### Performance
+
+* **garden:** preserve rapid zoom gestures and reduce redraws ([#2055](https://github.com/wardian-app/Wardian/issues/2055)) ([635a5e9](https://github.com/wardian-app/Wardian/commit/635a5e989e6cd41d0ac5b1c9d0230a810e2f5d23))
+* **telemetry:** defer discovery and sample only tracked process trees ([#2084](https://github.com/wardian-app/Wardian/issues/2084)) ([92342a7](https://github.com/wardian-app/Wardian/commit/92342a73bc09b86a2529950fabb2d0bf084ee04d)), closes [#2077](https://github.com/wardian-app/Wardian/issues/2077)
+
 ## [0.6.2](https://github.com/wardian-app/Wardian/compare/v0.6.1...v0.6.2) (2026-12-03)
 
 
