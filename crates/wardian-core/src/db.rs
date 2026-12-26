@@ -1,5 +1,6 @@
 use crate::paths::state_db_path;
 pub mod agent_messaging;
+pub mod automation_reservations;
 pub mod causality;
 pub mod registered_dispatch;
 use once_cell::sync::Lazy;
@@ -229,6 +230,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     causality::migrate(conn)?;
     registered_dispatch::migrate(conn)?;
+    automation_reservations::migrate(conn)?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS mailbox_messages (
             id TEXT PRIMARY KEY,

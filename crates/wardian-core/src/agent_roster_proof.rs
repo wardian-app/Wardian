@@ -156,13 +156,44 @@ pub struct OwnerRosterProof {
 }
 
 /// Compare all three identity coordinates against a freshly observed roster.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedCurrent {
     pub authority: String,
     pub revision: u64,
     pub agent_id: String,
     pub incarnation: u64,
+}
+
+/// Check invalidation of an already qualified incarnation while the desktop
+/// holds the same per-agent lifecycle exclusion through dispatch.
+pub fn qualified_for_dispatch(
+    expected: &ExpectedCurrent,
+    config: &AgentConfig,
+) -> Result<bool, ProofError> {
+    if config.session_id != expected.agent_id {
+        return Ok(false);
+    }
+    let identity = digest(&Registration::from(config).identity)?;
+    crate::db::get_db_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM owner_roster_clock clock, owner_roster_incarnations i
+                JOIN agent_name_claims n ON n.owner_id = i.agent_id AND n.owner_kind = 'agent'
+                WHERE clock.singleton = 1 AND clock.authority = ?1
+                  AND i.agent_id = ?2 AND i.incarnation = ?3 AND i.retired = 0
+                  AND i.identity = ?4
+            )",
+            rusqlite::params![
+                expected.authority,
+                expected.agent_id,
+                expected.incarnation,
+                identity
+            ],
+            |row| row.get(0),
+        )?)
+    })
+    .map_err(|_| ProofError::Incomplete)
 }
 
 pub fn canonical_id(id: &str) -> bool {
@@ -236,11 +267,50 @@ pub fn observe(
 /// Rebuild and compare the complete proof before writing a durable reservation.
 /// The callback may use only this transaction for its reservation. In
 /// particular it must return before the caller starts any provider effects.
-pub fn reserve_current<T>(
+#[cfg(test)]
+pub(crate) fn reserve_current<T>(
     conn: &Connection,
     sources: &Sources<'_>,
     expected: &ExpectedCurrent,
     reserve: impl FnOnce(&Transaction<'_>) -> Result<T, ProofError>,
+) -> Result<T, ProofError> {
+    with_current(conn, sources, expected, true, |tx, current| {
+        if current.revision != expected.revision {
+            return Err(ProofError::Stale);
+        }
+        reserve(tx)
+    })
+}
+
+/// Validate the target incarnation and supply the current projection revision
+/// to the writer. New admissions can require an exact revision, while an
+/// original worker's handoff need not depend on unrelated roster changes.
+pub fn commit_current<T>(
+    conn: &Connection,
+    sources: &Sources<'_>,
+    expected: &ExpectedCurrent,
+    write: impl FnOnce(&Transaction<'_>, &ExpectedCurrent) -> Result<T, ProofError>,
+) -> Result<T, ProofError> {
+    with_current(conn, sources, expected, true, write)
+}
+
+/// Read against a complete current registration without advancing the durable
+/// projection. The caller supplies its original authority and incarnation.
+pub fn read_current<T>(
+    conn: &Connection,
+    sources: &Sources<'_>,
+    expected: &ExpectedCurrent,
+    read: impl FnOnce(&Transaction<'_>) -> Result<T, ProofError>,
+) -> Result<T, ProofError> {
+    with_current(conn, sources, expected, false, |tx, _| read(tx))
+}
+
+fn with_current<T>(
+    conn: &Connection,
+    sources: &Sources<'_>,
+    expected: &ExpectedCurrent,
+    commit: bool,
+    access: impl FnOnce(&Transaction<'_>, &ExpectedCurrent) -> Result<T, ProofError>,
 ) -> Result<T, ProofError> {
     if !canonical_id(&expected.agent_id) {
         return Err(ProofError::InvalidId);
@@ -248,7 +318,6 @@ pub fn reserve_current<T>(
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let proof = project(&tx, sources)?;
     if proof.authority != expected.authority
-        || proof.revision != expected.revision
         || !proof.entries.iter().any(|entry| {
             entry.agent_id == expected.agent_id
                 && entry.disposition == Disposition::Current
@@ -257,8 +326,16 @@ pub fn reserve_current<T>(
     {
         return Err(ProofError::Stale);
     }
-    let result = reserve(&tx)?;
-    tx.commit()?;
+    let current = ExpectedCurrent {
+        revision: proof.revision,
+        ..expected.clone()
+    };
+    let result = access(&tx, &current)?;
+    if commit {
+        tx.commit()?;
+    } else {
+        tx.rollback()?;
+    }
     Ok(result)
 }
 

@@ -29,11 +29,10 @@ pub(super) async fn observe<R: Runtime>(
         .map_err(|_| denied())?;
     let proof = with_owner_roster(
         app,
-        None,
-        requested,
+        RosterAccess::Observe(requested),
         move || authorize(&token).map_err(|_| ProofError::Denied),
         Ok,
-        |_, _| Err(ProofError::Denied),
+        |_, _, _, _| Err(ProofError::Denied),
     )
     .await
     .map_err(|error| match error {
@@ -56,24 +55,41 @@ fn denied() -> ControlError {
     )
 }
 
+pub(crate) enum RosterAccess {
+    Observe(Vec<String>),
+    Commit(ExpectedCurrent),
+    Lookup(ExpectedCurrent),
+}
+
+impl RosterAccess {
+    fn expected(&self) -> Option<&ExpectedCurrent> {
+        match self {
+            Self::Observe(_) => None,
+            Self::Commit(expected) | Self::Lookup(expected) => Some(expected),
+        }
+    }
+}
+
 /// Run only in the current desktop owner. The expected proof supplies the
 /// exact UUID for both the lifecycle lock and the writer transaction.
-/// Authorization, read, and reservation callbacks must not acquire owner
-/// fences. Authenticate before entering this function as well.
-pub(crate) async fn with_owner_roster<R: Runtime, T: Send + 'static>(
+/// Authenticate before entering this function as well. The returned local
+/// authorization guard remains live through the owner transaction commit.
+/// Callbacks must not reacquire the roster or lifecycle fences.
+pub(crate) async fn with_owner_roster<R: Runtime, T: Send + 'static, G>(
     app: &AppHandle<R>,
-    expected: Option<ExpectedCurrent>,
-    requested: Vec<String>,
-    authorize: impl FnOnce() -> Result<(), ProofError> + Send + 'static,
+    access: RosterAccess,
+    authorize: impl FnOnce() -> Result<G, ProofError> + Send + 'static,
     read: impl FnOnce(OwnerRosterProof) -> Result<T, ProofError> + Send + 'static,
-    reserve: impl FnOnce(&Transaction<'_>, &ExpectedCurrent) -> Result<T, ProofError> + Send + 'static,
+    transaction: impl FnOnce(&Transaction<'_>, &ExpectedCurrent, &AgentConfig, &G) -> Result<T, ProofError>
+        + Send
+        + 'static,
 ) -> Result<T, ProofError> {
     let state = app.state::<AppState>();
     if !state.agent_roster_restored.load(Ordering::Acquire) {
         return Err(ProofError::Incomplete);
     }
 
-    let lifecycle = match expected.as_ref().map(|proof| proof.agent_id.as_str()) {
+    let lifecycle = match access.expected().map(|proof| proof.agent_id.as_str()) {
         Some(id) if agent_roster_proof::canonical_id(id) => Some(
             tokio::time::timeout(ROSTER_WAIT, state.lock_agent_lifecycle(id))
                 .await
@@ -157,17 +173,33 @@ pub(crate) async fn with_owner_roster<R: Runtime, T: Send + 'static>(
                 hold_ids,
                 hold_native_ids,
             };
-            authorize()?;
-            match expected {
-                Some(expected) => {
-                    agent_roster_proof::reserve_current(&connection, &sources, &expected, |tx| {
-                        reserve(tx, &expected)
+            let authorization = authorize()?;
+            let current = |expected: &ExpectedCurrent| {
+                configs
+                    .iter()
+                    .find(|config| config.session_id == expected.agent_id)
+                    .ok_or(ProofError::Stale)
+            };
+            match &access {
+                RosterAccess::Commit(expected) => {
+                    let config = current(expected)?;
+                    agent_roster_proof::commit_current(
+                        &connection,
+                        &sources,
+                        expected,
+                        |tx, proof| transaction(tx, proof, config, &authorization),
+                    )
+                }
+                RosterAccess::Lookup(expected) => {
+                    let config = current(expected)?;
+                    agent_roster_proof::read_current(&connection, &sources, expected, |tx| {
+                        transaction(tx, expected, config, &authorization)
                     })
                 }
-                None => read(agent_roster_proof::observe(
+                RosterAccess::Observe(requested) => read(agent_roster_proof::observe(
                     &connection,
                     &sources,
-                    &requested,
+                    requested,
                 )?),
             }
         })
@@ -284,6 +316,12 @@ mod tests {
 
     #[tokio::test]
     async fn exact_reservation_fences_in_place_native_publication_and_the_target_lifecycle() {
+        use wardian_core::agent_lifecycle_intent::{
+            advance_agent_lifecycle_intent, AgentLifecycleIntent, ExpectedActiveLifecycle,
+        };
+        use wardian_core::db::automation_reservations::{
+            self, Caller, ExactRequest, Invocation, Operation, Reservation, ReservationInput,
+        };
         use wardian_core::db::{upsert_agent_with_conn, AgentUpsert};
 
         let home = TestWardianHome::new_async().await;
@@ -293,7 +331,7 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let active = crate::control::tests::test_agent(&id, "Fixture", "Coder");
         let mut config = active.config.lock().unwrap().clone();
-        config.is_off = true;
+        config.is_off = false;
         config.resume_session = Some("fixture-native".into());
         *active.config.lock().unwrap() = config.clone();
         let config_for_watcher = active.config.clone();
@@ -317,7 +355,7 @@ mod tests {
                 provider: &config.provider,
                 workspace: Some(&config.folder),
                 project: None,
-                is_off: true,
+                is_off: false,
                 created_at: None,
             },
         )
@@ -328,13 +366,17 @@ mod tests {
                 params![config.session_name, id],
             )
             .unwrap();
+        let active_intent =
+            advance_agent_lifecycle_intent(&id, None, AgentLifecycleIntent::Active).unwrap();
+        let active_lifecycle = ExpectedActiveLifecycle {
+            revision: active_intent.revision,
+        };
         let proof = with_owner_roster(
             app.handle(),
-            None,
-            Vec::new(),
+            RosterAccess::Observe(Vec::new()),
             || Ok(()),
             Ok,
-            |_, _| panic!("observation attempted reservation"),
+            |_, _, _, _| panic!("observation attempted reservation"),
         )
         .await
         .unwrap();
@@ -344,34 +386,82 @@ mod tests {
             agent_id: id.clone(),
             incarnation: proof.entries[0].incarnation.unwrap(),
         };
-        connection
-            .execute_batch("CREATE TABLE fixture_reservations(agent_id TEXT NOT NULL)")
-            .unwrap();
-        with_owner_roster(
+        let caller = uuid::Uuid::new_v4().to_string();
+        let exact = ExactRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            recipient_id: id,
+        };
+        let writer_caller = caller.clone();
+        let audience = "fixture-automation";
+        let invocation = Invocation {
+            exact: exact.clone(),
+            workflow_id: "fixture-workflow".into(),
+            workflow_version: "a".repeat(64),
+            node_id: "fixture-node".into(),
+        };
+        let reservation = with_owner_roster(
             app.handle(),
-            Some(expected),
-            Vec::new(),
+            RosterAccess::Commit(expected.clone()),
             || Ok(()),
             |_| panic!("reservation attempted an unbound read"),
-            move |transaction, owner| {
+            move |transaction, owner, _, _| {
                 // The provider watcher takes this same config lock before changing
                 // a native identity. It cannot interleave with the commit.
                 assert!(config_for_watcher.try_lock().is_err());
                 assert!(lifecycle.try_lock().is_err());
-                transaction.execute(
-                    "INSERT INTO fixture_reservations VALUES (?1)",
-                    [&owner.agent_id],
-                )?;
-                Ok(())
+                automation_reservations::reserve(
+                    transaction,
+                    owner,
+                    Caller {
+                        id: &writer_caller,
+                        audience,
+                    },
+                    ReservationInput {
+                        invocation: &invocation,
+                        run_id: "fixture-run",
+                        request_digest: &[1; 32],
+                        active_lifecycle,
+                        dispatch_key: None,
+                    },
+                    |authorization| {
+                        assert_eq!(authorization.operation, Operation::Reserve);
+                        assert_eq!(authorization.receipt.invocation, invocation);
+                        assert_eq!(authorization.receipt.run_id, "fixture-run");
+                        Ok(())
+                    },
+                )
             },
         )
         .await
         .unwrap();
-        let reserved: String = connection
-            .query_row("SELECT agent_id FROM fixture_reservations", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(reserved, id);
+        let Reservation::Created(receipt) = reservation else {
+            panic!("expected a new automation reservation");
+        };
+        let recovered = with_owner_roster(
+            app.handle(),
+            RosterAccess::Lookup(expected),
+            || Ok(()),
+            |_| panic!("lookup attempted an unbound read"),
+            move |transaction, owner, _, _| {
+                automation_reservations::lookup(
+                    transaction,
+                    owner,
+                    Caller {
+                        id: &caller,
+                        audience,
+                    },
+                    &exact,
+                    |authorization| {
+                        assert_eq!(authorization.operation, Operation::Lookup);
+                        assert_eq!(authorization.receipt.run_id, "fixture-run");
+                        Ok(())
+                    },
+                )
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, Some(receipt));
     }
 }

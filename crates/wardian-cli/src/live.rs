@@ -44,6 +44,7 @@ struct AgentWatchRequest<'a> {
 enum ControlOperation {
     AgentList,
     OwnerRosterProof,
+    ControllerAutomationLookup,
     AgentDoctor,
     AgentDelete,
     AgentRename,
@@ -216,6 +217,25 @@ pub fn owner_roster_proof(requested_agent_ids: Vec<String>) -> io::Result<serde_
             requested_agent_ids,
         }),
     )
+}
+
+/// Send exactly one controller automation request. Dropping the client
+/// connection on timeout gives no launch or no-effect evidence.
+pub fn controller_automation(request: ControlRequest) -> io::Result<serde_json::Value> {
+    let operation = match &request {
+        ControlRequest::ControllerAutomationLaunch { .. } => ControlOperation::AutomationRun,
+        ControlRequest::ControllerAutomationLookup { .. } => {
+            ControlOperation::ControllerAutomationLookup
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected controller automation",
+            ))
+        }
+    };
+    let runtime = build_runtime()?;
+    timeout_block(&runtime, operation, send_request(request))
 }
 
 /// Ask the app to issue one offer; never retry or persist the returned secret.
@@ -997,6 +1017,7 @@ fn timeout_block(
 fn operation_timeout(operation: &ControlOperation) -> Duration {
     match operation {
         ControlOperation::AgentList | ControlOperation::AgentSpawnGet => CONTROL_TIMEOUT,
+        ControlOperation::ControllerAutomationLookup => Duration::from_secs(5),
         ControlOperation::AgentDoctor | ControlOperation::OwnerRosterProof => {
             CONTROL_DIAGNOSTIC_TIMEOUT
         }

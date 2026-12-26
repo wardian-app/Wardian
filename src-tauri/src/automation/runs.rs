@@ -327,6 +327,7 @@ pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
                         error: message.clone(),
                     },
                 );
+                event.startup_interrupted = true;
                 if has_snapshot
                     && state.next_seq == event_next_seq
                     && checkpoint.next_seq <= event_next_seq

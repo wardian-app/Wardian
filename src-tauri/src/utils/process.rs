@@ -588,11 +588,12 @@ impl OwnedBootstrapChild {
         command: &mut tokio::process::Command,
         on_started: impl FnOnce(),
     ) -> Result<Self, String> {
-        Self::spawn_with_cleanup(command, on_started, || {})
+        Self::spawn_with_cleanup(command, || Ok(()), on_started, || {})
     }
 
     pub(crate) fn spawn_with_cleanup(
         command: &mut tokio::process::Command,
+        require_permission: impl Fn() -> Result<(), String>,
         on_started: impl FnOnce(),
         on_setup_closed: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
@@ -601,10 +602,10 @@ impl OwnedBootstrapChild {
         {
             Self::spawn_with_observed_setup(
                 command,
-                || Ok(()),
+                &require_permission,
                 on_started,
                 |job, pid| assign_pid_to_job(job, pid, "contained child"),
-                resume_suspended_process,
+                |pid| resume_suspended_process_if(pid, &require_permission),
                 &mut None,
                 on_setup_closed,
             )
@@ -616,9 +617,7 @@ impl OwnedBootstrapChild {
         }
         #[cfg(not(windows))]
         {
-            let _ = command;
-            let _ = on_started;
-            let _ = on_setup_closed;
+            let _ = (command, require_permission, on_started, on_setup_closed);
             Err("owned bootstrap containment is unavailable on this platform".to_string())
         }
     }
@@ -864,6 +863,14 @@ fn bootstrap_job_active_processes(job: &win32job::Job) -> Result<u32, String> {
 
 #[cfg(windows)]
 fn resume_suspended_process(pid: u32) -> Result<(), String> {
+    resume_suspended_process_if(pid, || Ok(()))
+}
+
+#[cfg(windows)]
+fn resume_suspended_process_if(
+    pid: u32,
+    require_permission: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     use winapi::um::processthreadsapi::OpenProcess;
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
     let process = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
@@ -877,8 +884,9 @@ fn resume_suspended_process(pid: u32) -> Result<(), String> {
     unsafe extern "system" {
         fn NtResumeProcess(process: winapi::um::winnt::HANDLE) -> i32;
     }
-    let status = unsafe { NtResumeProcess(process) };
+    let status = require_permission().map(|()| unsafe { NtResumeProcess(process) });
     unsafe { winapi::um::handleapi::CloseHandle(process) };
+    let status = status?;
     if status < 0 {
         return Err(format!(
             "failed to resume suspended bootstrap process (status {status})"

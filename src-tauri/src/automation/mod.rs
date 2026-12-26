@@ -46,6 +46,7 @@ struct PromptSite<'a> {
 struct WorkflowStartRequest {
     request: AdmissionRequest,
     interrupted: bool,
+    controller: Option<Arc<crate::control::automation_reservation::ControllerDispatch>>,
 }
 
 /// The real StepExecutor: drives headless agents and local side effects for one
@@ -63,6 +64,7 @@ pub struct LiveStepExecutor {
     run_root: Option<PathBuf>,
     memory_principal: Option<String>,
     notification_app: Option<tauri::AppHandle>,
+    controller: Option<Arc<crate::control::automation_reservation::ControllerDispatch>>,
 }
 
 impl LiveStepExecutor {
@@ -135,6 +137,7 @@ impl LiveStepExecutor {
             run_root: None,
             memory_principal: None,
             notification_app: None,
+            controller: None,
         }
     }
 
@@ -179,6 +182,14 @@ impl LiveStepExecutor {
     /// data.
     pub fn with_memory_principal(mut self, agent_id: String) -> Self {
         self.memory_principal = Some(agent_id);
+        self
+    }
+
+    pub(crate) fn with_controller_dispatch(
+        mut self,
+        controller: Arc<crate::control::automation_reservation::ControllerDispatch>,
+    ) -> Self {
+        self.controller = Some(controller);
         self
     }
 
@@ -233,10 +244,14 @@ impl LiveStepExecutor {
             provider,
             prompt.as_bytes(),
         )
-        .map(|request| {
+        .map(|mut request| {
+            if let Some(controller) = &self.controller {
+                request.owner = format!("controller:{}", controller.caller_id());
+            }
             Some(WorkflowStartRequest {
                 request,
                 interrupted: site.interrupted,
+                controller: self.controller.clone(),
             })
         })
         .map_err(|error| StepError::new(error.to_string()))
@@ -250,6 +265,19 @@ impl LiveStepExecutor {
     ) -> Result<String, StepError> {
         let node = site.node;
         let role = assignment_role_name(agent_ref);
+        if let Some(controller) = &self.controller {
+            let assigned = self.assignments.get(&role);
+            let matches = matches!(assigned, Some(AutomationRoleAssignment::Agent { agent_id, .. })
+                if self.automation_origin.as_ref().is_some_and(|(_, run)|
+                    controller.matches_task(run, site.node, agent_id)));
+            if !matches
+                || site.interrupted
+                || site.loop_iteration.is_some()
+                || !matches!(site.phase, WorkflowPhase::Prompt)
+            {
+                return Err(StepError::new("Controller task binding changed"));
+            }
+        }
         if let Some(assignment) = self.assignments.get(&role) {
             return self
                 .run_assigned_prompt(site, agent_ref, &role, assignment, prompt)
@@ -474,6 +502,11 @@ impl LiveStepExecutor {
             }
         };
         let route = resolve::choose_agent_route(conversation, busy_policy, admission);
+        if self.controller.is_some() && !matches!(route, PlannedAgentRoute::BackgroundFresh) {
+            return Err(StepError::new(
+                "Controller tasks require a fresh registered background start",
+            ));
+        }
 
         match route {
             PlannedAgentRoute::OpenSession
@@ -730,10 +763,27 @@ impl StepExecutor for LiveStepExecutor {
                 phase: WorkflowPhase::Prompt,
                 interrupted: req.interrupted_visit,
             };
-            let response = self.run_prompt(site, &req.agent, prompt).await?;
-            output::extract_structured_output(&response, req.output_schema.as_deref())
-                .map(StepOutput)
-                .map_err(StepError::new)
+            let result = async {
+                let response = self.run_prompt(site, &req.agent, prompt).await?;
+                output::extract_structured_output(&response, req.output_schema.as_deref())
+                    .map(StepOutput)
+                    .map_err(StepError::new)
+            }
+            .await;
+            if self.controller.is_none() {
+                return result;
+            }
+            // Keep the single task's terminal error frame observable without
+            // reading or returning potentially large provider output.
+            result.map_err(|mut error| {
+                const MAX_CONTROLLER_ERROR_BYTES: usize = 8192;
+                if error.0.len() > MAX_CONTROLLER_ERROR_BYTES {
+                    error
+                        .0
+                        .truncate(error.0.floor_char_boundary(MAX_CONTROLLER_ERROR_BYTES));
+                }
+                error
+            })
         })
     }
 

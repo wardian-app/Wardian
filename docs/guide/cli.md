@@ -1363,3 +1363,91 @@ roster exceeds 4,096 UUIDs. At most 256 explicit UUIDs may be requested. Use the
 revision and incarnation as inputs to fresh owner-side activation reservation.
 The credential permits a batch read through local control only. Revoke it with
 `wardian controller revoke <controller-id>`.
+
+### Controller automation launch and receipt lookup
+
+The desktop owner can issue an expiring credential scoped to one registered
+agent UUID, one immutable workflow version, and one execution node. The
+`automation:launch` scope admits a request. The separate `automation:lookup`
+scope permits reading the same controller's original receipt. A controller
+that needs to launch and recover a lost reply must be explicitly granted both.
+The audience is `https://wardian.local/authority/automation-reservation/v1`
+on the local owner transport. Keep the credential in the consuming process's
+`WARDIAN_CONTROLLER_TOKEN` environment.
+
+```sh
+wardian controller create-automation-grant --name '<local-consumer-name>' \
+  --agent '<agent-uuid>' --workflow '<workflow-id>' \
+  --version '<workflow-file-sha256>' --node '<task-node-id>' \
+  --workspace '<absolute-agent-workspace>' --registration-file '<owner-registration-json>' \
+  --scope automation:launch --scope automation:lookup \
+  --expires-at '<future-rfc3339>'
+wardian controller automation-launch '<launch-request-json-file>'
+wardian controller automation-lookup '<lookup-request-json-file>'
+```
+
+**PowerShell**
+
+```powershell
+wardian controller create-automation-grant --name '<local-consumer-name>' `
+  --agent '<agent-uuid>' --workflow '<workflow-id>' `
+  --version '<workflow-file-sha256>' --node '<task-node-id>' `
+  --workspace '<absolute-agent-workspace>' --registration-file '<owner-registration-json>' `
+  --scope automation:launch --scope automation:lookup `
+  --expires-at '<future-rfc3339>'
+wardian controller automation-launch '<launch-request-json-file>'
+wardian controller automation-lookup '<lookup-request-json-file>'
+```
+
+Use lowercase SHA-256 of the exact workflow file in the owner's automation
+library at `<workflow-id>.md`, including front matter and body. At issuance, provide the owner-observed
+registration object for the selected agent. Replacement of that incarnation
+requires a new explicit grant. For launch permission, the owner also reads
+the agent's durable Active lifecycle and returns the grant's immutable
+`active_lifecycle` object, for example `{"revision": 12}`. A missing,
+Off, paused, or dormant lifecycle cannot authorize a controller launch.
+This route accepts a manual trigger
+connected to one task with a static role and prompt. The owner binds that role
+to the selected agent in its configured workspace. The request cannot alter
+the workflow file, workspace, role binding, prompt, command, or executable.
+The task uses a fresh registered background conversation and the ordinary
+one-shot Fail policy if capacity or the agent is busy.
+
+Both request files have `invocation` and `registration` objects. The
+`invocation` contains `workflow_id`, `workflow_version`, `node_id` and an
+`exact` object with `request_id`, `attempt_id`, and `recipient_id` as canonical
+UUIDs. Populate `registration` with `authority`, `revision`, `agent_id`, and
+`incarnation` from current owner roster evidence for the target. In the
+launch request, include the exact `active_lifecycle` from provisioning and
+retain it before sending. A lifecycle transition invalidates new work under
+that grant even if the same agent becomes Active again. A fresh launch
+requires explicit owner reauthorization with a new grant. Launch also accepts
+an optional `input` object, bounded to 16 KiB after normalization.
+Owner roster evidence alone grants neither automation operation.
+
+Retain the original invocation and registration after sending a launch. Use
+exact lookup when the response is lost. Identical launches recover the original
+receipt under current lookup authorization. Changed reuse is rejected.
+Lookup uses the original authority and incarnation, so another agent's
+registration change does not prevent recovery. The original lookup grant can
+read a committed receipt across lifecycle changes. Legacy grants without the
+Active revision can read their original receipts with lookup permission.
+A missing receipt or a timeout
+leaves the prior outcome unknown. Controller runs cannot be restarted through
+the ordinary Resume or approval controls.
+
+The receipt binds the planned `run_id` before the host begins. `host_started`
+reports the owner's durable engine handoff. `host_start_refused` records a
+definite refusal before that handoff. Both fields are false while the handoff
+remains unresolved. `provider` reports independent
+coupled-journal evidence as `unknown`, `no_effect`, or `accepted`.
+`pre_submit_rejection` is `conversation_busy` only when the admission ledger
+records a terminal lease-contention refusal before submission and the exact
+dispatch attempt is closed and fenced against provider effect. This value
+remains readable after restart. It is `null` when the proof is missing,
+contradictory, or indicates another outcome. Generic `no_effect` does not
+establish this refusal.
+`workflow_completion` reports a terminal state from the original
+engine's bound event log, including after restart. A startup interruption does
+not supply a workflow completion. These observations confer no authority to
+send again and carry no Inbox consumption claim.

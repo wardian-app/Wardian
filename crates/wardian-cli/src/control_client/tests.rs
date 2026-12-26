@@ -136,3 +136,58 @@ fn exchange_json_preserves_backend_error_details() {
         );
     });
 }
+
+#[test]
+fn controller_receipt_requires_a_single_bounded_frame() {
+    use wardian_core::agent_roster_proof::ExpectedCurrent;
+    use wardian_core::control::ControllerSecret;
+    use wardian_core::db::automation_reservations::{ExactRequest, Invocation, LookupRequest};
+
+    let rt = build_runtime().unwrap();
+    rt.block_on(async {
+        let request = ControlRequest::ControllerAutomationLookup {
+            token: ControllerSecret::new("synthetic".into()),
+            request: Box::new(LookupRequest {
+                invocation: Invocation {
+                    exact: ExactRequest {
+                        request_id: "request".into(),
+                        attempt_id: "attempt".into(),
+                        recipient_id: "agent".into(),
+                    },
+                    workflow_id: "workflow".into(),
+                    workflow_version: "a".repeat(64),
+                    node_id: "task".into(),
+                },
+                registration: ExpectedCurrent {
+                    authority: "authority".into(),
+                    revision: 1,
+                    agent_id: "agent".into(),
+                    incarnation: 1,
+                },
+            }),
+        };
+        for (response, valid) in [
+            ("null\n".to_owned(), true),
+            ("null".to_owned(), false),
+            (format!("{}\n", " ".repeat(64 * 1024)), false),
+        ] {
+            let (mut client, server) = tokio::io::duplex(128 * 1024);
+            let serve = async move {
+                let mut server = BufReader::new(server);
+                let mut incoming = String::new();
+                server.read_line(&mut incoming).await.unwrap();
+                server
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (reply, ()) = tokio::join!(exchange_json(&mut client, request.clone()), serve);
+            if valid {
+                assert_eq!(reply.unwrap(), serde_json::Value::Null);
+            } else {
+                assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    });
+}

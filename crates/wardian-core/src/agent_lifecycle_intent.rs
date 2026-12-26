@@ -59,6 +59,41 @@ impl AgentLifecycleRecord {
     }
 }
 
+/// A positive lifecycle precondition issued by the local owner before launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedActiveLifecycle {
+    pub revision: i64,
+}
+
+impl ExpectedActiveLifecycle {
+    /// Observe the exact agent's durable Active intent without writing state.
+    pub fn observe(db_path: &std::path::Path, agent_id: &str) -> Result<Self, Box<dyn Error>> {
+        let conn =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let record = read_intent(&conn, agent_id)?;
+        if let Some(record) = record {
+            let expected = Self {
+                revision: record.revision,
+            };
+            if expected.matches(Some(record)) {
+                return Ok(expected);
+            }
+        }
+        Err("agent has no explicit non-dormant Active lifecycle".into())
+    }
+
+    /// Match only the original explicit Active revision, even after resume.
+    pub fn matches(self, record: Option<AgentLifecycleRecord>) -> bool {
+        self.revision > 0
+            && record.is_some_and(|record| {
+                record.revision == self.revision
+                    && record.intent == AgentLifecycleIntent::Active
+                    && !record.dormant
+            })
+    }
+}
+
 /// The live host and terminal generation captured when the operator pauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PauseTarget {
@@ -602,7 +637,7 @@ pub fn confirm_agent_pause_from_verified_hold(
     crate::db::get_db_conn(|conn| confirm_pause_from_verified_hold(conn, agent_id, acquisition_id))
 }
 
-fn read_intent(
+pub(crate) fn read_intent(
     conn: &Connection,
     agent_id: &str,
 ) -> Result<Option<AgentLifecycleRecord>, Box<dyn Error>> {

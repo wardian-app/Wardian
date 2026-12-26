@@ -2,6 +2,7 @@ pub(crate) mod agent_lifecycle;
 mod agent_spawn;
 mod archive_adoption;
 mod archive_vacancy;
+pub(crate) mod automation_reservation;
 mod hold_release;
 mod operator;
 pub(crate) mod owner_roster_proof;
@@ -412,21 +413,14 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
                 .map_err(browser_control_error)?,
         ),
 
-        ControlRequest::AgentDelete {
-            target,
-            confirm_name,
-            force,
-        } => {
-            let state = app.state::<AppState>();
-            let uuid = agent_spawn::resolve_removal_uuid(&state, &target)
-                .await?
-                .ok_or_else(|| ControlError::not_found(format!("agent not found: {target}")))?;
-            crate::commands::agent::delete_agent(uuid, confirm_name, force, state, app.clone())
-                .await
-                .map_err(ControlError::bad_request)?;
-            ok_json(&OkResponse::new())
+        ControlRequest::ControllerAutomationLaunch { token, request } => {
+            automation_reservation::launch(app, token, *request).await
         }
-        request @ (ControlRequest::AgentRename { .. }
+        ControlRequest::ControllerAutomationLookup { token, request } => {
+            automation_reservation::lookup(app, token, *request).await
+        }
+        request @ (ControlRequest::AgentDelete { .. }
+        | ControlRequest::AgentRename { .. }
         | ControlRequest::OwnerRosterProof { .. }
         | ControlRequest::RemoteClientPairingOffer { .. }
         | ControlRequest::AgentReleaseHold { .. }

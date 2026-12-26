@@ -1213,10 +1213,21 @@ pub async fn automation_resume(
     bindings: Option<HashMap<String, String>>,
     assignments: Option<AutomationAssignments>,
 ) -> Result<serde_json::Value, String> {
+    if wardian_core::db::automation_reservations::is_controller_run_id(&run_id) {
+        return Err("Controller automation can only be reconciled by exact receipt lookup".into());
+    }
     let blueprint = parse_blueprint_for_run(&blueprint_id, &blueprint_path)?;
     validate_blueprint_for_execution(&blueprint)?;
     let run_root =
         wardian_core::paths::automation_run_dir(&blueprint_id, &run_id).ok_or("no wardian home")?;
+    if read_checkpoint(&run_root)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|state| {
+            wardian_core::db::automation_reservations::is_controller_run_id(&state.run_id)
+        })
+    {
+        return Err("Controller automation can only be reconciled by exact receipt lookup".into());
+    }
     let invocation = runs::read_run_invocation(&run_root)?;
     let provider = provider
         .or_else(|| invocation.as_ref().map(|value| value.provider.clone()))
@@ -1361,10 +1372,21 @@ pub async fn approve_automation_for_surface(
     bindings: Option<HashMap<String, String>>,
     assignments: Option<AutomationAssignments>,
 ) -> Result<serde_json::Value, String> {
+    if wardian_core::db::automation_reservations::is_controller_run_id(&run_id) {
+        return Err("Controller automation can only be reconciled by exact receipt lookup".into());
+    }
     let blueprint = parse_blueprint_for_run(&blueprint_id, &blueprint_path)?;
     validate_blueprint_for_execution(&blueprint)?;
     let run_root =
         wardian_core::paths::automation_run_dir(&blueprint_id, &run_id).ok_or("no wardian home")?;
+    if read_checkpoint(&run_root)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|state| {
+            wardian_core::db::automation_reservations::is_controller_run_id(&state.run_id)
+        })
+    {
+        return Err("Controller automation can only be reconciled by exact receipt lookup".into());
+    }
 
     if granted {
         let invocation = runs::read_run_invocation(&run_root)?;

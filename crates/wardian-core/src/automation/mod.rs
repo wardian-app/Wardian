@@ -14,6 +14,7 @@ pub mod locate;
 pub mod normalize;
 pub mod parse;
 pub mod projections;
+pub mod registered_launch;
 pub mod registry;
 pub mod validate;
 

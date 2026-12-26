@@ -180,6 +180,15 @@ impl TauriHeadlessAgentRunner {
         let (target, publish_headless) =
             registered_background_snapshot(&state, &spec, agent_id, config).await?;
 
+        if let Some(controller) = &start.controller {
+            if !controller.matches_workspace(&spec.cwd, &spec.provider)
+                || target.revision.as_ref().ok().copied() != Some(controller.lifecycle_revision())
+            {
+                return Err(StepError::new(
+                    "Controller task target or lifecycle changed",
+                ));
+            }
+        }
         let cancellation_marker = cancellation_marker(&spec);
         if start_cancelled(cancellation_marker.as_deref()) {
             return Err(StepError::new("Registered provider start was cancelled"));
@@ -221,8 +230,10 @@ impl TauriHeadlessAgentRunner {
             CapacityStartRequest {
                 admission: start.request,
                 interaction_id: interaction_id.clone(),
-                // This route has no caller-supplied W12 reservation identity.
-                attempt_id: None,
+                attempt_id: start
+                    .controller
+                    .as_ref()
+                    .map(|controller| controller.attempt_id().to_owned()),
                 lease,
                 workspace: spec.cwd.clone(),
                 deadline,
@@ -232,6 +243,7 @@ impl TauriHeadlessAgentRunner {
         )
         .await
         .map_err(|error| registered_capacity_error(busy_policy, error))?;
+        let registered = registered.with_controller_dispatch(start.controller);
         let lease_owner = registered
             .coupled_lease_owner()
             .ok_or_else(|| StepError::new("Registered provider admission has no exact lease"))?

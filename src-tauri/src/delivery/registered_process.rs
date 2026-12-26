@@ -2,12 +2,14 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use wardian_core::agent_lifecycle_intent::{
     load_agent_lifecycle_intent, registered_start_revision,
 };
+use wardian_core::agent_replacement::AgentRosterBarrier;
 use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
 #[cfg(test)]
 use wardian_core::conversation_lease::ConversationLease;
@@ -34,6 +36,7 @@ pub(crate) struct RegisteredProcessStart {
     revision: Option<i64>,
     launch: RegisteredLaunch,
     client_authority: Option<crate::remote::client_messages::ClientSendAuthority>,
+    controller: Option<Arc<crate::control::automation_reservation::ControllerDispatch>>,
     pub(crate) ownership: Arc<RegisteredProcessOwnership>,
 }
 
@@ -59,6 +62,25 @@ impl RegisteredStartTarget {
 pub(crate) struct RegisteredSpawnGuard<'a> {
     start: &'a RegisteredProcessStart,
     _lifecycle: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Keep the live config and grant pinned through synchronous child handoff.
+/// Saved roster changes are fenced by the lifetime of the roster barrier.
+pub(crate) struct ControllerSpawnPermit<'a> {
+    config: MutexGuard<'a, AgentConfig>,
+    authority: wardian_core::controllers::ControllerCommitAuthority,
+}
+
+impl ControllerSpawnPermit<'_> {
+    pub(crate) fn is_current(&self) -> bool {
+        self.authority
+            .principal
+            .authorize(
+                wardian_core::controllers::ControllerScope::AutomationLaunch,
+                Some(&self.config.session_id),
+            )
+            .is_ok()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,13 +119,18 @@ impl RegisteredDispatch {
         }
     }
 
-    fn begin_effect(&self) -> Result<bool, String> {
+    fn begin_effect(&self, permitted: impl FnOnce() -> bool) -> Result<bool, String> {
         match self {
             #[cfg(test)]
-            Self::Standalone(fixture) => fixture
-                .dispatch
-                .begin_effect(&fixture.lease, &chrono::Utc::now().to_rfc3339()),
-            Self::Coupled(owner) => owner.begin_effect(),
+            Self::Standalone(fixture) => {
+                if !permitted() {
+                    return Ok(false);
+                }
+                fixture
+                    .dispatch
+                    .begin_effect(&fixture.lease, &chrono::Utc::now().to_rfc3339())
+            }
+            Self::Coupled(owner) => owner.begin_effect(permitted),
         }
     }
 
@@ -279,6 +306,7 @@ impl RegisteredProcessStart {
             revision,
             launch,
             client_authority: None,
+            controller: None,
             ownership: Arc::new(RegisteredProcessOwnership {
                 dispatch: RegisteredDispatch::Coupled(Box::new(owner)),
                 agent_id: prepared.session_id.clone(),
@@ -315,6 +343,58 @@ impl RegisteredProcessStart {
                 && owner.lease().owner() == lease
                 && serde_json::to_value(&self.prepared).ok().zip(serde_json::to_value(config).ok())
                     .is_some_and(|(prepared, current)| prepared == current))
+    }
+
+    pub(crate) fn with_controller_dispatch(
+        mut self,
+        controller: Option<Arc<crate::control::automation_reservation::ControllerDispatch>>,
+    ) -> Self {
+        self.controller = controller;
+        self
+    }
+
+    /// Acquire under the existing lifecycle guard, in the same order as
+    /// owner roster revalidation. Ordinary registered launches do not take
+    /// this additional fence.
+    pub(crate) async fn hold_controller_roster(
+        &self,
+    ) -> Result<Option<AgentRosterBarrier>, HeadlessRunError> {
+        if self.controller.is_none() {
+            return Ok(None);
+        }
+        crate::manager::roster_io::acquire_roster_barrier_with_timeout(Duration::from_secs(2))
+            .await
+            .map(Some)
+            .map_err(HeadlessRunError::definite)
+    }
+
+    pub(crate) fn acquire_controller_authority<'a>(
+        &'a self,
+        roster: Option<&'a AgentRosterBarrier>,
+    ) -> Result<Option<ControllerSpawnPermit<'a>>, HeadlessRunError> {
+        let Some(controller) = &self.controller else {
+            return Ok(None);
+        };
+        roster.ok_or_else(|| HeadlessRunError::definite("Owner roster guard is unavailable"))?;
+        // Watchers update the live config before acquiring the save barrier.
+        // Hold its mutex too so neither half of publication can cross spawn.
+        let config = self
+            .config_identity
+            .try_lock()
+            .map_err(|_| HeadlessRunError::definite("Registered agent config is unavailable"))?;
+        let snapshot = serde_json::to_value(&self.prepared)
+            .map_err(|error| HeadlessRunError::definite(error.to_string()))?;
+        let current = serde_json::to_value(&*config)
+            .map_err(|error| HeadlessRunError::definite(error.to_string()))?;
+        if snapshot != current {
+            return Err(HeadlessRunError::definite(
+                "Registered agent config changed",
+            ));
+        }
+        let authority = controller
+            .authorize_spawn(&config)
+            .map_err(HeadlessRunError::definite)?;
+        Ok(Some(ControllerSpawnPermit { config, authority }))
     }
 
     pub(crate) fn with_client_authority(
@@ -408,12 +488,19 @@ impl RegisteredProcessStart {
 
 impl RegisteredSpawnGuard<'_> {
     pub(crate) fn begin_effect(&self) -> Result<(), HeadlessRunError> {
+        self.begin_effect_if(|| true)
+    }
+
+    pub(crate) fn begin_effect_if(
+        &self,
+        permitted: impl FnOnce() -> bool,
+    ) -> Result<(), HeadlessRunError> {
         require_current_revision(&self.start.prepared.session_id, self.start.revision)?;
         if self
             .start
             .ownership
             .dispatch
-            .begin_effect()
+            .begin_effect(permitted)
             .map_err(HeadlessRunError::uncertain)?
         {
             Ok(())
@@ -538,6 +625,7 @@ mod test_support {
                 revision,
                 launch,
                 client_authority: None,
+                controller: None,
                 ownership: Arc::new(RegisteredProcessOwnership {
                     dispatch: RegisteredDispatch::Standalone(Box::new(StandaloneFixture {
                         dispatch,

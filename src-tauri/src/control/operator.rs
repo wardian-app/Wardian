@@ -1,16 +1,31 @@
 //! Route explicit agent controls to their existing lifecycle or grant owners.
 use super::{
-    agent_lifecycle, archive_adoption, archive_vacancy, hold_release, ok_json, owner_roster_proof,
-    ControlError,
+    agent_lifecycle, agent_spawn, archive_adoption, archive_vacancy, hold_release, ok_json,
+    owner_roster_proof, ControlError,
 };
-use tauri::AppHandle;
-use wardian_core::control::ControlRequest;
+use crate::state::AppState;
+use tauri::{AppHandle, Manager};
+use wardian_core::control::{ControlRequest, OkResponse};
 
 pub(super) async fn dispatch(
     request: ControlRequest,
     app: &AppHandle,
 ) -> Result<String, ControlError> {
     match request {
+        ControlRequest::AgentDelete {
+            target,
+            confirm_name,
+            force,
+        } => {
+            let state = app.state::<AppState>();
+            let uuid = agent_spawn::resolve_removal_uuid(&state, &target)
+                .await?
+                .ok_or_else(|| ControlError::not_found(format!("agent not found: {target}")))?;
+            crate::commands::agent::delete_agent(uuid, confirm_name, force, state, app.clone())
+                .await
+                .map_err(ControlError::bad_request)?;
+            ok_json(&OkResponse::new())
+        }
         ControlRequest::OwnerRosterProof {
             token,
             requested_agent_ids,

@@ -26,7 +26,7 @@ pub(crate) enum WorkflowPhase {
 }
 
 impl StartIdentity<'_> {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Self::Direct {
                 interaction_id,

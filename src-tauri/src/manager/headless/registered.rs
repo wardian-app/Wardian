@@ -34,12 +34,14 @@ impl OwnedProviderChild {
     fn spawn(
         command: &mut Command,
         started: &mut bool,
+        require_permission: impl Fn() -> Result<(), String>,
         on_setup_closed: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         #[cfg(windows)]
         {
             crate::utils::process::OwnedBootstrapChild::spawn_with_cleanup(
                 command,
+                require_permission,
                 || *started = true,
                 on_setup_closed,
             )
@@ -49,6 +51,7 @@ impl OwnedProviderChild {
         {
             let _ = on_setup_closed;
             command.kill_on_drop(true).process_group(0);
+            require_permission()?;
             let process = command.spawn().map_err(|error| error.to_string())?;
             *started = true;
             let group = process
@@ -58,7 +61,7 @@ impl OwnedProviderChild {
         }
         #[cfg(not(any(windows, unix)))]
         {
-            let _ = (command, started, on_setup_closed);
+            let _ = (command, started, require_permission, on_setup_closed);
             Err("Registered process containment is unavailable on this platform".to_string())
         }
     }
@@ -284,7 +287,7 @@ pub(super) async fn execute_temporary(
             ))
         };
     }
-    let child = spawn_owned(&mut command, &ownership)?;
+    let child = spawn_owned(&mut command, &ownership, || Ok(()))?;
     observe_completion(supervise(child, options, ownership), options).await
 }
 
@@ -331,17 +334,37 @@ pub(super) async fn execute(
             Ok(())
         }
     };
-    check_cancellation()?;
-    lifecycle.begin_effect()?;
-    if let Err(error) = check_cancellation() {
-        registered
-            .ownership
-            .record_closure_and_retry(DispatchClosure::NoChild)?;
-        return Err(error);
-    }
-    let ownership = ProcessOwnership::Registered(registered.ownership.clone());
-    let child = spawn_owned(&mut command, &ownership)?;
-    let completion = supervise(child, options, ownership);
+    let roster = registered.hold_controller_roster().await?;
+    let completion = {
+        check_cancellation()?;
+        let controller = registered.acquire_controller_authority(roster.as_ref())?;
+        let grant_is_current = || controller.as_ref().is_none_or(|permit| permit.is_current());
+        let effect = lifecycle.begin_effect_if(grant_is_current);
+        if let Err(error) = effect {
+            if controller.is_some() {
+                registered
+                    .ownership
+                    .record_closure_and_retry(DispatchClosure::NoChild)?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = check_cancellation() {
+            registered
+                .ownership
+                .record_closure_and_retry(DispatchClosure::NoChild)?;
+            return Err(error);
+        }
+        let ownership = ProcessOwnership::Registered(registered.ownership.clone());
+        let child = spawn_owned(&mut command, &ownership, || {
+            if grant_is_current() {
+                Ok(())
+            } else {
+                Err("Controller automation grant expired before provider start".into())
+            }
+        })?;
+        supervise(child, options, ownership)
+    };
+    drop(roster);
     drop(permit);
     drop(lifecycle);
     observe_completion(completion, options).await
@@ -350,20 +373,22 @@ pub(super) async fn execute(
 fn spawn_owned(
     command: &mut Command,
     ownership: &ProcessOwnership,
+    require_permission: impl Fn() -> Result<(), String>,
 ) -> Result<OwnedProviderChild, HeadlessRunError> {
     let mut started = false;
     let setup_ownership = ownership.clone();
-    match OwnedProviderChild::spawn(command, &mut started, move || {
+    match OwnedProviderChild::spawn(command, &mut started, require_permission, move || {
         let _ = setup_ownership.record_closure(DispatchClosure::ProcessClosed, false);
     }) {
         Ok(child) => Ok(child),
         Err(error) => {
             if !started {
-                if matches!(ownership, ProcessOwnership::Temporary(_)) {
-                    settle_temporary_no_child(ownership, false);
-                    return Err(HeadlessRunError::definite(error));
+                match ownership {
+                    ProcessOwnership::Temporary(_) => settle_temporary_no_child(ownership, false),
+                    ProcessOwnership::Registered(owner) => {
+                        owner.record_closure_and_retry(DispatchClosure::NoChild)?;
+                    }
                 }
-                ownership.record_closure(DispatchClosure::NoChild, false)?;
                 return Err(HeadlessRunError::definite(error));
             }
             Err(HeadlessRunError::uncertain(error))
@@ -813,6 +838,57 @@ mod tests {
         assert!(load_leases_checked().unwrap().is_empty());
     }
 
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn final_spawn_permission_refuses_before_issuing_the_child() {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new(home.path().join("missing-synthetic-provider"));
+        let mut started = false;
+        let result = OwnedProviderChild::spawn(
+            &mut command,
+            &mut started,
+            || Err("synthetic grant expired".into()),
+            || panic!("a refused spawn must not need process cleanup"),
+        );
+        assert_eq!(result.err().as_deref(), Some("synthetic grant expired"));
+        assert!(!started);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn expired_permission_closes_suspended_child_without_resuming() {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = sleeping_process(home.path());
+        let checks = std::cell::Cell::new(0);
+        let mut started = false;
+        let (closed, done) = oneshot::channel();
+        let result = OwnedProviderChild::spawn(
+            &mut command,
+            &mut started,
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err("synthetic grant expired before resume".into())
+                }
+            },
+            move || {
+                let _ = closed.send(());
+            },
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("synthetic grant expired before resume")
+        );
+        assert_eq!(checks.get(), 2);
+        assert!(started);
+        tokio::time::timeout(Duration::from_secs(2), done)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn temporary_spawn_failure_keeps_no_child_proof_across_a_busy_ledger() {
         use wardian_core::automation_execution_lock::try_acquire_worktree_mutation_guard;
@@ -834,7 +910,7 @@ mod tests {
         let writer = rusqlite::Connection::open(path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let mut missing = Command::new(home.path().join("missing-synthetic-provider"));
-        let Err(error) = spawn_owned(&mut missing, &owner) else {
+        let Err(error) = spawn_owned(&mut missing, &owner, || Ok(())) else {
             panic!("nonexistent executable produced a child");
         };
         assert!(error.failed_before_submit());
