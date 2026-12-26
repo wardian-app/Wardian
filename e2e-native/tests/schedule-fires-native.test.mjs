@@ -266,6 +266,8 @@ test("startup skips overdue schedule catch-up while retained one-time Run now st
 
 test("the automation scheduler tick loop fires a scheduled run", { timeout: 180000 }, async (t) => {
   const harness = await createNativeHarness();
+  // A closed WebView can still hold the preceding fixture's profile open.
+  harness.isolatedHome = path.join(harness.isolatedHome, "wardian-e2e-native-tick");
 
   try {
     if (!skipNativeBuild) {
