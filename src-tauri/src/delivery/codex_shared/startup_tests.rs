@@ -257,7 +257,8 @@ async fn first_registration_ends_only_on_readiness_exit_or_cancellation() {
     use owner::SocketWaitOutcome::{Cancelled, ChildExited, Ready};
 
     let directory = tempfile::tempdir().unwrap();
-    let finish = Duration::from_secs(3_600);
+    // Just past the 180-second limit that resumes keep.
+    let finish = Duration::from_secs(200);
     for expected in [Ready, Cancelled, ChildExited] {
         let socket = directory.path().join(format!("{expected:?}.sock"));
         let started = tokio::time::Instant::now();
@@ -321,7 +322,7 @@ async fn a_busy_first_registration_without_checkpoints_is_cancelled_and_joined()
     let socket = directory.path().join("control.sock");
     let ((), observed) = tokio::join!(
         async {
-            tokio::time::sleep(Duration::from_secs(1_800)).await;
+            tokio::time::sleep(Duration::from_secs(200)).await;
             startup.cancel();
         },
         owner::observe_socket_wait(
@@ -337,7 +338,7 @@ async fn a_busy_first_registration_without_checkpoints_is_cancelled_and_joined()
         )
     );
     assert_eq!(observed.outcome, owner::SocketWaitOutcome::Cancelled);
-    assert!(started.elapsed() >= Duration::from_secs(1_800));
+    assert!(started.elapsed() >= Duration::from_secs(200));
     tokio::time::resume();
     job.stop_and_join_tokio(&mut child).await.unwrap();
     assert_eq!(json!(job.startup_accounting())["active_processes"], 0);

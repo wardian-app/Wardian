@@ -517,7 +517,7 @@ wait. While an ordinary owner starts, Wardian renews its exact conversation leas
 every 60 seconds, so a long start cannot outlive the 20-minute lease.
 
 `agent spawn-cancel` ends a first registration. The
-[durable spawn spec](../specs/2026-11-10-durable-agent-spawn.md#first-codex-registration)
+[durable spawn spec](https://github.com/wardian-app/Wardian/blob/main/docs/specs/2026-11-10-durable-agent-spawn.md#first-codex-registration)
 defines how it is arbitrated against publication and what counts as stopped.
 
 For an `interactive` start on Windows,
