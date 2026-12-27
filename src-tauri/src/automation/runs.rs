@@ -722,38 +722,15 @@ fn agent_binding_from_config(
     })
 }
 
-/// Save a fresh run whose first driver already owns it.
+/// Become the first driver of a run that is not saved yet.
 ///
-/// The run is saved as running, so a resume or approval could pick it up at
-/// once. Keep the guard until the driver returns.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_owned_run(
-    blueprint: &Blueprint,
-    run_id: &str,
-    run_root: &Path,
-    workspace: &Path,
-    default_provider: &str,
-    bindings: &HashMap<String, String>,
-    assignments: &AutomationAssignments,
-    input: Value,
-    memory_principal: Option<String>,
-) -> Result<(RunState, wardian_core::RunDriverGuard), String> {
+/// A new run is saved as running, so a resume or cancel could pick it up at
+/// once. Take this before the first save and keep it until the driver returns.
+pub fn own_new_run(run_root: &Path) -> Result<wardian_core::RunDriverGuard, String> {
     let parent = run_root.parent().ok_or("not an automation run directory")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("failed to create run directory: {error}"))?;
-    let driver = acquire_run_driver(run_root)?;
-    let state = prepare_new_run_with_assignments_and_memory_principal(
-        blueprint,
-        run_id,
-        run_root,
-        workspace,
-        default_provider,
-        bindings,
-        assignments,
-        input,
-        memory_principal,
-    )?;
-    Ok((state, driver))
+    acquire_run_driver(run_root)
 }
 
 /// Drive a fresh manual run to completion or pause without an app handle, so
@@ -772,7 +749,8 @@ pub async fn drive_new_run(
         &bindings,
         wardian_core::models::InvocationKind::Manual,
     );
-    let (state, driver) = prepare_owned_run(
+    let driver = own_new_run(&run_root)?;
+    let state = prepare_new_run_with_assignments_and_memory_principal(
         &blueprint,
         &run_id,
         &run_root,

@@ -323,12 +323,7 @@ async fn drive(
     let _execution = wardian_core::automation_execution_lock::acquire_headless_execution_guard()
         .map_err(|error| error.to_string())?;
 
-    std::fs::create_dir_all(
-        run_root
-            .parent()
-            .ok_or("Automation run parent unavailable")?,
-    )
-    .map_err(|error| error.to_string())?;
+    let driver = runs::own_new_run(&run_root)?;
     std::fs::create_dir(&run_root).map_err(|error| error.to_string())?;
     let run = runs::prepare_new_run_with_assignments_and_memory_principal(
         &plan.blueprint,
@@ -362,6 +357,7 @@ async fn drive(
         .await
         .map(|_| ())
         .map_err(|error| error.to_string());
+    drop(driver);
     runs::emit_automation_inbox_update(&app, &plan.blueprint, &run_root);
     result
 }

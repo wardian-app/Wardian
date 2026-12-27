@@ -1133,7 +1133,8 @@ async fn automation_run_impl(
     let run_root_for_run = run_root.clone();
     let run_root_for_inbox = run_root.clone();
     let app_for_inbox = app.clone();
-    let (run_state, driver) = runs::prepare_owned_run(
+    let driver = runs::own_new_run(&run_root)?;
+    let run_state = runs::prepare_new_run_with_assignments_and_memory_principal(
         &blueprint,
         &run_id,
         &run_root,

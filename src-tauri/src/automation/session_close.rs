@@ -157,7 +157,8 @@ async fn launch(
     let Some(claim) = claim_session_close_run(&run_root, &run_id)? else {
         return Ok(());
     };
-    let (run_state, driver) = runs::prepare_owned_run(
+    let driver = runs::own_new_run(&run_root)?;
+    let run_state = runs::prepare_new_run_with_assignments_and_memory_principal(
         &blueprint,
         &run_id,
         &run_root,
