@@ -147,9 +147,10 @@ Resume, startup recovery, and human approval use the same durable run records:
   CLI mock runs, resumes, and granted approvals all hold
   `.run-drivers/<run-id>.lock`, beside the run directory, while they execute. A
   new run takes it before the run can be seen, and a scheduled run keeps it
-  while a failed handoff waits for the next tick. A second resume or approval is
-  refused at once and changes nothing, so it can be sent again. A remote client
-  gets status 409 with the code `automation_run_busy`. The operating system
+  while a failed handoff waits for the next tick. A second resume, or a decision
+  on a gate that a driver is still saving, is refused at once and changes
+  nothing, so it can be sent again. A remote client gets status 409 with the
+  code `automation_run_busy`. The operating system
   releases the lock when the process ends, so an interrupted run can still be
   resumed;
 - app startup marks runs that were still `running` at process exit as `failed`

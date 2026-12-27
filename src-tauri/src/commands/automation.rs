@@ -1488,13 +1488,12 @@ pub async fn approve_automation_for_surface(
 
         Ok(serde_json::json!({ "ok": true }))
     } else {
-        wardian_core::engine::Engine::reject_approval(&blueprint, &run_root, &node, &actor, note)
+        runs::reject_parked_run(&blueprint, &run_root, &node, &actor, note)
             .await
             .map(|_| {
                 runs::emit_automation_inbox_update(&app, &blueprint, &run_root);
                 serde_json::json!({ "ok": true })
             })
-            .map_err(|error| error.to_string())
     }
 }
 
@@ -1537,6 +1536,18 @@ pub async fn automation_cancel(
         .ok_or_else(|| format!("automation blueprint not found: {blueprint_id}"))?;
     let blueprint = automation::parse_file(&blueprint_path).map_err(|error| error.to_string())?;
     std::fs::write(run_root.join("cancel.marker"), "cancelled").map_err(|e| e.to_string())?;
+    // Without a checkpoint this reads the event log, which shows an approval
+    // gate before its driver has saved it. An active driver only needs the
+    // marker, as for any other running run.
+    let Some(_driver) = wardian_core::acquire_run_driver_guard(&run_root)
+        .map_err(|error| format!("could not lock this automation run: {error}"))?
+    else {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "status": RunStatus::Running,
+            "worker_cancellation_acknowledged": false
+        }));
+    };
     let state = wardian_core::engine::Engine::cancel(&blueprint, &run_root)
         .map_err(|error| error.to_string())?;
     update_automation_run_summary_cache(&run_root);
@@ -2403,6 +2414,89 @@ mod tests {
         assert_eq!(result["status"], "running");
         assert_eq!(result["worker_cancellation_acknowledged"], false);
         assert!(run_root.join("cancel.marker").exists());
+    }
+
+    #[tokio::test]
+    async fn decisions_leave_a_run_alone_while_its_driver_is_parking_it() {
+        use wardian_core::engine::{Engine, MockExecutor};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_async(temp.path()).await;
+        wardian_core::db::init_db_at_path(&temp.path().join("state.db"))
+            .expect("initialize automation command database");
+        let path = seed_automation_blueprint(temp.path());
+        std::fs::write(
+            &path,
+            r#"---
+schema: 2
+id: wf
+name: Gate
+nodes:
+  - id: trigger
+    type: manual_trigger
+  - id: gate
+    type: approval
+    fields: { prompt: Continue? }
+edges:
+  - { from: trigger, to: gate }
+---
+"#,
+        )
+        .unwrap();
+        let blueprint = automation::parse_file(&path).unwrap();
+        let run_root = wardian_core::paths::automation_run_dir("wf", "run-1").unwrap();
+        let parked = Engine::start_with_id(
+            &blueprint,
+            "run-1",
+            serde_json::json!({}),
+            &run_root,
+            &MockExecutor::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(parked.status, RunStatus::AwaitingApproval);
+
+        // Go back to the moment after the driver logged the gate and before it
+        // saved the checkpoint.
+        let log_path = run_root.join("events.jsonl");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let (before_gate, _) = log.trim_end().rsplit_once('\n').unwrap();
+        std::fs::write(&log_path, format!("{before_gate}\n")).unwrap();
+        let unsaved = Engine::replay(&blueprint, &run_root).unwrap();
+        assert_eq!(unsaved.status, RunStatus::Running);
+        std::fs::write(&log_path, &log).unwrap();
+        write_checkpoint(&run_root, &unsaved).unwrap();
+        let driver = wardian_core::acquire_run_driver_guard(&run_root)
+            .unwrap()
+            .expect("own the run as its driver");
+
+        assert!(
+            runs::reject_parked_run(&blueprint, &run_root, "gate", "user", None)
+                .await
+                .is_err()
+        );
+        for checkpoint_missing in [false, true] {
+            if checkpoint_missing {
+                std::fs::remove_file(run_root.join("state.json")).unwrap();
+            }
+            let cancelled = automation_cancel("wf".into(), "run-1".into())
+                .await
+                .unwrap();
+            assert_eq!(cancelled["status"], "running");
+            std::fs::remove_file(run_root.join("cancel.marker")).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), log);
+
+        // The driver saves the gate and returns. The decision now lasts.
+        write_checkpoint(&run_root, &parked).unwrap();
+        drop(driver);
+        let rejected = runs::reject_parked_run(&blueprint, &run_root, "gate", "user", None)
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, RunStatus::Failed);
+        let saved = read_checkpoint(&run_root).unwrap().unwrap();
+        assert_eq!(saved.status, RunStatus::Failed);
+        assert_eq!(saved.next_seq, parked.next_seq + 1);
     }
 
     #[test]

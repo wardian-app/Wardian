@@ -600,6 +600,24 @@ pub fn grant_parked_run(
     Ok((state, driver))
 }
 
+/// Reject the approval gate of a parked run.
+///
+/// The event log shows a gate before the checkpoint does, and rejecting reads
+/// both. A driver that is still parking the run would save its own checkpoint
+/// over the rejection, so this is refused until that driver has returned.
+pub async fn reject_parked_run(
+    blueprint: &Blueprint,
+    run_root: &Path,
+    node: &str,
+    actor: &str,
+    note: Option<String>,
+) -> Result<RunState, String> {
+    let _driver = acquire_run_driver(run_root)?;
+    Engine::reject_approval(blueprint, run_root, node, actor, note)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 pub fn read_run_invocation(run_root: &Path) -> Result<Option<AutomationRunInvocation>, String> {
     let path = invocation_path(run_root);
     if !path.exists() {
