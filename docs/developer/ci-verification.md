@@ -27,6 +27,25 @@ and examples. Documentation tests run separately because `--all-targets` does
 not include them. `src/config/ciWorkflow.test.ts` pins the backend command list;
 `src/verify-ci.test.ts` exercises invalid arguments and workflow declarations.
 
+## Linux desktop D-Bus coverage
+
+The Ubuntu backend coverage job runs the Linux integration test
+`linux_dbus_smoke` through the workspace coverage command. The test compiles
+a small GIO peer with `cc` and `pkg-config gio-unix-2.0`, then uses
+`dbus-run-session` and `timeout` to run each case on a private bus. The workflow
+installs the required GLib development headers and D-Bus tools.
+
+For a focused run on a Linux machine with those tools available:
+
+```sh
+npm run rust:cache -- cargo test --locked -p Wardian --test linux_dbus_smoke -- --nocapture
+```
+
+The test covers FileManager1 reveal, early and cancelled portal responses,
+and desktop notification delivery. It checks messages and the passed file
+descriptor against synthetic fixtures. The coverage job still leaves real
+desktop UI behavior to native qualification.
+
 ## Rust test time budget
 
 `scripts/rust-test-time-budget.mjs` wraps the serial workspace test step. It
