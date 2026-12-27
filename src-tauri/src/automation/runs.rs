@@ -268,6 +268,13 @@ pub fn mark_run_failed(run_root: &Path, message: impl Into<String>) -> Result<Ru
     Ok(state)
 }
 
+fn running_checkpoint(run_root: &Path) -> Option<RunState> {
+    read_checkpoint(run_root)
+        .ok()
+        .flatten()
+        .filter(|state| state.status == RunStatus::Running)
+}
+
 pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
     // Startup has no live task permits. Retry every pending host task even
     // when its run checkpoint already reached a terminal state.
@@ -291,12 +298,19 @@ pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
 
         for run in runs.flatten().filter(|entry| entry.path().is_dir()) {
             let run_root = run.path();
-            let Ok(Some(checkpoint)) = read_checkpoint(&run_root) else {
-                continue;
-            };
-            if checkpoint.status != RunStatus::Running {
+            // Most runs are finished and need no lock.
+            if running_checkpoint(&run_root).is_none() {
                 continue;
             }
+            // Another process, such as a CLI mock run, may still be driving this
+            // one. Leave it alone unless it is certain that none is, and read it
+            // again once owned, because its driver may just have settled it.
+            let Ok(Some(_driver)) = wardian_core::acquire_run_driver_guard(&run_root) else {
+                continue;
+            };
+            let Some(checkpoint) = running_checkpoint(&run_root) else {
+                continue;
+            };
             let message = "automation run interrupted by application restart".to_string();
             let Ok(events) = read_events(&run_root) else {
                 continue;
@@ -1536,6 +1550,14 @@ edges:
         let mut state = RunState::new("run-1", "wf");
         state.status = RunStatus::Running;
         wardian_core::engine::store::write_checkpoint(&run_root, &state).unwrap();
+
+        // A run that is still being driven is not interrupted.
+        let driver = wardian_core::acquire_run_driver_guard(&run_root).unwrap();
+        assert!(driver.is_some());
+        assert!(fail_interrupted_runs(dir.path()).is_empty());
+        assert_eq!(read_checkpoint(&run_root).unwrap(), Some(state));
+        assert!(read_events(&run_root).unwrap().is_empty());
+        drop(driver);
 
         let interrupted = fail_interrupted_runs(dir.path());
 
