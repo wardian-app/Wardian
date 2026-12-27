@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_roster_proof::{self, Disposition, Registration, Sources};
+use crate::agent_roster_proof::{self, tests::reserve_current, Disposition, Registration, Sources};
 use crate::db::{run_migrations, upsert_agent_with_conn, AgentUpsert};
 use crate::models::AgentConfig;
 use std::sync::{Arc, Barrier};
@@ -115,7 +115,7 @@ impl Fixture {
         &self,
         action: impl FnOnce(&Transaction<'_>) -> Result<T, ProofError>,
     ) -> Result<T, ProofError> {
-        agent_roster_proof::reserve_current(
+        reserve_current(
             &self.connect(),
             &sources(&self.registration),
             &self.expected,
@@ -391,19 +391,17 @@ fn lifecycle_and_registration_aba_fence_stale_authority() {
         fixture.owner_transaction::<()>(|_| panic!("stale authority reached reservation writer")),
         Err(ProofError::Stale)
     ));
-    assert!(
-        agent_roster_proof::reserve_current(&connection, &roster, &replacement, |tx| {
-            lookup(
-                tx,
-                &replacement,
-                fixture.caller(),
-                &fixture.invocation.exact,
-                |_| panic!("receipt belongs to an old registration"),
-            )
-        })
-        .unwrap()
-        .is_none()
-    );
+    assert!(reserve_current(&connection, &roster, &replacement, |tx| {
+        lookup(
+            tx,
+            &replacement,
+            fixture.caller(),
+            &fixture.invocation.exact,
+            |_| panic!("receipt belongs to an old registration"),
+        )
+    })
+    .unwrap()
+    .is_none());
 }
 
 #[test]

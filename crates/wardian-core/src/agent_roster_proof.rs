@@ -264,24 +264,6 @@ pub fn observe(
     Ok(proof)
 }
 
-/// Rebuild and compare the complete proof before writing a durable reservation.
-/// The callback may use only this transaction for its reservation. In
-/// particular it must return before the caller starts any provider effects.
-#[cfg(test)]
-pub(crate) fn reserve_current<T>(
-    conn: &Connection,
-    sources: &Sources<'_>,
-    expected: &ExpectedCurrent,
-    reserve: impl FnOnce(&Transaction<'_>) -> Result<T, ProofError>,
-) -> Result<T, ProofError> {
-    with_current(conn, sources, expected, true, |tx, current| {
-        if current.revision != expected.revision {
-            return Err(ProofError::Stale);
-        }
-        reserve(tx)
-    })
-}
-
 /// Validate the target incarnation and supply the current projection revision
 /// to the writer. New admissions can require an exact revision, while an
 /// original worker's handoff need not depend on unrelated roster changes.
@@ -538,4 +520,4 @@ fn digest(value: &impl Serialize) -> Result<String, ProofError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
