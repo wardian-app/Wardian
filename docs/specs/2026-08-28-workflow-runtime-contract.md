@@ -99,10 +99,16 @@ parent annotation alone is not an execution edge.
 Inbound edges from outside a loop body are rejected because iteration reset
 only replays the loop's body transition and internal body edges.
 
-Detached launch and resume tasks must persist a `RunFailed` event and failed
-checkpoint when the global headless-execution guard cannot be acquired. A
-successful launch response therefore cannot leave a run permanently marked
-`running` merely because its worker failed before provider execution began.
+Detached launch tasks must persist a `RunFailed` event and failed checkpoint
+when the global headless-execution guard cannot be acquired. A successful launch
+response therefore cannot leave a run permanently marked `running` merely
+because its worker failed before provider execution began.
+
+**Amended for #2119: a blocked Resume changes nothing.** Resume acquires the
+guard before it starts a worker or records a listener handoff. When the guard is
+not available, the command returns the reason and leaves the run and its
+delivery receipt unchanged, so the same run can be resumed later.
+
 Scheduler resolution or validation failures use a terminal launch-failure
 artifact containing one `RunFailed` event at sequence zero; CLI replay returns
 that failed checkpoint without requiring the missing or invalid blueprint.
