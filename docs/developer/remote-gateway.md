@@ -327,3 +327,7 @@ fails and no complete runtime projection is available. A failed refresh does
 not replace a cached complete projection or report an empty queue as a
 successful response. The next request can retry reconciliation; the error
 contains no local filesystem details.
+
+Approving an automation run that is still being executed returns HTTP 409 with
+code `automation_run_busy`. Nothing is saved, the item stays in the Inbox, and the
+same request can be sent again.

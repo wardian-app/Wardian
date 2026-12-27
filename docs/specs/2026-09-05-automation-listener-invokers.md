@@ -297,6 +297,29 @@ Runs from before receipts are read once from their event log. A lone
 `run_failed` at sequence 0 is a launch failure and can be retried. Any event the
 driver writes means the delivery was accepted. Everything else gets `409`.
 
+**Amended for #2110: resuming a run uses the same receipt.** Startup closes an
+interrupted run as failed, and a failed run executes nothing when resumed. If
+startup cannot write to the run's event log, the run stays `running` and can be
+resumed. A `preparing` receipt would then also let the same delivery start a new
+attempt, and the work would run twice.
+
+The run therefore saves its receipt key in `invocation.json` as
+`listener_event`, and a resume takes the receipt's lock before it reads the run:
+
+| Receipt | Resuming the run |
+| --- | --- |
+| `preparing`, names this run | goes through `dispatching` and `accepted` like a new delivery, then starts |
+| `dispatching` or `accepted`, names this run | starts; the receipt does not change |
+| names a later run | is refused; the delivery was already sent again |
+| missing or unreadable | is refused; nothing proves this is the only attempt |
+| not named, because `invocation.json` is missing or incomplete | is refused; the `listener-` run id still shows the source |
+
+A resume that would execute nothing leaves the receipt alone, so its delivery can
+still be sent again. The receipt decides which attempt may run. A separate lock for
+each run stops two resumes, or a resume and an approval, from executing that
+attempt together. Runs from before receipts have no key and resume as before:
+their delivery already gets `409` or `202`.
+
 **The webhook response contract follows from this.** The handler replies `202
 Accepted` once the run is durably prepared and handed to the driver, *before* it finishes.
 Replying after completion would hold the sender open for the length of an agent

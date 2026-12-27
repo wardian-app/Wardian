@@ -33,6 +33,10 @@ pub struct AutomationRunInvocation {
     /// every run directory already on disk for no behavioral gain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listener_id: Option<String>,
+    /// Receipt key of the event that produced this run. A resume needs it to
+    /// learn whether the same event has since produced another run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_event: Option<String>,
     #[serde(default)]
     pub bindings: HashMap<String, String>,
     #[serde(default)]
@@ -499,7 +503,7 @@ pub fn write_run_invocation_with_schedule_id(
         assignments,
         InvokerAttribution {
             schedule_id,
-            listener_id: None,
+            ..Default::default()
         },
         None,
     )
@@ -512,13 +516,15 @@ pub fn write_run_invocation_with_schedule_id(
 pub struct InvokerAttribution {
     pub schedule_id: Option<String>,
     pub listener_id: Option<String>,
+    pub listener_event: Option<String>,
 }
 
 impl InvokerAttribution {
-    pub fn listener(id: impl Into<String>) -> Self {
+    pub fn listener(id: impl Into<String>, event: impl Into<String>) -> Self {
         Self {
             schedule_id: None,
             listener_id: Some(id.into()),
+            listener_event: Some(event.into()),
         }
     }
 }
@@ -541,6 +547,7 @@ pub fn write_run_invocation_with_authority(
         workspace: workspace.to_string_lossy().to_string(),
         schedule_id: attribution.schedule_id,
         listener_id: attribution.listener_id,
+        listener_event: attribution.listener_event,
         bindings: bindings.clone(),
         assignments: assignments.clone(),
         memory_principal,
@@ -549,6 +556,34 @@ pub fn write_run_invocation_with_authority(
         .map_err(|error| format!("failed to serialize automation invocation: {error}"))?;
     std::fs::write(invocation_path(run_root), body)
         .map_err(|error| format!("failed to write automation invocation: {error}"))
+}
+
+/// Refusal for a run whose driver has not returned. Nothing was changed, so the
+/// same action can be sent again.
+pub const RUN_BUSY: &str = "this automation run is still being executed; try again";
+
+/// Become the only driver of a run, or refuse with [`RUN_BUSY`].
+///
+/// This never waits: callers hold the Inbox queue lock or a delivery claim.
+pub fn acquire_run_driver(run_root: &Path) -> Result<wardian_core::RunDriverGuard, String> {
+    wardian_core::acquire_run_driver_guard(run_root)
+        .map_err(|error| format!("could not lock this automation run: {error}"))?
+        .ok_or_else(|| RUN_BUSY.to_string())
+}
+
+/// Become the driver of a parked run and save that its gate was granted. The
+/// gate stays open when this is refused.
+pub fn grant_parked_run(
+    blueprint: &Blueprint,
+    run_root: &Path,
+    node: &str,
+    actor: &str,
+    note: Option<String>,
+) -> Result<(RunState, wardian_core::RunDriverGuard), String> {
+    let driver = acquire_run_driver(run_root)?;
+    let state = Engine::record_approval_granted(blueprint, run_root, node, actor, note)
+        .map_err(|error| error.to_string())?;
+    Ok((state, driver))
 }
 
 pub fn read_run_invocation(run_root: &Path) -> Result<Option<AutomationRunInvocation>, String> {
@@ -771,6 +806,7 @@ pub struct ListenerRunSetup<'a> {
     pub bindings: &'a HashMap<String, String>,
     pub assignments: &'a AutomationAssignments,
     pub listener_id: &'a str,
+    pub listener_event: &'a str,
 }
 
 /// Initialize a listener-invoked run, recording which listener fired it so the
@@ -786,7 +822,7 @@ pub fn prepare_new_listener_run(
         setup.workspace,
         setup.bindings,
         setup.assignments,
-        InvokerAttribution::listener(setup.listener_id),
+        InvokerAttribution::listener(setup.listener_id, setup.listener_event),
         None,
     )?;
     initialize_inbox_run(
@@ -1257,7 +1293,18 @@ edges:
             Some("Approve this checklist?")
         );
 
-        Engine::grant_approval(&blueprint, &run_root, "approve", "operator", None, &exec)
+        // While the parking driver has not returned, granting changes nothing.
+        let saved = || {
+            ["events.jsonl", "state.json"].map(|name| std::fs::read(run_root.join(name)).unwrap())
+        };
+        let before = saved();
+        let driver = acquire_run_driver(&run_root).unwrap();
+        let grant = || grant_parked_run(&blueprint, &run_root, "approve", "operator", None);
+        assert_eq!(grant().err().as_deref(), Some(RUN_BUSY));
+        assert_eq!(saved(), before);
+        drop(driver);
+        let (state, _driver) = grant().unwrap();
+        Engine::drive_from_state(&blueprint, state, &run_root, &exec)
             .await
             .unwrap();
         let completed = automation_inbox_update_with_name("renamed-or-missing", &run_root).unwrap();

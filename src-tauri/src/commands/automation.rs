@@ -1259,13 +1259,26 @@ pub async fn automation_resume(
         &provider,
     )
     .await;
+    // The delivery is claimed before the driver, in the order a new delivery
+    // takes them. The state is read last, because either may have moved it on.
+    let delivery = crate::automation::listener::launch::claim_resume(
+        &blueprint_id,
+        &run_id,
+        invocation.as_ref(),
+    )?;
+    let driver = runs::acquire_run_driver(&run_root)?;
     let resumed_state = wardian_core::engine::Engine::replay(&blueprint, &run_root)
         .map_err(|error| error.to_string())?;
+    // Only a running run executes anything. Resuming any other must not use up
+    // a delivery that can still be sent again.
+    let delivery = delivery.filter(|_| resumed_state.status == RunStatus::Running);
     let app_for_inbox = app.clone();
     let blueprint_for_inbox = blueprint.clone();
     let run_root_for_inbox = run_root.clone();
 
-    tokio::spawn(async move {
+    // Each way out releases the run before announcing it, so that a decision
+    // made in response is not refused as busy.
+    let resume = async move {
         let _headless_execution =
             match wardian_core::automation_execution_lock::acquire_headless_execution_guard() {
                 Ok(guard) => guard,
@@ -1279,6 +1292,7 @@ pub async fn automation_resume(
                             "[automation] resume failed: {message}; failed to persist terminal failure: {persist_error}"
                         )),
                     }
+                    drop(driver);
                     runs::emit_automation_inbox_update(
                         &app_for_inbox,
                         &blueprint_for_inbox,
@@ -1307,12 +1321,24 @@ pub async fn automation_resume(
         {
             crate::utils::logging::log_debug(&format!("[automation] resume failed: {error}"));
         }
+        drop(driver);
         runs::emit_automation_inbox_update(
             &app_for_inbox,
             &blueprint_for_inbox,
             &run_root_for_inbox,
         );
-    });
+    };
+    match delivery {
+        Some(delivery) => delivery.start(|execution| {
+            tokio::spawn(async move {
+                let _execution = execution;
+                resume.await;
+            });
+        })?,
+        None => {
+            tokio::spawn(resume);
+        }
+    }
 
     Ok(serde_json::json!({ "ok": true, "run_id": run_id }))
 }
@@ -1419,10 +1445,8 @@ pub async fn approve_automation_for_surface(
         .await;
         let headless_execution =
             wardian_core::automation_execution_lock::acquire_headless_execution_guard()?;
-        let run_state = wardian_core::engine::Engine::record_approval_granted(
-            &blueprint, &run_root, &node, &actor, note,
-        )
-        .map_err(|error| error.to_string())?;
+        let (run_state, driver) =
+            runs::grant_parked_run(&blueprint, &run_root, &node, &actor, note)?;
         update_automation_run_summary_cache(&run_root);
         let app_for_inbox = app.clone();
         let blueprint_for_inbox = blueprint.clone();
@@ -1452,6 +1476,8 @@ pub async fn approve_automation_for_surface(
                     "[automation] approved run failed: {error}"
                 ));
             }
+            // The run may be parked at its next gate. Release it before saying so.
+            drop(driver);
             runs::emit_automation_inbox_update(
                 &app_for_inbox,
                 &blueprint_for_inbox,
