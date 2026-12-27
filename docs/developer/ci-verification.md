@@ -51,7 +51,10 @@ checks that require no native app. It then runs the complete
 `scripts/compiler-input-guard.test.mjs` suite in a dedicated Node child before
 starting Vitest and its jsdom workers. The child retains its existing Node
 executable, unfiltered arguments, cwd, inherited environment, UTF-8 capture,
-and 30-second deadline.
+and 30-second deadline. The fixture matrix calls the same verification
+dispatcher as the CLI with an explicit cwd and environment. It intercepts
+child launch at that boundary. The npm, Windows environment, and nested
+dead-code cases still exercise their process boundaries.
 
 The runner emits the full captured stdout and stderr, including partial output
 on a timeout, followed by structured spawn context. An execution error, signal,

@@ -7,9 +7,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { assertCompilerAdmission, compilerWritableRoots } from './compiler-input-guard.mjs';
+import { dispatchVerificationStep } from './verify-ci.mjs';
 
 const runner = fileURLToPath(new URL('./verify-ci.mjs', import.meta.url));
 const cli = fileURLToPath(new URL('./compiler-input-guard.mjs', import.meta.url));
+const supervisorCommand = 'node --test scripts/native-e2e-windows-supervisor.test.mjs';
+const markerScript = 'require("node:fs").writeFileSync(process.env.GUARD_MARKER, "harmless child launched")';
 const testBase = process.env.WARDIAN_GUARD_TEST_ROOT ?? tmpdir();
 mkdirSync(testBase, { recursive: true });
 
@@ -49,40 +52,61 @@ function fixture(t) {
   const hook = path.join(root, 'spawn-hook.mjs');
   const marker = path.join(root, 'child-marker');
   const trace = path.join(root, 'spawn-trace.json');
-  writeFileSync(hook, `import cp from 'node:child_process';
+  const installHook = () => {
+    writeFileSync(hook, `import cp from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 const original = cp.spawnSync;
 cp.spawnSync = (command, options) => {
   if (!/^(cargo |npm run check:rust-deadcode$)/.test(command)
-    && command !== 'node --test scripts/native-e2e-windows-supervisor.test.mjs') throw new Error('Unexpected instrumented command');
+    && command !== ${JSON.stringify(supervisorCommand)}) throw new Error('Unexpected instrumented command');
   writeFileSync(process.env.GUARD_TRACE, JSON.stringify({ command, cwd: options.cwd, shell: options.shell }));
-  return original(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.env.GUARD_MARKER, "harmless child launched")'], { env: process.env });
+  return original(process.execPath, ['-e', ${JSON.stringify(markerScript)}], { env: process.env });
 };
 syncBuiltinESMExports();
 `);
+    return hook;
+  };
   env.GUARD_TRACE = trace;
   env.GUARD_MARKER = marker;
-  const run = (command = 'cargo check') => {
+  const runInCli = (command = 'cargo check') => {
+    installHook();
     writeFileSync(path.join(cwd, '.github', 'workflows', 'ci.yml'), `# local-verify: backend\nrun: ${command}\n`);
     return spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, runner, '--only', 'backend'], {
       cwd, env, encoding: 'utf8', timeout: 10_000,
     });
   };
-  return { root, cwd, target, protectedFile, manifest, env, marker, trace, run };
+  const run = (command = 'cargo check') => dispatchVerificationStep(command, {
+    cwd,
+    env,
+    spawn(program, argsOrOptions, directOptions) {
+      const { args, options } = Array.isArray(argsOrOptions)
+        ? { args: argsOrOptions, options: directOptions }
+        : { args: [], options: argsOrOptions };
+      writeFileSync(trace, JSON.stringify({ command: program, args, cwd: options.cwd, shell: options.shell === true }));
+      return spawnSync(process.execPath, ['-e', markerScript], {
+        cwd: options.cwd, env: options.env, encoding: 'utf8', timeout: 10_000,
+      });
+    },
+  });
+  return { root, cwd, target, protectedFile, manifest, env, marker, trace, installHook, runInCli, run };
 }
 
-function denied(f, command) {
-  const result = f.run(command);
-  assert.equal(result.error, undefined);
-  assert.equal(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /Compiler input guard/);
-  assert.equal(existsSync(f.trace), false, 'spawnSync hook was never reached');
+function assertNoDispatch(f) {
+  assert.equal(existsSync(f.trace), false, 'spawn was never reached');
   assert.equal(existsSync(f.marker), false, 'child was never launched');
   assert.equal(readFileSync(f.protectedFile, 'utf8'), 'immutable input');
 }
 
-const supervisorCommand = 'node --test scripts/native-e2e-windows-supervisor.test.mjs';
+function denied(f, command, reason = /Compiler input guard/) {
+  assert.throws(() => f.run(command), reason);
+  assertNoDispatch(f);
+}
+
+function assertSucceeded(result) {
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+}
 
 function supervisorFixture(t) {
   const f = fixture(t);
@@ -103,7 +127,7 @@ test('registered supervisor command reaches maintained verification dispatch wit
   const admission = assertCompilerAdmission({ program: 'node', args: ['--test', 'scripts/native-e2e-windows-supervisor.test.mjs'], cwd: f.cwd, env: f.env });
   const canonical = (root) => process.platform === 'win32' ? realpathSync(root).toLowerCase() : realpathSync(root);
   assert.deepEqual(admission.writable_roots, [canonical(f.env.WARDIAN_SUPERVISOR_TEST_ROOT), canonical(f.env.TEMP)]);
-  const result = f.run(supervisorCommand);
+  const result = f.runInCli(supervisorCommand);
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(JSON.parse(readFileSync(f.trace)).command, supervisorCommand);
@@ -113,7 +137,7 @@ test('registered supervisor command reaches maintained verification dispatch wit
 test('supervisor default fixture root uses the child temporary environment', (t) => {
   const f = supervisorFixture(t);
   delete f.env.WARDIAN_SUPERVISOR_TEST_ROOT;
-  const result = f.run(supervisorCommand);
+  const result = f.runInCli(supervisorCommand);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(existsSync(f.marker), true);
 });
@@ -127,7 +151,7 @@ test('supervisor admission preserves safe explicit memory and warning tuning', (
   // The memory option is supported by all maintained Node versions. Test the
   // warning option's root classification directly without requiring newer Node.
   f.env.NODE_OPTIONS = '--max-old-space-size=512';
-  const result = f.run(supervisorCommand);
+  const result = f.runInCli(supervisorCommand);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(existsSync(f.marker), true);
   assert.equal(f.env.NODE_OPTIONS, '--max-old-space-size=512');
@@ -205,7 +229,11 @@ test('Windows supervisor admission follows case-insensitive child environment na
     const f = supervisorFixture(t);
     delete f.env[key];
     f.env[key.toLowerCase()] = key === 'NODE_OPTIONS' ? '--no-warnings' : f.target;
-    denied(f, supervisorCommand);
+    const result = f.runInCli(supervisorCommand);
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /Compiler input guard/);
+    assertNoDispatch(f);
   }
 });
 
@@ -268,11 +296,7 @@ test('a real harmless wrapper and matching self-declared identity cannot reach n
   rmSync(wrapperMarker);
   assert.equal(createHash('sha256').update(readFileSync(wrapper)).digest('hex'), identity.wrapper_sha256);
   assert.deepEqual(JSON.parse(readFileSync(identityManifest)), identity);
-  const result = f.run();
-  assert.equal(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /unsupported compiler environment RUSTC_WRAPPER/);
-  assert.equal(existsSync(f.trace), false);
-  assert.equal(existsSync(f.marker), false);
+  denied(f, undefined, /unsupported compiler environment RUSTC_WRAPPER/);
   assert.equal(existsSync(wrapperMarker), false);
   assert.deepEqual(JSON.parse(readFileSync(identityManifest)), identity);
   assert.equal(existsSync(f.env.CARGO_TARGET_DIR), false);
@@ -374,7 +398,7 @@ test('disjoint ordinary verification still launches after removing the unsupport
   delete f.env.WARDIAN_SCCACHE_IDENTITY_MANIFEST;
   delete f.env.SCCACHE_DIR;
   const result = f.run();
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assertSucceeded(result);
   assert.ok(existsSync(f.marker));
   assert.ok(existsSync(f.trace));
   assert.equal(existsSync(wrapperMarker), false);
@@ -550,8 +574,7 @@ test('normal execute allows a disjoint existing reusable target', (t) => {
   f.env.CARGO_TARGET_DIR = path.join(f.root, 'reusable');
   mkdirSync(f.env.CARGO_TARGET_DIR);
   writeFileSync(path.join(f.env.CARGO_TARGET_DIR, 'prior-output.bin'), 'ordinary output');
-  const result = f.run();
-  assert.equal(result.status, 0, result.stderr);
+  assertSucceeded(f.run());
   assert.equal(readFileSync(f.marker, 'utf8'), 'harmless child launched');
   assert.equal(JSON.parse(readFileSync(f.trace)).command, 'cargo check');
 });
@@ -559,16 +582,37 @@ test('normal execute allows a disjoint existing reusable target', (t) => {
 test('normal execute allows the same reusable target without an inventory', (t) => {
   const f = fixture(t);
   delete f.env.WARDIAN_PROTECTED_INPUT_MANIFESTS;
-  assert.equal(f.run().status, 0);
-  assert.ok(existsSync(f.marker));
-  assert.ok(existsSync(f.trace));
+  assertSucceeded(f.run());
+  assert.equal(readFileSync(f.marker, 'utf8'), 'harmless child launched');
+  assert.deepEqual(JSON.parse(readFileSync(f.trace, 'utf8')), {
+    command: 'cargo check', args: [], cwd: f.cwd, shell: true,
+  });
+});
+
+test('managed Cargo admits its routed output before direct dispatch', (t) => {
+  const f = fixture(t);
+  delete f.env.CARGO_TARGET_DIR;
+  f.env.WARDIAN_RUST_CACHE_TARGET = f.target;
+  denied(f, 'cargo check', /protected input overlaps/);
+
+  const routedTarget = path.join(f.root, 'managed-target');
+  f.env.WARDIAN_RUST_CACHE_TARGET = routedTarget;
+  assertSucceeded(f.run());
+  assert.deepEqual(JSON.parse(readFileSync(f.trace, 'utf8')), {
+    command: 'cargo',
+    args: ['check', '--target-dir', routedTarget, '--config', `build.build-dir=${JSON.stringify(routedTarget)}`],
+    cwd: f.cwd,
+    shell: false,
+  });
+  assert.equal(readFileSync(f.marker, 'utf8'), 'harmless child launched');
+  assert.equal(readFileSync(f.protectedFile, 'utf8'), 'immutable input');
 });
 
 test('ordinary npm verification inherits the scheduler carrier automatically', (t) => {
   for (const mode of ['overlap', 'disjoint', 'no-inventory']) {
     const f = fixture(t);
     writeFileSync(path.join(f.cwd, 'package.json'), JSON.stringify({ scripts: { 'verify:ci': `node "${runner}"` } }));
-    const hook = path.join(f.root, 'spawn-hook.mjs');
+    const hook = f.installHook();
     f.env.NODE_OPTIONS = `--import=${pathToFileURL(hook).href}`;
     if (mode === 'disjoint') f.env.CARGO_TARGET_DIR = path.join(f.root, 'disjoint');
     if (mode === 'no-inventory') delete f.env.WARDIAN_PROTECTED_INPUT_MANIFESTS;
@@ -587,11 +631,11 @@ test('rust-deadcode guards its metadata target parent and admits a disjoint targ
   denied(fixture(t), 'npm run check:rust-deadcode');
   const disjoint = fixture(t);
   disjoint.env.CARGO_TARGET_DIR = path.join(disjoint.root, 'disjoint');
-  assert.equal(disjoint.run('npm run check:rust-deadcode').status, 0);
+  assertSucceeded(disjoint.run('npm run check:rust-deadcode'));
   assert.ok(existsSync(disjoint.marker));
   const ordinary = fixture(t);
   delete ordinary.env.WARDIAN_PROTECTED_INPUT_MANIFESTS;
-  assert.equal(ordinary.run('npm run check:rust-deadcode').status, 0);
+  assertSucceeded(ordinary.run('npm run check:rust-deadcode'));
   assert.ok(existsSync(ordinary.marker));
 });
 
@@ -664,7 +708,7 @@ test('normal execute resolves an existing aliased ancestor of a nonexistent targ
 test('containment compares path segments, allowing a sibling with a shared prefix', (t) => {
   const f = fixture(t);
   f.env.CARGO_TARGET_DIR = `${f.target}-other`;
-  assert.equal(f.run().status, 0);
+  assertSucceeded(f.run());
   assert.ok(existsSync(f.marker));
 });
 
@@ -774,7 +818,7 @@ test('the generic config target environment resolves against cwd', (t) => {
 test('CLI target selection permits disjoint reuse even with a protected env target', (t) => {
   const f = fixture(t);
   const result = f.run('cargo check --target-dir disjoint');
-  assert.equal(result.status, 0, result.stderr);
+  assertSucceeded(result);
   assert.ok(existsSync(f.marker));
 });
 
