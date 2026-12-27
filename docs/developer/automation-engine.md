@@ -143,13 +143,14 @@ Resume, startup recovery, and human approval use the same durable run records:
   was already sent again as another run, the resume is refused and names that
   run. Accepted and uncertain runs can be resumed, and their receipts do not
   change;
-- resume, a granted approval, and a listener's own driver hold
-  `.run-drivers/<run-id>.lock`, beside the run directory, while they execute. A
-  listener run takes it before the run can be seen. A second resume or approval
-  is refused at once and changes nothing, so it can be sent again. A remote
-  client gets status 409 with the code `automation_run_busy`. The operating
-  system releases the lock when the process ends, so an interrupted run can
-  still be resumed;
+- one saved run has one driver. Manual, scheduled, session-close, and listener
+  runs, resumes, and granted approvals all hold `.run-drivers/<run-id>.lock`,
+  beside the run directory, while they execute. A new run takes it before the
+  run can be seen, and a scheduled run keeps it while a failed handoff waits for
+  the next tick. A second resume or approval is refused at once and changes
+  nothing, so it can be sent again. A remote client gets status 409 with the
+  code `automation_run_busy`. The operating system releases the lock when the
+  process ends, so an interrupted run can still be resumed;
 - app startup marks runs that were still `running` at process exit as `failed`
   with an interruption reason, because their worker tasks and provider
   processes are no longer owned by the new app process;

@@ -690,8 +690,42 @@ fn agent_binding_from_config(
     })
 }
 
+/// Save a fresh run whose first driver already owns it.
+///
+/// The run is saved as running, so a resume or approval could pick it up at
+/// once. Keep the guard until the driver returns.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_owned_run(
+    blueprint: &Blueprint,
+    run_id: &str,
+    run_root: &Path,
+    workspace: &Path,
+    default_provider: &str,
+    bindings: &HashMap<String, String>,
+    assignments: &AutomationAssignments,
+    input: Value,
+    memory_principal: Option<String>,
+) -> Result<(RunState, wardian_core::RunDriverGuard), String> {
+    let parent = run_root.parent().ok_or("not an automation run directory")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("failed to create run directory: {error}"))?;
+    let driver = acquire_run_driver(run_root)?;
+    let state = prepare_new_run_with_assignments_and_memory_principal(
+        blueprint,
+        run_id,
+        run_root,
+        workspace,
+        default_provider,
+        bindings,
+        assignments,
+        input,
+        memory_principal,
+    )?;
+    Ok((state, driver))
+}
+
 /// Drive a fresh manual run to completion or pause without an app handle, so
-/// tests exercise the same prepare and drive steps a scheduled run uses.
+/// tests exercise the same prepare and drive steps a manual run uses.
 pub async fn drive_new_run(
     blueprint: Blueprint,
     run_id: String,
@@ -706,7 +740,7 @@ pub async fn drive_new_run(
         &bindings,
         wardian_core::models::InvocationKind::Manual,
     );
-    let state = prepare_new_run_with_assignments_and_memory_principal(
+    let (state, driver) = prepare_owned_run(
         &blueprint,
         &run_id,
         &run_root,
@@ -717,7 +751,7 @@ pub async fn drive_new_run(
         input,
         None,
     )?;
-    drive_started_run_with_catalog_and_assignments(
+    let result = drive_started_run_with_catalog_and_assignments(
         None,
         blueprint,
         state,
@@ -728,7 +762,9 @@ pub async fn drive_new_run(
         assignments,
         HashMap::new(),
     )
-    .await
+    .await;
+    drop(driver);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1694,7 +1730,7 @@ edges: []
 
         let run_id = wardian_core::engine::driver::new_run_id();
         let run_root = wardian_core::paths::automation_run_dir(&blueprint.id, &run_id).unwrap();
-        drive_new_run(
+        let mut run = Box::pin(drive_new_run(
             blueprint,
             run_id,
             run_root.clone(),
@@ -1702,9 +1738,21 @@ edges: []
             "mock".into(),
             serde_json::json!({}),
             HashMap::new(),
-        )
-        .await
-        .unwrap();
+        ));
+        // The first step waits for its provider process, so one poll leaves the
+        // run saved and executing.
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("the run cannot finish in one poll: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let live = read_checkpoint(&run_root).unwrap().unwrap();
+        assert_eq!(live.status, RunStatus::Running);
+        assert!(wardian_core::acquire_run_driver_guard(&run_root)
+            .unwrap()
+            .is_none());
+        run.await.unwrap();
+        acquire_run_driver(&run_root).unwrap();
 
         let state = read_checkpoint(&run_root).unwrap().unwrap();
         assert_eq!(state.status, RunStatus::Completed);

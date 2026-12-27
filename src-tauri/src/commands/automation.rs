@@ -1133,7 +1133,7 @@ async fn automation_run_impl(
     let run_root_for_run = run_root.clone();
     let run_root_for_inbox = run_root.clone();
     let app_for_inbox = app.clone();
-    let run_state = runs::prepare_new_run_with_assignments_and_memory_principal(
+    let (run_state, driver) = runs::prepare_owned_run(
         &blueprint,
         &run_id,
         &run_root,
@@ -1146,7 +1146,7 @@ async fn automation_run_impl(
     )?;
 
     tokio::spawn(async move {
-        if let Err(error) = runs::drive_started_run_with_catalog_assignments_and_memory_principal(
+        let result = runs::drive_started_run_with_catalog_assignments_and_memory_principal(
             Some(app),
             blueprint_for_run,
             run_state,
@@ -1158,8 +1158,9 @@ async fn automation_run_impl(
             agent_catalog,
             memory_principal,
         )
-        .await
-        {
+        .await;
+        drop(driver);
+        if let Err(error) = result {
             crate::utils::logging::log_debug(&format!("[automation] run failed: {error}"));
         }
         runs::emit_automation_inbox_update(
