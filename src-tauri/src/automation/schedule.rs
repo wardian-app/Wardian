@@ -95,6 +95,9 @@ struct PreparedLaunch {
     request: FireRequest,
     resolved: ResolvedFire,
     state: RunState,
+    /// Held from before the run is published until its driver returns, also
+    /// while a failed handoff waits for the next tick.
+    driver: wardian_core::RunDriverGuard,
 }
 
 const WITHHELD_LAUNCH: &str = "scheduled occurrence ended before dispatch";
@@ -134,9 +137,18 @@ fn prepare_fire(
     retry: &mut Option<PreparedLaunch>,
 ) -> std::io::Result<Option<PreparedFire>> {
     let claimed = prepare_pending_fire(&request.run_id, |request| {
+        // This also creates the directory that the run and its lock go into.
         let failed = staged_failure_root(request, run_root)?;
+        // Without a launch to retry, another driver can only be a resume. Leave
+        // the occurrence pending until that resume has settled the run.
+        let owned = if retry.is_some() {
+            None
+        } else {
+            Some(runs::acquire_run_driver(run_root).map_err(std::io::Error::other)?)
+        };
         if failed.try_exists()? {
-            *retry = None;
+            // Keep a waiting launch's lock until its run has been replaced.
+            let _settled = retry.take();
             publish_staged_failure(request, run_root, &failed)?;
             return Ok(());
         }
@@ -184,7 +196,10 @@ fn prepare_fire(
             return Ok(());
         }
 
-        *retry = None;
+        let driver = match retry.take().map(|launch| launch.driver).or(owned) {
+            Some(driver) => driver,
+            None => runs::acquire_run_driver(run_root).map_err(std::io::Error::other)?,
+        };
         // The persisted intent has not crossed the driver boundary. Preserve
         // any incomplete directory from an earlier prepare, even a torn journal.
         if run_root.try_exists()? {
@@ -203,17 +218,18 @@ fn prepare_fire(
                 &request.schedule_id,
                 resolved.input.clone(),
             )?;
-            Ok(PreparedLaunch {
-                request: request.clone(),
-                resolved,
-                state,
-            })
+            Ok((resolved, state))
         });
 
         match result {
-            Ok(launch) => {
+            Ok((resolved, state)) => {
                 publish_prepared_schedule_run(&staged, run_root)?;
-                *retry = Some(launch);
+                *retry = Some(PreparedLaunch {
+                    request: request.clone(),
+                    resolved,
+                    state,
+                    driver,
+                });
             }
             Err(message) => {
                 let failed = stage_schedule_launch_failure(request, run_root, &message)?;
@@ -301,6 +317,7 @@ async fn fire_request(
     let PreparedLaunch {
         resolved,
         state: run_state,
+        driver,
         ..
     } = match outcome {
         Ok(Some(PreparedFire::Launch(launch))) => *launch,
@@ -351,6 +368,7 @@ async fn fire_request(
             agent_catalog,
         )
         .await;
+        drop(driver);
 
         match result {
             Ok(()) => mark_finished_from_checkpoint(&schedule_id, &run_id, &run_root),
@@ -732,6 +750,15 @@ edges:
         assert_eq!(request.run_id, original_id);
         let resolved = resolve_fire(request).unwrap();
         let run_root = resolved.run_root.clone();
+
+        // While another driver has the run, the occurrence stays pending.
+        std::fs::create_dir_all(run_root.parent().unwrap()).unwrap();
+        let other = wardian_core::acquire_run_driver_guard(&run_root)
+            .unwrap()
+            .unwrap();
+        assert!(prepare_fire(request, &run_root, resolve_fire(request), &mut None).is_err());
+        assert!(!run_root.exists());
+        drop(other);
         let Some(PreparedFire::Launch(launch)) =
             prepare_fire(request, &run_root, Ok(resolved), &mut None).unwrap()
         else {
@@ -745,8 +772,12 @@ edges:
         let PreparedLaunch {
             resolved,
             state: run_state,
+            driver,
             ..
         } = *launch;
+        assert!(wardian_core::acquire_run_driver_guard(&run_root)
+            .unwrap()
+            .is_none());
         runs::drive_started_run_with_catalog_and_assignments(
             None,
             resolved.blueprint,
@@ -760,6 +791,10 @@ edges:
         )
         .await
         .unwrap();
+        drop(driver);
+        assert!(wardian_core::acquire_run_driver_guard(&run_root)
+            .unwrap()
+            .is_some());
 
         let state = read_checkpoint(&run_root).unwrap().unwrap();
         assert_eq!(state.status, RunStatus::Completed);
@@ -812,6 +847,10 @@ edges:
         let initial = read_checkpoint(&root).unwrap().unwrap();
         assert_eq!(initial.status, RunStatus::Running);
         assert!(retry.is_some());
+        // The run is already visible, so its waiting launch keeps resumes out.
+        assert!(wardian_core::acquire_run_driver_guard(&root)
+            .unwrap()
+            .is_none());
         assert_eq!(persist_tick(now + 1).unwrap().0, fires);
 
         if remove {

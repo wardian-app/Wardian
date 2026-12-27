@@ -735,9 +735,7 @@ fn render_automation_exec_mock(path: &str, input: serde_json::Value) -> Result<S
             .map_err(|e| CliError::generic(e.to_string()));
     }
 
-    let run_id = wardian_core::engine::driver::new_run_id();
-    let run_root = wardian_core::paths::automation_run_dir(&blueprint.id, &run_id)
-        .ok_or_else(|| CliError::generic("could not resolve automation run directory"))?;
+    let (run_id, run_root, _driver) = automation_invoker::own_new_run(&blueprint.id)?;
     let runtime = build_automation_runtime()?;
     let mock = wardian_core::engine::MockExecutor::new();
     let state = runtime

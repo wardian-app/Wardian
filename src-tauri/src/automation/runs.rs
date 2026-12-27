@@ -268,6 +268,13 @@ pub fn mark_run_failed(run_root: &Path, message: impl Into<String>) -> Result<Ru
     Ok(state)
 }
 
+fn running_checkpoint(run_root: &Path) -> Option<RunState> {
+    read_checkpoint(run_root)
+        .ok()
+        .flatten()
+        .filter(|state| state.status == RunStatus::Running)
+}
+
 pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
     // Startup has no live task permits. Retry every pending host task even
     // when its run checkpoint already reached a terminal state.
@@ -291,12 +298,19 @@ pub fn fail_interrupted_runs(runs_dir: &Path) -> Vec<(String, String)> {
 
         for run in runs.flatten().filter(|entry| entry.path().is_dir()) {
             let run_root = run.path();
-            let Ok(Some(checkpoint)) = read_checkpoint(&run_root) else {
-                continue;
-            };
-            if checkpoint.status != RunStatus::Running {
+            // Most runs are finished and need no lock.
+            if running_checkpoint(&run_root).is_none() {
                 continue;
             }
+            // Another process, such as a CLI mock run, may still be driving this
+            // one. Leave it alone unless it is certain that none is, and read it
+            // again once owned, because its driver may just have settled it.
+            let Ok(Some(_driver)) = wardian_core::acquire_run_driver_guard(&run_root) else {
+                continue;
+            };
+            let Some(checkpoint) = running_checkpoint(&run_root) else {
+                continue;
+            };
             let message = "automation run interrupted by application restart".to_string();
             let Ok(events) = read_events(&run_root) else {
                 continue;
@@ -586,6 +600,24 @@ pub fn grant_parked_run(
     Ok((state, driver))
 }
 
+/// Reject the approval gate of a parked run.
+///
+/// The event log shows a gate before the checkpoint does, and rejecting reads
+/// both. A driver that is still parking the run would save its own checkpoint
+/// over the rejection, so this is refused until that driver has returned.
+pub async fn reject_parked_run(
+    blueprint: &Blueprint,
+    run_root: &Path,
+    node: &str,
+    actor: &str,
+    note: Option<String>,
+) -> Result<RunState, String> {
+    let _driver = acquire_run_driver(run_root)?;
+    Engine::reject_approval(blueprint, run_root, node, actor, note)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 pub fn read_run_invocation(run_root: &Path) -> Result<Option<AutomationRunInvocation>, String> {
     let path = invocation_path(run_root);
     if !path.exists() {
@@ -690,8 +722,19 @@ fn agent_binding_from_config(
     })
 }
 
+/// Become the first driver of a run that is not saved yet.
+///
+/// A new run is saved as running, so a resume or cancel could pick it up at
+/// once. Take this before the first save and keep it until the driver returns.
+pub fn own_new_run(run_root: &Path) -> Result<wardian_core::RunDriverGuard, String> {
+    let parent = run_root.parent().ok_or("not an automation run directory")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("failed to create run directory: {error}"))?;
+    acquire_run_driver(run_root)
+}
+
 /// Drive a fresh manual run to completion or pause without an app handle, so
-/// tests exercise the same prepare and drive steps a scheduled run uses.
+/// tests exercise the same prepare and drive steps a manual run uses.
 pub async fn drive_new_run(
     blueprint: Blueprint,
     run_id: String,
@@ -706,6 +749,7 @@ pub async fn drive_new_run(
         &bindings,
         wardian_core::models::InvocationKind::Manual,
     );
+    let driver = own_new_run(&run_root)?;
     let state = prepare_new_run_with_assignments_and_memory_principal(
         &blueprint,
         &run_id,
@@ -717,7 +761,7 @@ pub async fn drive_new_run(
         input,
         None,
     )?;
-    drive_started_run_with_catalog_and_assignments(
+    let result = drive_started_run_with_catalog_and_assignments(
         None,
         blueprint,
         state,
@@ -728,7 +772,9 @@ pub async fn drive_new_run(
         assignments,
         HashMap::new(),
     )
-    .await
+    .await;
+    drop(driver);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1501,6 +1547,14 @@ edges:
         state.status = RunStatus::Running;
         wardian_core::engine::store::write_checkpoint(&run_root, &state).unwrap();
 
+        // A run that is still being driven is not interrupted.
+        let driver = wardian_core::acquire_run_driver_guard(&run_root).unwrap();
+        assert!(driver.is_some());
+        assert!(fail_interrupted_runs(dir.path()).is_empty());
+        assert_eq!(read_checkpoint(&run_root).unwrap(), Some(state));
+        assert!(read_events(&run_root).unwrap().is_empty());
+        drop(driver);
+
         let interrupted = fail_interrupted_runs(dir.path());
 
         assert_eq!(interrupted, vec![("wf".to_string(), "run-1".to_string())]);
@@ -1694,7 +1748,7 @@ edges: []
 
         let run_id = wardian_core::engine::driver::new_run_id();
         let run_root = wardian_core::paths::automation_run_dir(&blueprint.id, &run_id).unwrap();
-        drive_new_run(
+        let mut run = Box::pin(drive_new_run(
             blueprint,
             run_id,
             run_root.clone(),
@@ -1702,9 +1756,21 @@ edges: []
             "mock".into(),
             serde_json::json!({}),
             HashMap::new(),
-        )
-        .await
-        .unwrap();
+        ));
+        // The first step waits for its provider process, so one poll leaves the
+        // run saved and executing.
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("the run cannot finish in one poll: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let live = read_checkpoint(&run_root).unwrap().unwrap();
+        assert_eq!(live.status, RunStatus::Running);
+        assert!(wardian_core::acquire_run_driver_guard(&run_root)
+            .unwrap()
+            .is_none());
+        run.await.unwrap();
+        acquire_run_driver(&run_root).unwrap();
 
         let state = read_checkpoint(&run_root).unwrap().unwrap();
         assert_eq!(state.status, RunStatus::Completed);

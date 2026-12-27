@@ -9,6 +9,7 @@ use crate::args::ScheduleDefinitionArgs;
 use crate::errors::CliError;
 use crate::json_input;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use wardian_core::models::ScheduleDefinition;
 
 pub(crate) fn parse_automation_exec_input(
@@ -18,6 +19,25 @@ pub(crate) fn parse_automation_exec_input(
         return Ok(serde_json::json!({}));
     };
     json_input::parse(raw, "--input")
+}
+
+/// Name a new run and become its driver.
+///
+/// The app can resume or approve any run saved here, so keep the guard from
+/// before the first save until the driver returns.
+pub(crate) fn own_new_run(
+    blueprint_id: &str,
+) -> Result<(String, PathBuf, wardian_core::RunDriverGuard), CliError> {
+    let run_id = wardian_core::engine::driver::new_run_id();
+    let run_root = wardian_core::paths::automation_run_dir(blueprint_id, &run_id)
+        .ok_or_else(|| CliError::generic("could not resolve automation run directory"))?;
+    if let Some(parent) = run_root.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| CliError::generic(e.to_string()))?;
+    }
+    let driver = wardian_core::acquire_run_driver_guard(&run_root)
+        .map_err(|e| CliError::generic(e.to_string()))?
+        .ok_or_else(|| CliError::generic("this automation run is already being executed"))?;
+    Ok((run_id, run_root, driver))
 }
 
 pub(crate) fn build_schedule_definition(

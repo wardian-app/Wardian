@@ -251,6 +251,29 @@ fn automation_exec_runs_show_replay_round_trip() {
 
     let replayed = automation_command(&home, &["automation", "replay", "demo", run_id]);
     assert_eq!(replayed["state"]["status"], shown["state"]["status"]);
+
+    // The run took the app's driver lock. It does so before the first save, so
+    // a run that cannot be locked leaves no run directory.
+    let blueprint_runs = run_dir.parent().unwrap();
+    let locks = blueprint_runs.join(".run-drivers");
+    std::fs::remove_file(locks.join(format!("{run_id}.lock"))).unwrap();
+    std::fs::remove_dir(&locks).unwrap();
+    std::fs::write(&locks, "not a directory").unwrap();
+    let refused = Command::new(bin())
+        .args(["automation", "exec"])
+        .arg(&automation_path)
+        .args(["--executor", "mock"])
+        .env("WARDIAN_HOME", home.path())
+        .env_remove("WARDIAN_SESSION_ID")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let mut left = std::fs::read_dir(blueprint_runs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    left.sort();
+    assert_eq!(left, [locks, run_dir]);
 }
 
 #[test]

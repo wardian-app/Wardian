@@ -201,6 +201,49 @@ mod tests {
     }
 
     #[test]
+    fn another_process_drives_a_run_until_it_is_killed() {
+        const RUN_ENV: &str = "WARDIAN_TEST_RUN_DRIVER_CHILD";
+        const TEST_NAME: &str =
+            "automation_approval_lock::tests::another_process_drives_a_run_until_it_is_killed";
+
+        if let Some(run) = std::env::var_os(RUN_ENV) {
+            let _driver = acquire_run_driver_guard(Path::new(&run)).unwrap().unwrap();
+            // The parent sees the run only once it is locked.
+            std::fs::create_dir(run).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            return;
+        }
+
+        let within_five_seconds = |check: &dyn Fn() -> bool| {
+            (0..500).any(|_| {
+                check() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        };
+        let dir = tempfile::tempdir().expect("temp blueprint directory");
+        let run = dir.path().join("run-1");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME])
+            .env(RUN_ENV, &run)
+            .spawn()
+            .expect("spawn a second driver process");
+
+        let published = within_five_seconds(&|| run.exists());
+        let contended = acquire_run_driver_guard(&run).map(|driver| driver.is_none());
+        child.kill().expect("kill the second driver process");
+        child.wait().expect("reap the second driver process");
+
+        assert!(published, "the second process published its run");
+        assert!(contended.unwrap(), "two processes drove one run");
+        // An interrupted run stays recoverable: its lock ended with its process.
+        assert!(within_five_seconds(&|| {
+            acquire_run_driver_guard(&run).unwrap().is_some()
+        }));
+    }
+
+    #[test]
     fn approval_decision_locks_do_not_block_other_runs() {
         let first = tempfile::tempdir().expect("first run directory");
         let second = tempfile::tempdir().expect("second run directory");

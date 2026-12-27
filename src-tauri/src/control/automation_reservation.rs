@@ -5,13 +5,15 @@ use crate::state::resource_admission::{StartIdentity, WorkflowPhase};
 use crate::state::AppState;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 use wardian_core::agent_lifecycle_intent::load_agent_lifecycle_intent;
 use wardian_core::agent_roster_proof::{self, ExpectedCurrent, ProofError};
 use wardian_core::automation::registered_launch::{self, RegisteredPlan};
+use wardian_core::automation::Blueprint;
 use wardian_core::control::ControllerSecret;
 use wardian_core::controllers::{
     AutomationGrant, ControllerCommitAuthority, ControllerScope, ControllerStore,
@@ -22,9 +24,9 @@ use wardian_core::db::automation_reservations::{
     Reservation, ReservationInput, WorkflowCompletion,
 };
 use wardian_core::engine::event::{Event, EventKind};
-use wardian_core::engine::Engine;
+use wardian_core::engine::{Engine, RunState};
 use wardian_core::models::{
-    AgentConfig, AgentConversationMode, AutomationRoleAssignment, BusyPolicy,
+    AgentConfig, AgentConversationMode, AutomationAssignments, AutomationRoleAssignment, BusyPolicy,
 };
 use wardian_core::resource_admission::{self, AdmissionState, AdmissionStore, Lane, WaitingReason};
 
@@ -323,21 +325,61 @@ async fn drive(
     let _execution = wardian_core::automation_execution_lock::acquire_headless_execution_guard()
         .map_err(|error| error.to_string())?;
 
-    std::fs::create_dir_all(
-        run_root
-            .parent()
-            .ok_or("Automation run parent unavailable")?,
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::create_dir(&run_root).map_err(|error| error.to_string())?;
-    let run = runs::prepare_new_run_with_assignments_and_memory_principal(
-        &plan.blueprint,
-        &receipt.run_id,
-        &run_root,
-        &workspace,
-        &provider,
-        &bindings,
+    let (blueprint, run_root) = (&plan.blueprint, run_root.as_path());
+    let (live_app, dispatch, roles) = (app.clone(), authority.clone(), assignments.clone());
+    let execute = move |run: RunState| async move {
+        let exec = runs::live_executor_with_catalog_assignments_and_app(
+            live_app,
+            (&run, run_root),
+            workspace,
+            provider,
+            bindings,
+            roles,
+            catalog,
+        )
+        .with_controller_dispatch(dispatch);
+        Engine::drive_from_state(blueprint, run, run_root, &exec)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    let result = drive_owned(
+        &app,
+        &authority,
+        blueprint,
+        run_root,
         &assignments,
+        input,
+        execute,
+    )
+    .await?;
+    runs::emit_automation_inbox_update(&app, blueprint, run_root);
+    result
+}
+
+/// Save a reserved run, record its handoff, and execute it as its only driver.
+///
+/// The driver lock covers everything from before the first save until the
+/// execution has settled. An error means that nothing was executed.
+async fn drive_owned<R: Runtime, F: Future>(
+    app: &AppHandle<R>,
+    authority: &Arc<ControllerDispatch>,
+    blueprint: &Blueprint,
+    run_root: &Path,
+    assignments: &AutomationAssignments,
+    input: serde_json::Value,
+    execute: impl FnOnce(RunState) -> F,
+) -> Result<F::Output, String> {
+    let _driver = runs::own_new_run(run_root)?;
+    std::fs::create_dir(run_root).map_err(|error| error.to_string())?;
+    let run = runs::prepare_new_run_with_assignments_and_memory_principal(
+        blueprint,
+        &authority.receipt.run_id,
+        run_root,
+        &authority.grant.workspace,
+        &authority.provider,
+        &HashMap::new(),
+        assignments,
         input,
         None,
     )?;
@@ -346,24 +388,8 @@ async fn drive(
         .blueprint_hash
         .clone()
         .ok_or("Engine workflow binding unavailable")?;
-    mark_handoff(&app, &authority, engine_hash, &run_root).await?;
-
-    let exec = runs::live_executor_with_catalog_assignments_and_app(
-        app.clone(),
-        (&run, &run_root),
-        workspace,
-        provider,
-        bindings,
-        assignments,
-        catalog,
-    )
-    .with_controller_dispatch(authority.clone());
-    let result = Engine::drive_from_state(&plan.blueprint, run, &run_root, &exec)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string());
-    runs::emit_automation_inbox_update(&app, &plan.blueprint, &run_root);
-    result
+    mark_handoff(app, authority, engine_hash, run_root).await?;
+    Ok(execute(run).await)
 }
 
 async fn mark_handoff<R: Runtime>(

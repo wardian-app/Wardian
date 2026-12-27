@@ -157,6 +157,7 @@ async fn launch(
     let Some(claim) = claim_session_close_run(&run_root, &run_id)? else {
         return Ok(());
     };
+    let driver = runs::own_new_run(&run_root)?;
     let run_state = runs::prepare_new_run_with_assignments_and_memory_principal(
         &blueprint,
         &run_id,
@@ -186,6 +187,7 @@ async fn launch(
             memory_principal,
         )
         .await;
+        drop(driver);
         if let Err(error) = result {
             crate::utils::logging::log_debug(&format!(
                 "[automation] session-close run failed: {error}"

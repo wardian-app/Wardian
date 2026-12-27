@@ -16,6 +16,7 @@ use wardian_core::conversation_lease::{
     PersistedConversationLeaseGuard,
 };
 use wardian_core::db::{upsert_agent_with_conn, AgentUpsert};
+use wardian_core::engine::RunStatus;
 use wardian_core::resource_admission::AdmissionRequest;
 
 const WORKFLOW: &[u8] = br#"---
@@ -35,6 +36,35 @@ edges:
     to: task
 ---
 "#;
+
+fn prepared_dispatch(
+    token: &ControllerSecret,
+    work: ReservedWork,
+) -> (RegisteredPlan, Arc<ControllerDispatch>, PathBuf) {
+    let Reservation::Created(receipt) = work.reservation else {
+        panic!("expected a prepared handoff");
+    };
+    let prepared = work.prepared.unwrap();
+    let run_root =
+        wardian_core::paths::automation_run_dir(&receipt.invocation.workflow_id, &receipt.run_id)
+            .unwrap();
+    let authority = Arc::new(ControllerDispatch {
+        token: token.clone(),
+        caller_id: work.caller_id,
+        grant: prepared.grant,
+        registration: work.expected,
+        provider: prepared.config.provider,
+        receipt,
+    });
+    (prepared.plan, authority, run_root)
+}
+
+fn saved_status(run_root: &Path) -> RunStatus {
+    wardian_core::engine::store::read_checkpoint(run_root)
+        .unwrap()
+        .unwrap()
+        .status
+}
 
 #[tokio::test]
 async fn owner_commit_and_exact_lookup_pin_a_controller_request() {
@@ -322,31 +352,69 @@ async fn owner_commit_and_exact_lookup_pin_a_controller_request() {
         invocation: refused.invocation.clone(),
         registration: refused.registration.clone(),
     };
-    let prepared = reserve_work(app.handle(), &token, refused).await.unwrap();
-    let Reservation::Created(refused_receipt) = prepared.reservation else {
-        panic!("expected a prepared handoff");
-    };
-    let prepared = prepared.prepared.unwrap();
-    let refused_root = wardian_core::paths::automation_run_dir(
-        &refused_receipt.invocation.workflow_id,
-        &refused_receipt.run_id,
-    )
-    .unwrap();
-    let checkpoint = Engine::initialize_with_id(
-        &prepared.plan.blueprint,
-        &refused_receipt.run_id,
-        serde_json::json!({}),
+    let work = reserve_work(app.handle(), &token, refused).await.unwrap();
+    let (refused_plan, refused_authority, refused_root) = prepared_dispatch(&token, work);
+    let no_roles = AutomationAssignments::new();
+    let never = |_: RunState| -> std::future::Ready<()> { panic!("a refused run was executed") };
+
+    // Another driver of the same run keeps it from being saved at all.
+    let other = runs::own_new_run(&refused_root).unwrap();
+    let contended = drive_owned(
+        app.handle(),
+        &refused_authority,
+        &refused_plan.blueprint,
         &refused_root,
+        &no_roles,
+        serde_json::json!({}),
+        never,
+    )
+    .await;
+    assert!(contended.is_err());
+    assert!(!refused_root.exists());
+    drop(other);
+
+    // An accepted run keeps its driver until its last save.
+    let mut accepted = delayed.clone();
+    accepted.invocation.exact.request_id = uuid::Uuid::new_v4().to_string();
+    accepted.invocation.exact.attempt_id = uuid::Uuid::new_v4().to_string();
+    let accepted_lookup = LookupRequest {
+        invocation: accepted.invocation.clone(),
+        registration: accepted.registration.clone(),
+    };
+    let work = reserve_work(app.handle(), &token, accepted).await.unwrap();
+    let (accepted_plan, accepted_authority, accepted_root) = prepared_dispatch(&token, work);
+    let (blueprint, root) = (&accepted_plan.blueprint, accepted_root.as_path());
+    let executor = &wardian_core::engine::MockExecutor::new();
+    drive_owned(
+        app.handle(),
+        &accepted_authority,
+        blueprint,
+        root,
+        &no_roles,
+        serde_json::json!({}),
+        move |run| async move {
+            Engine::drive_from_state(blueprint, run, root, executor)
+                .await
+                .unwrap();
+            assert_eq!(saved_status(root), RunStatus::Completed);
+            assert!(runs::acquire_run_driver(root).is_err());
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(executor.calls(), ["task:task"]);
+    assert!(runs::acquire_run_driver(root).is_ok());
+    let accepted: Receipt = serde_json::from_str(
+        &lookup(app.handle(), token.clone(), accepted_lookup)
+            .await
+            .unwrap(),
     )
     .unwrap();
-    let refused_authority = Arc::new(ControllerDispatch {
-        token: token.clone(),
-        caller_id: issued.principal.id.clone(),
-        grant: prepared.grant,
-        registration: refusal_lookup.registration.clone(),
-        provider: prepared.config.provider,
-        receipt: refused_receipt,
-    });
+    assert!(accepted.host_started);
+    assert_eq!(
+        accepted.workflow_completion,
+        Some(WorkflowCompletion::Succeeded)
+    );
 
     let paused = record_agent_pause_with_vacant_roster(
         &id,
@@ -357,24 +425,32 @@ async fn owner_commit_and_exact_lookup_pin_a_controller_request() {
         },
     )
     .unwrap();
-    let failed_handoff = mark_handoff(
+    // The handoff waits for the lifecycle gate, so one poll leaves the run
+    // saved and undecided. Its driver already owns it.
+    let gate = state.lock_agent_lifecycle(&id).await;
+    let mut handoff = Box::pin(drive_owned(
         app.handle(),
         &refused_authority,
-        checkpoint.blueprint_hash.unwrap(),
+        &refused_plan.blueprint,
         &refused_root,
-    )
-    .await;
+        &no_roles,
+        serde_json::json!({}),
+        never,
+    ));
+    tokio::select! {
+        biased;
+        result = &mut handoff => panic!("the handoff cannot be decided yet: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(saved_status(&refused_root), RunStatus::Running);
+    assert!(runs::acquire_run_driver(&refused_root).is_err());
+    drop(gate);
     assert_eq!(
-        failed_handoff.unwrap_err(),
+        handoff.await.unwrap_err(),
         "Controller authority changed before automation handoff"
     );
-    assert_eq!(
-        wardian_core::engine::store::read_checkpoint(&refused_root)
-            .unwrap()
-            .unwrap()
-            .status,
-        wardian_core::engine::RunStatus::Failed
-    );
+    assert!(runs::acquire_run_driver(&refused_root).is_ok());
+    assert_eq!(saved_status(&refused_root), RunStatus::Failed);
 
     advance_agent_lifecycle_intent(&id, Some(paused.revision), AgentLifecycleIntent::Active)
         .unwrap();
