@@ -738,6 +738,14 @@ fn render_automation_exec_mock(path: &str, input: serde_json::Value) -> Result<S
     let run_id = wardian_core::engine::driver::new_run_id();
     let run_root = wardian_core::paths::automation_run_dir(&blueprint.id, &run_id)
         .ok_or_else(|| CliError::generic("could not resolve automation run directory"))?;
+    // The app can resume or approve any run saved here, so own this one from
+    // before its first save until the mock driver returns.
+    if let Some(parent) = run_root.parent() {
+        fs::create_dir_all(parent).map_err(|e| CliError::generic(e.to_string()))?;
+    }
+    let _driver = wardian_core::acquire_run_driver_guard(&run_root)
+        .map_err(|e| CliError::generic(e.to_string()))?
+        .ok_or_else(|| CliError::generic("this automation run is already being executed"))?;
     let runtime = build_automation_runtime()?;
     let mock = wardian_core::engine::MockExecutor::new();
     let state = runtime
