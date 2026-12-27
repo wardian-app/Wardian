@@ -1220,18 +1220,24 @@ fn start_automation_resume(
     // A new delivery also claims its event before it takes the driver.
     let delivery = claim_resume(&blueprint.id, run_id, invocation)?;
     let driver = runs::acquire_run_driver(run_root)?;
-    let state = wardian_core::engine::Engine::replay(blueprint, run_root)
-        .map_err(|error| error.to_string())?;
-    // A parked or terminal run must not use up a delivery that can be resent.
-    let delivery = delivery.filter(|_| state.status == RunStatus::Running);
-    let execution = acquire_headless()?;
-    match delivery {
-        Some(delivery) => delivery.start(execution, |guard| dispatch(state, driver, guard)),
-        None => {
-            dispatch(state, driver, execution);
-            Ok(())
+    let result = (move || {
+        let state = wardian_core::engine::Engine::replay(blueprint, run_root)
+            .map_err(|error| error.to_string())?;
+        // A parked or terminal run must not use up a delivery that can be resent.
+        let delivery = delivery.filter(|_| state.status == RunStatus::Running);
+        let execution = acquire_headless()?;
+        match delivery {
+            Some(delivery) => delivery.start(execution, |guard| dispatch(state, driver, guard)),
+            None => {
+                dispatch(state, driver, execution);
+                Ok(())
+            }
         }
+    })();
+    if result.is_err() {
+        runs::reconcile_cancel_after_driver_refusal(run_root);
     }
+    result
 }
 
 /// Resume an interrupted or parked automation run.
@@ -1504,37 +1510,31 @@ pub async fn automation_cancel(
     blueprint_id: String,
     run_id: String,
 ) -> Result<serde_json::Value, String> {
+    use wardian_core::db::automation_reservations::is_controller_run_id;
+
+    if is_controller_run_id(&run_id) {
+        return Err("Controller automation can only be reconciled by exact receipt lookup".into());
+    }
     let run_root =
         wardian_core::paths::automation_run_dir(&blueprint_id, &run_id).ok_or("no wardian home")?;
-    let checkpoint = read_checkpoint(&run_root).map_err(|error| error.to_string())?;
-    if let Some(state) = checkpoint.as_ref() {
-        if state.status == RunStatus::Running {
-            std::fs::write(run_root.join("cancel.marker"), "cancelled")
-                .map_err(|error| error.to_string())?;
-            let (status, worker_cancellation_acknowledged) =
-                await_owned_worker_cancellation(&blueprint_id, &run_id, &run_root).await?;
-            update_automation_run_summary_cache(&run_root);
-            return Ok(serde_json::json!({
-                "ok": true,
-                "status": status,
-                "worker_cancellation_acknowledged": worker_cancellation_acknowledged
-            }));
+    if let Some(state) = read_checkpoint(&run_root).map_err(|error| error.to_string())? {
+        if is_controller_run_id(&state.run_id) {
+            return Err(
+                "Controller automation can only be reconciled by exact receipt lookup".into(),
+            );
         }
-        if matches!(state.status, RunStatus::Completed | RunStatus::Failed) {
-            let _ = std::fs::remove_file(run_root.join("cancel.marker"));
-            return Ok(serde_json::json!({ "ok": true, "status": state.status }));
-        }
-        if state.status == RunStatus::AwaitingApproval {
-            let state = wardian_core::engine::Engine::cancel_awaiting(&run_root)
-                .map_err(|error| error.to_string())?;
-            update_automation_run_summary_cache(&run_root);
-            return Ok(serde_json::json!({ "ok": true, "status": state.status }));
-        }
+        return cancel_checkpointed_run(&blueprint_id, &run_id, &run_root, state.status).await;
     }
     let blueprint_path = resolve_blueprint_path(&blueprint_id)
         .ok_or_else(|| format!("automation blueprint not found: {blueprint_id}"))?;
     let blueprint = automation::parse_file(&blueprint_path).map_err(|error| error.to_string())?;
     std::fs::write(run_root.join("cancel.marker"), "cancelled").map_err(|e| e.to_string())?;
+    if let Some(state) = wardian_core::engine::Engine::settle_cancel_request(&run_root)
+        .map_err(|error| error.to_string())?
+    {
+        update_automation_run_summary_cache(&run_root);
+        return Ok(serde_json::json!({ "ok": true, "status": state.status }));
+    }
     // Without a checkpoint this reads the event log, which shows an approval
     // gate before its driver has saved it. An active driver only needs the
     // marker, as for any other running run.
@@ -1551,6 +1551,42 @@ pub async fn automation_cancel(
         .map_err(|error| error.to_string())?;
     update_automation_run_summary_cache(&run_root);
     Ok(serde_json::json!({ "ok": true, "status": state.status }))
+}
+
+async fn cancel_checkpointed_run(
+    blueprint_id: &str,
+    run_id: &str,
+    run_root: &Path,
+    observed: RunStatus,
+) -> Result<serde_json::Value, String> {
+    if matches!(observed, RunStatus::Completed | RunStatus::Failed) {
+        let _ = std::fs::remove_file(run_root.join("cancel.marker"));
+        return Ok(serde_json::json!({ "ok": true, "status": observed }));
+    }
+    std::fs::write(run_root.join("cancel.marker"), "cancelled")
+        .map_err(|error| error.to_string())?;
+    // Read again after publishing, even when the caller observed Running.
+    let settled = wardian_core::engine::Engine::settle_cancel_request(run_root)
+        .map_err(|error| error.to_string())?;
+    let latest = match settled {
+        Some(state) => state.status,
+        None => read_checkpoint(run_root)
+            .map_err(|error| error.to_string())?
+            .map_or(observed, |state| state.status),
+    };
+    let response = if observed == RunStatus::Running || latest == RunStatus::Running {
+        let (status, worker_cancellation_acknowledged) =
+            await_owned_worker_cancellation(blueprint_id, run_id, run_root).await?;
+        serde_json::json!({
+            "ok": true,
+            "status": status,
+            "worker_cancellation_acknowledged": worker_cancellation_acknowledged
+        })
+    } else {
+        serde_json::json!({ "ok": true, "status": latest })
+    };
+    update_automation_run_summary_cache(run_root);
+    Ok(response)
 }
 
 async fn await_owned_worker_cancellation(
@@ -2540,6 +2576,126 @@ mod tests {
             assert!(try_acquire_worktree_mutation_guard().unwrap().is_some());
             assert!(runs::acquire_run_driver(&run_root).is_ok());
         }
+    }
+
+    fn cancellation_gate_blueprint() -> Blueprint {
+        serde_json::from_value(serde_json::json!({
+            "schema": 2, "id": "wf", "name": "Approval fixture",
+            "nodes": [
+                {"id": "start", "type": "manual_trigger"},
+                {"id": "gate", "type": "approval", "fields": {"prompt": "Continue?"}}
+            ],
+            "edges": [{"from": "start", "to": "gate"}]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancel_from_stale_running_read_settles_after_driver_parks() {
+        use wardian_core::engine::{Engine, MockExecutor};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_async(temp.path()).await;
+        wardian_core::db::init_db_at_path(&temp.path().join("state.db")).unwrap();
+        let blueprint = cancellation_gate_blueprint();
+        let root = wardian_core::paths::automation_run_dir("wf", "run-park").unwrap();
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let driver = wardian_core::acquire_run_driver_guard(&root)
+            .unwrap()
+            .unwrap();
+        let initial =
+            Engine::initialize_with_id(&blueprint, "run-park", serde_json::json!({}), &root)
+                .unwrap();
+        let stale = read_checkpoint(&root).unwrap().unwrap().status;
+        assert_eq!(stale, RunStatus::Running);
+        let exec = MockExecutor::new();
+        let parked = Engine::drive_from_state(&blueprint, initial, &root, &exec)
+            .await
+            .unwrap();
+        assert_eq!(parked.status, RunStatus::AwaitingApproval);
+        drop(driver);
+        std::fs::remove_file(root.join("blueprint.json")).unwrap();
+
+        let response = cancel_checkpointed_run("wf", "run-park", &root, stale)
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "failed");
+        assert_eq!(response["worker_cancellation_acknowledged"], false);
+        assert!(!root.join("cancel.marker").exists());
+        assert!(runs::grant_parked_run(&blueprint, &root, "gate", "actor", None).is_err());
+        let saved = read_checkpoint(&root).unwrap().unwrap();
+        assert_eq!(saved.status, RunStatus::Failed);
+        assert_eq!(
+            saved.failure.as_deref(),
+            Some("automation cancelled by operator")
+        );
+        let journal = read_events(&root).unwrap();
+        assert_eq!(journal.len() as u64, parked.next_seq + 1);
+        assert_eq!(
+            automation_cancel("wf".into(), "run-park".into())
+                .await
+                .unwrap()["status"],
+            "failed",
+        );
+        assert_eq!(read_events(&root).unwrap(), journal);
+        assert!(exec.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_grant_releases_driver_and_settles_already_requested_cancel() {
+        use wardian_core::engine::{Engine, MockExecutor};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_async(temp.path()).await;
+        wardian_core::db::init_db_at_path(&temp.path().join("state.db")).unwrap();
+        let root = wardian_core::paths::automation_run_dir("wf", "run-park").unwrap();
+        let blueprint = cancellation_gate_blueprint();
+        let exec = MockExecutor::new();
+        let parked =
+            Engine::start_with_id(&blueprint, "run-park", serde_json::json!({}), &root, &exec)
+                .await
+                .unwrap();
+        Engine::record_approval_granted(&blueprint, &root, "gate", "actor", None).unwrap();
+        let already_granted = read_events(&root).unwrap();
+        // Model a failed grant checkpoint replacement. The journal is the
+        // original grant's exact durable tail and no continuation exists.
+        write_checkpoint(&root, &parked).unwrap();
+        std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+
+        assert!(runs::grant_parked_run(&blueprint, &root, "gate", "actor", None).is_err());
+        let checkpoint = read_checkpoint(&root).unwrap().unwrap();
+        assert_eq!(checkpoint.status, RunStatus::Failed);
+        assert_eq!(
+            checkpoint.failure.as_deref(),
+            Some("automation cancelled by operator")
+        );
+        assert!(!root.join("cancel.marker").exists());
+        let journal = read_events(&root).unwrap();
+        assert_eq!(journal.len(), already_granted.len() + 1);
+        assert_eq!(
+            &journal[..already_granted.len()],
+            already_granted.as_slice()
+        );
+        assert!(exec.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_cancel_refuses_controller_path_or_checkpoint_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_async(temp.path()).await;
+        let run_id = "ordinary-alias";
+        let root = wardian_core::paths::automation_run_dir("wf", run_id).unwrap();
+        let state = RunState::new("controller-fixture", "wf");
+        write_checkpoint(&root, &state).unwrap();
+        for run in ["CoNtRoLLeR-fixture", run_id] {
+            let error = automation_cancel("wf".into(), run.into())
+                .await
+                .unwrap_err();
+            assert!(error.contains("exact receipt lookup"));
+            let path = wardian_core::paths::automation_run_dir("wf", run).unwrap();
+            assert!(!path.join("cancel.marker").exists());
+        }
+        assert_eq!(read_checkpoint(&root).unwrap(), Some(state));
     }
 
     #[tokio::test]

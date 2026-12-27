@@ -595,9 +595,14 @@ pub fn grant_parked_run(
     note: Option<String>,
 ) -> Result<(RunState, wardian_core::RunDriverGuard), String> {
     let driver = acquire_run_driver(run_root)?;
-    let state = Engine::record_approval_granted(blueprint, run_root, node, actor, note)
-        .map_err(|error| error.to_string())?;
-    Ok((state, driver))
+    match Engine::record_approval_granted(blueprint, run_root, node, actor, note) {
+        Ok(state) => Ok((state, driver)),
+        Err(error) => {
+            drop(driver);
+            reconcile_cancel_after_driver_refusal(run_root);
+            Err(error.to_string())
+        }
+    }
 }
 
 /// Reject the approval gate of a parked run.
@@ -612,10 +617,26 @@ pub async fn reject_parked_run(
     actor: &str,
     note: Option<String>,
 ) -> Result<RunState, String> {
-    let _driver = acquire_run_driver(run_root)?;
-    Engine::reject_approval(blueprint, run_root, node, actor, note)
-        .await
-        .map_err(|error| error.to_string())
+    let driver = acquire_run_driver(run_root)?;
+    let result = Engine::reject_approval(blueprint, run_root, node, actor, note).await;
+    drop(driver);
+    if result.is_err() {
+        reconcile_cancel_after_driver_refusal(run_root);
+    }
+    result.map_err(|error| error.to_string())
+}
+
+/// A grant may have reached the journal but failed to publish its checkpoint.
+/// Once a refused driver releases ownership, a waiting Cancel can settle that
+/// exact transition without claiming execution, a worker, or a listener.
+pub(crate) fn reconcile_cancel_after_driver_refusal(run_root: &Path) {
+    match Engine::settle_cancel_request(run_root) {
+        Ok(Some(_)) => crate::commands::automation::update_automation_run_summary_cache(run_root),
+        Ok(None) => {}
+        Err(error) => crate::utils::logging::log_debug(&format!(
+            "[automation] pending cancellation could not settle: {error}"
+        )),
+    }
 }
 
 pub fn read_run_invocation(run_root: &Path) -> Result<Option<AutomationRunInvocation>, String> {

@@ -186,10 +186,14 @@ descendant combined usage. **Observe only** means Wardian can read the recorded
 work but has no verified follow-up, resume, or interruption transport for that worker.
 Temporary workers do not become permanent agents or watchlist rows.
 
-Cancelling a run asks its currently active automation-owned headless worker to stop
-and waits briefly for process termination and registry acknowledgement. Provider
-timeouts and lost post-submit observation remain **Unknown** for reconciliation;
-Wardian does not treat them as safe failures to retry.
+Select **Cancel** on a running automation or one waiting for approval. The same
+request applies if the run reaches an approval gate during cancellation. A
+cancelled run appears in **History** as **Failed** with an operator cancellation
+reason. A later approval cannot restart that run.
+
+If an automation-owned headless worker is active, Wardian asks it to stop and
+waits briefly for process termination and acknowledgement. Provider timeouts and
+lost post-submit observation remain **Unknown** for reconciliation.
 
 Run and schedule times use local, calendar-aware labels such as **Today**,
 **Tomorrow**, a nearby weekday and date, or a full date for more distant

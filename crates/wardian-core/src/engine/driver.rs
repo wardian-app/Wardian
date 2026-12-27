@@ -6,7 +6,8 @@ use crate::engine::graph::Graph;
 use crate::engine::interpolate::resolve;
 use crate::engine::state::{NodeStatus, RunState, RunStatus};
 use crate::engine::store::{
-    append_event, read_checkpoint, read_events, write_blueprint_snapshot, write_checkpoint,
+    append_event, read_blueprint_snapshot, read_checkpoint, read_events, write_blueprint_snapshot,
+    write_checkpoint,
 };
 use crate::engine::{EngineError, StepError};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,8 @@ use std::path::Path;
 /// executing side-effecting nodes through a `StepExecutor`, and persisting each
 /// event + checkpoint under `run_root`.
 pub struct Engine;
+
+const CANCELLED_BY_OPERATOR: &str = "automation cancelled by operator";
 
 impl Engine {
     /// Start a fresh run and drive it until it completes, fails, or parks on an
@@ -173,28 +176,29 @@ impl Engine {
     /// retain the marker for the active driver to consume at its next
     /// cooperative boundary; terminal runs clean up a stale marker.
     pub fn cancel(bp: &Blueprint, run_root: &Path) -> crate::engine::Result<RunState> {
-        let _approval_decision = acquire_approval_decision_guard(run_root)?;
-        let g = Graph::new(bp);
-        let mut s = load_state(&g, run_root)?;
-        ensure_blueprint_matches(bp, &s)?;
-        match s.status {
-            RunStatus::AwaitingApproval => {
-                emit(
-                    run_root,
-                    &g,
-                    &mut s,
-                    EventKind::RunFailed {
-                        error: "automation cancelled by operator".into(),
-                    },
-                )?;
-                clear_cancellation_request(run_root)?;
+        with_approval_decision(run_root, || {
+            let g = Graph::new(bp);
+            let mut s = load_state(&g, run_root)?;
+            ensure_blueprint_matches(bp, &s)?;
+            match s.status {
+                RunStatus::AwaitingApproval => {
+                    emit(
+                        run_root,
+                        &g,
+                        &mut s,
+                        EventKind::RunFailed {
+                            error: CANCELLED_BY_OPERATOR.into(),
+                        },
+                    )?;
+                    clear_cancellation_request(run_root)?;
+                }
+                RunStatus::Completed | RunStatus::Failed => {
+                    clear_cancellation_request(run_root)?;
+                }
+                RunStatus::Running => {}
             }
-            RunStatus::Completed | RunStatus::Failed => {
-                clear_cancellation_request(run_root)?;
-            }
-            RunStatus::Running => {}
-        }
-        Ok(s)
+            Ok(s)
+        })
     }
 
     /// Reconstruct `RunState` purely by replaying the event log (no execution).
@@ -278,26 +282,30 @@ impl Engine {
         actor: &str,
         note: Option<String>,
     ) -> crate::engine::Result<RunState> {
-        let _approval_decision = acquire_approval_decision_guard(run_root)?;
-        let g = Graph::new(bp);
-        let mut s = load_state(&g, run_root)?;
-        ensure_valid_blueprint(bp)?;
-        ensure_blueprint_matches(bp, &s)?;
-        if s.status != RunStatus::AwaitingApproval {
-            return Err(EngineError::NotAwaitingApproval(node.into()));
-        }
-        ensure_approval_node(&g, run_root, node)?;
-        emit(
-            run_root,
-            &g,
-            &mut s,
-            EventKind::ApprovalGranted {
-                node: node.into(),
-                actor: actor.into(),
-                note,
-            },
-        )?;
-        Ok(s)
+        with_approval_decision(run_root, || {
+            let g = Graph::new(bp);
+            let mut s = load_state(&g, run_root)?;
+            ensure_valid_blueprint(bp)?;
+            ensure_blueprint_matches(bp, &s)?;
+            if s.status != RunStatus::AwaitingApproval {
+                return Err(EngineError::NotAwaitingApproval(node.into()));
+            }
+            ensure_approval_node(&g, run_root, node)?;
+            if ordinary_run(&s) && cancellation_requested(run_root)? {
+                return Err(EngineError::NotAwaitingApproval(node.into()));
+            }
+            emit(
+                run_root,
+                &g,
+                &mut s,
+                EventKind::ApprovalGranted {
+                    node: node.into(),
+                    actor: actor.into(),
+                    note,
+                },
+            )?;
+            Ok(s)
+        })
     }
 
     /// Reject approval on a parked run (fails the run).
@@ -308,72 +316,248 @@ impl Engine {
         actor: &str,
         note: Option<String>,
     ) -> crate::engine::Result<RunState> {
-        let _approval_decision = acquire_approval_decision_guard(run_root)?;
-        let g = Graph::new(bp);
-        let mut s = load_state(&g, run_root)?;
-        ensure_valid_blueprint(bp)?;
-        ensure_blueprint_matches(bp, &s)?;
-        if s.status != RunStatus::AwaitingApproval {
-            return Err(EngineError::NotAwaitingApproval(node.into()));
-        }
-        ensure_approval_node(&g, run_root, node)?;
-        emit(
-            run_root,
-            &g,
-            &mut s,
-            EventKind::ApprovalRejected {
-                node: node.into(),
-                actor: actor.into(),
-                note,
-            },
-        )?;
-        Ok(s)
+        with_approval_decision(run_root, || {
+            let g = Graph::new(bp);
+            let mut s = load_state(&g, run_root)?;
+            ensure_valid_blueprint(bp)?;
+            ensure_blueprint_matches(bp, &s)?;
+            if s.status != RunStatus::AwaitingApproval {
+                return Err(EngineError::NotAwaitingApproval(node.into()));
+            }
+            ensure_approval_node(&g, run_root, node)?;
+            if ordinary_run(&s) && cancellation_requested(run_root)? {
+                return Err(EngineError::NotAwaitingApproval(node.into()));
+            }
+            emit(
+                run_root,
+                &g,
+                &mut s,
+                EventKind::ApprovalRejected {
+                    node: node.into(),
+                    actor: actor.into(),
+                    note,
+                },
+            )?;
+            // The rejection won. A marker written before this terminal
+            // checkpoint was published cannot require another transition.
+            if ordinary_run(&s) {
+                let _ = clear_cancellation_request(run_root);
+            }
+            Ok(s)
+        })
     }
 
-    /// Cancel an approval-parked run using only its durable checkpoint and
-    /// event log. This remains available when the mutable library blueprint
-    /// has been deleted or moved.
-    pub fn cancel_awaiting(run_root: &Path) -> crate::engine::Result<RunState> {
-        let _approval_decision = acquire_approval_decision_guard(run_root)?;
-        let Some(mut s) = read_checkpoint(run_root)? else {
-            return Err(EngineError::InvalidState(
-                "automation checkpoint is missing".into(),
-            ));
+    /// Reconcile a published marker after a driver parks or an operator writes
+    /// it. Running state remains owned by its driver. A contended approval
+    /// decision checks for the marker after releasing its short guard.
+    pub fn settle_cancel_request(run_root: &Path) -> crate::engine::Result<Option<RunState>> {
+        if !cancellation_requested(run_root)? {
+            return Ok(None);
+        }
+        let Some(observed) = read_checkpoint(run_root)? else {
+            return Ok(None);
         };
-        if s.status != RunStatus::AwaitingApproval {
-            return Err(EngineError::NotAwaitingApproval("unknown".into()));
+        if !ordinary_run(&observed) {
+            return Ok(None);
         }
-        let events = read_events(run_root)?;
-        let event_next_seq = validate_event_sequence(&events)?;
-        if s.next_seq > event_next_seq {
-            return Err(EngineError::InvalidState(format!(
-                "automation checkpoint expects sequence {}, event log ends at {}",
-                s.next_seq,
-                event_next_seq.saturating_sub(1)
-            )));
+        match observed.status {
+            RunStatus::Running => return Ok(None),
+            RunStatus::Completed | RunStatus::Failed => {
+                clear_cancellation_request(run_root)?;
+                return Ok(Some(observed));
+            }
+            RunStatus::AwaitingApproval => {}
         }
-        if !events.iter().any(|event| {
-            matches!(&event.kind, EventKind::RunFailed { error } if error == "automation cancelled by operator")
-        }) {
+
+        let guard = match acquire_approval_decision_guard(run_root) {
+            Ok(guard) => guard,
+            Err(EngineError::ApprovalDecisionInProgress) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(current) = read_checkpoint(run_root)? else {
+            return Ok(None);
+        };
+        if !ordinary_run(&current) || !cancellation_requested(run_root)? {
+            return Ok(None);
+        }
+        match current.status {
+            RunStatus::Running => Ok(None),
+            RunStatus::Completed | RunStatus::Failed => {
+                clear_cancellation_request(run_root)?;
+                Ok(Some(current))
+            }
+            RunStatus::AwaitingApproval => {
+                let settled = cancel_parked_checkpoint(run_root, current)?;
+                drop(guard);
+                if settled.is_some() {
+                    return Ok(settled);
+                }
+                cancel_after_uncheckpointed_grant(run_root)
+            }
+        }
+    }
+}
+
+fn ordinary_run(state: &RunState) -> bool {
+    !crate::db::automation_reservations::is_controller_run_id(&state.run_id)
+}
+
+fn with_approval_decision<T>(
+    run_root: &Path,
+    decide: impl FnOnce() -> crate::engine::Result<T>,
+) -> crate::engine::Result<T> {
+    let guard = acquire_approval_decision_guard(run_root)?;
+    let decision = decide();
+    drop(guard);
+    // A refused decision can leave the run parked. Check after unlocking
+    // so a Cancel that just missed the lock still has a writer. A successful
+    // grant hands the marker to its driver; terminal decisions are final.
+    if decision.is_err() {
+        Engine::settle_cancel_request(run_root)?;
+    }
+    decision
+}
+
+fn checkpoint_tail<'a>(
+    state: &RunState,
+    events: &'a [Event],
+) -> crate::engine::Result<&'a [Event]> {
+    let event_next_seq = validate_event_sequence(events)?;
+    if state.next_seq > event_next_seq {
+        return Err(EngineError::InvalidState(format!(
+            "automation checkpoint expects sequence {}, event log ends at {}",
+            state.next_seq,
+            event_next_seq.saturating_sub(1)
+        )));
+    }
+    Ok(&events[state.next_seq as usize..])
+}
+
+// A recorded grant must be folded only under the run driver's exclusion.
+fn grant_without_checkpoint(tail: &[Event]) -> bool {
+    matches!(
+        tail,
+        [Event {
+            kind: EventKind::ApprovalGranted { .. },
+            ..
+        }] | [
+            Event {
+                kind: EventKind::ApprovalGranted { .. },
+                ..
+            },
+            Event {
+                kind: EventKind::RunFailed { .. },
+                ..
+            }
+        ]
+    )
+}
+
+fn cancel_parked_checkpoint(
+    run_root: &Path,
+    mut state: RunState,
+) -> crate::engine::Result<Option<RunState>> {
+    let events = read_events(run_root)?;
+    let tail = checkpoint_tail(&state, &events)?;
+    if grant_without_checkpoint(tail) {
+        return Ok(None);
+    }
+    let event_next_seq = events.len() as u64;
+    // A terminal append can outlive a failed checkpoint write.
+    // Honor that evidence and keep other unexpected tails intact.
+    let failure = match tail {
+        [] => {
             append_event(
                 run_root,
                 &Event::new(
                     event_next_seq,
                     EventKind::RunFailed {
-                        error: "automation cancelled by operator".into(),
+                        error: CANCELLED_BY_OPERATOR.into(),
                     },
                 ),
             )?;
-            s.next_seq = event_next_seq + 1;
-        } else {
-            s.next_seq = event_next_seq;
+            Some(CANCELLED_BY_OPERATOR.into())
         }
-        s.status = RunStatus::Failed;
-        s.failure = Some("automation cancelled by operator".into());
-        write_checkpoint(run_root, &s)?;
-        clear_cancellation_request(run_root)?;
-        Ok(s)
+        [Event {
+            kind: EventKind::RunFailed { error },
+            ..
+        }] => Some(error.clone()),
+        [Event {
+            kind: EventKind::ApprovalRejected { node, .. },
+            ..
+        }] => {
+            state.set_node_status(node, NodeStatus::Failed);
+            Some(format!("{node}: approval rejected"))
+        }
+        [Event {
+            kind: EventKind::RunCompleted,
+            ..
+        }] => None,
+        _ => {
+            return Err(EngineError::InvalidState(
+                "automation approval checkpoint is behind a different run transition".into(),
+            ));
+        }
+    };
+    state.status = if failure.is_some() {
+        RunStatus::Failed
+    } else {
+        RunStatus::Completed
+    };
+    state.failure = failure;
+    state.next_seq = if tail.is_empty() {
+        event_next_seq + 1
+    } else {
+        event_next_seq
+    };
+    write_checkpoint(run_root, &state)?;
+    clear_cancellation_request(run_root)?;
+    Ok(Some(state))
+}
+
+fn cancel_after_uncheckpointed_grant(run_root: &Path) -> crate::engine::Result<Option<RunState>> {
+    // All paths that could execute a granted run already own this guard.
+    // The approval guard was released before trying it. Other parked
+    // writers defer when they see this grant in the journal.
+    let Some(_driver) = crate::acquire_run_driver_guard(run_root)? else {
+        return Ok(None);
+    };
+    let Some(mut state) = read_checkpoint(run_root)? else {
+        return Ok(None);
+    };
+    if !ordinary_run(&state)
+        || state.status != RunStatus::AwaitingApproval
+        || !cancellation_requested(run_root)?
+    {
+        return Ok(None);
     }
+    let events = read_events(run_root)?;
+    if !grant_without_checkpoint(checkpoint_tail(&state, &events)?) {
+        return Ok(None);
+    }
+    let blueprint = read_blueprint_snapshot(run_root)?.ok_or_else(|| {
+        EngineError::InvalidState(
+            "approval recovery requires the saved automation blueprint".into(),
+        )
+    })?;
+    let graph = Graph::new(&blueprint);
+    fold_event_log(&graph, &mut state, &events)?;
+    ensure_blueprint_matches(&blueprint, &state)?;
+    if state.status == RunStatus::Running {
+        emit(
+            run_root,
+            &graph,
+            &mut state,
+            EventKind::RunFailed {
+                error: CANCELLED_BY_OPERATOR.into(),
+            },
+        )?;
+    } else {
+        // A previous cancellation appended its failure before the checkpoint.
+        write_checkpoint(run_root, &state)?;
+    }
+    clear_cancellation_request(run_root)?;
+    Ok(Some(state))
 }
 
 fn acquire_approval_decision_guard(
@@ -664,6 +848,9 @@ async fn drive(
     mut interrupted: BTreeSet<String>,
 ) -> crate::engine::Result<()> {
     s.normalize_legacy();
+    if ordinary_run(s) && finish_cancel_at_boundary(g, s, run_root)? {
+        return Ok(());
+    }
     if s.status == RunStatus::Running {
         let fresh = !g
             .blueprint()
@@ -726,26 +913,8 @@ async fn drive(
         }
     }
     loop {
-        if cancellation_requested(run_root)? {
-            match s.status {
-                RunStatus::Running => {
-                    emit(
-                        run_root,
-                        g,
-                        s,
-                        EventKind::RunFailed {
-                            error: "automation cancelled by operator".into(),
-                        },
-                    )?;
-                    clear_cancellation_request(run_root)?;
-                    return Ok(());
-                }
-                RunStatus::Completed | RunStatus::Failed => {
-                    clear_cancellation_request(run_root)?;
-                    return Ok(());
-                }
-                RunStatus::AwaitingApproval => return Ok(()),
-            }
+        if finish_cancel_at_boundary(g, s, run_root)? {
+            return Ok(());
         }
         match core::advance_loops(g, s) {
             Ok(events) => {
@@ -805,23 +974,8 @@ async fn drive(
         for node_id in runnable {
             let interrupted_visit = interrupted.remove(&node_id);
             dispatch(g, s, run_root, exec, &node_id, interrupted_visit).await?;
-            if s.status == RunStatus::AwaitingApproval {
-                return Ok(());
-            }
-            if cancellation_requested(run_root)? {
-                if s.status == RunStatus::Running {
-                    emit(
-                        run_root,
-                        g,
-                        s,
-                        EventKind::RunFailed {
-                            error: "automation cancelled by operator".into(),
-                        },
-                    )?;
-                }
-                if matches!(s.status, RunStatus::Completed | RunStatus::Failed) {
-                    clear_cancellation_request(run_root)?;
-                }
+            if s.status == RunStatus::AwaitingApproval || finish_cancel_at_boundary(g, s, run_root)?
+            {
                 return Ok(());
             }
             if s.status == RunStatus::Failed {
@@ -829,6 +983,36 @@ async fn drive(
             }
         }
     }
+}
+
+fn finish_cancel_at_boundary(
+    g: &Graph<'_>,
+    state: &mut RunState,
+    run_root: &Path,
+) -> crate::engine::Result<bool> {
+    if !cancellation_requested(run_root)? {
+        return Ok(false);
+    }
+    match state.status {
+        RunStatus::Running => {
+            emit(
+                run_root,
+                g,
+                state,
+                EventKind::RunFailed {
+                    error: CANCELLED_BY_OPERATOR.into(),
+                },
+            )?;
+            clear_cancellation_request(run_root)?;
+        }
+        RunStatus::AwaitingApproval => {
+            if let Some(settled) = Engine::settle_cancel_request(run_root)? {
+                *state = settled;
+            }
+        }
+        RunStatus::Completed | RunStatus::Failed => clear_cancellation_request(run_root)?,
+    }
+    Ok(true)
 }
 
 fn cancellation_requested(run_root: &Path) -> crate::engine::Result<bool> {
@@ -908,6 +1092,19 @@ async fn dispatch(
                 node: node.id.clone(),
             },
         )?;
+        // The parked checkpoint is the handoff. Inspect the marker only
+        // after that write, and never save this parked snapshot again.
+        if ordinary_run(s) {
+            let settled = match Engine::settle_cancel_request(run_root)? {
+                Some(state) => Some(state),
+                None => read_checkpoint(run_root)?,
+            };
+            if let Some(terminal) = settled
+                .filter(|state| matches!(state.status, RunStatus::Completed | RunStatus::Failed))
+            {
+                *s = terminal;
+            }
+        }
         return Ok(());
     }
     if node.r#type == "loop" {
@@ -2653,6 +2850,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn marker_between_running_check_and_approval_checkpoint_is_consumed_by_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blueprint = approval_blueprint();
+        let graph = Graph::new(&blueprint);
+        let exec = MockExecutor::new();
+        let _driver = crate::acquire_run_driver_guard(root).unwrap().unwrap();
+        let mut run =
+            Engine::initialize_with_id(&blueprint, "run-park", serde_json::json!({}), root)
+                .unwrap();
+        dispatch(&graph, &mut run, root, &exec, "trigger", false)
+            .await
+            .unwrap();
+        assert_eq!(step(&graph, &run), vec!["gate".to_string()]);
+        assert!(!finish_cancel_at_boundary(&graph, &mut run, root).unwrap());
+
+        // The driver has passed its Running check and is about to dispatch a
+        // gate. The command sees Running and can only leave its marker.
+        std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+        assert!(Engine::settle_cancel_request(root).unwrap().is_none());
+        assert_eq!(
+            read_checkpoint(root).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+        dispatch(&graph, &mut run, root, &exec, "gate", false)
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(read_checkpoint(root).unwrap().unwrap(), run);
+        assert!(!root.join("cancel.marker").exists());
+        let events = read_events(root).unwrap();
+        assert!(matches!(
+            &events[events.len() - 2].kind,
+            EventKind::AwaitingApproval { .. }
+        ));
+        assert!(matches!(
+            &events.last().unwrap().kind,
+            EventKind::RunFailed { error } if error == CANCELLED_BY_OPERATOR
+        ));
+        assert!(Engine::record_approval_granted(&blueprint, root, "gate", "actor", None).is_err());
+        assert_eq!(read_events(root).unwrap(), events);
+        assert!(exec.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_approval_reconciles_cancel_after_releasing_its_short_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blueprint = approval_blueprint();
+        Engine::start_with_id(
+            &blueprint,
+            "run-park",
+            serde_json::json!({}),
+            root,
+            &MockExecutor::new(),
+        )
+        .await
+        .unwrap();
+        let result = with_approval_decision(root, || -> crate::engine::Result<()> {
+            std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+            assert!(Engine::settle_cancel_request(root).unwrap().is_none());
+            assert_eq!(
+                read_checkpoint(root).unwrap().unwrap().status,
+                RunStatus::AwaitingApproval
+            );
+            Err(EngineError::NotAwaitingApproval("wrong-node".into()))
+        });
+        assert!(matches!(result, Err(EngineError::NotAwaitingApproval(_))));
+        assert_eq!(
+            read_checkpoint(root).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+        assert!(!root.join("cancel.marker").exists());
+    }
+
+    #[tokio::test]
+    async fn pending_cancel_refuses_a_grant_before_it_can_enter_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blueprint = approval_blueprint();
+        let exec = MockExecutor::new();
+        Engine::start_with_id(&blueprint, "run-park", serde_json::json!({}), root, &exec)
+            .await
+            .unwrap();
+        std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+
+        let result = Engine::grant_approval(&blueprint, root, "gate", "actor", None, &exec).await;
+        assert!(matches!(result, Err(EngineError::NotAwaitingApproval(_))));
+        let events = read_events(root).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ApprovalGranted { .. })));
+        assert_eq!(
+            read_checkpoint(root).unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+        assert!(!root.join("cancel.marker").exists());
+        assert!(exec.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_after_uncheckpointed_grant_requires_a_vacant_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blueprint = approval_blueprint();
+        let exec = MockExecutor::new();
+        let parked =
+            Engine::start_with_id(&blueprint, "run-park", serde_json::json!({}), root, &exec)
+                .await
+                .unwrap();
+        let driver = crate::acquire_run_driver_guard(root).unwrap().unwrap();
+        Engine::record_approval_granted(&blueprint, root, "gate", "actor", None).unwrap();
+        let grant_journal = read_events(root).unwrap();
+        // Fault cut after the actual grant append, before checkpoint commit.
+        write_checkpoint(root, &parked).unwrap();
+        std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+        assert!(Engine::settle_cancel_request(root).unwrap().is_none());
+        assert_eq!(read_checkpoint(root).unwrap().unwrap(), parked);
+        assert_eq!(read_events(root).unwrap(), grant_journal);
+        drop(driver);
+
+        let cancelled = Engine::settle_cancel_request(root).unwrap().unwrap();
+        assert_eq!(cancelled.status, RunStatus::Failed);
+        assert_eq!(cancelled.failure.as_deref(), Some(CANCELLED_BY_OPERATOR));
+        assert_eq!(cancelled.node_status("gate"), Some(NodeStatus::Completed));
+        assert_eq!(read_checkpoint(root).unwrap().unwrap(), cancelled);
+        let journal = read_events(root).unwrap();
+        assert_eq!(journal.len(), grant_journal.len() + 1);
+        assert_eq!(&journal[..grant_journal.len()], grant_journal.as_slice());
+
+        // A retry after the cancellation append must not duplicate the failure.
+        write_checkpoint(root, &parked).unwrap();
+        std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+        assert_eq!(
+            Engine::settle_cancel_request(root).unwrap(),
+            Some(cancelled)
+        );
+        assert_eq!(read_events(root).unwrap(), journal);
+        assert!(!root.join("cancel.marker").exists());
+        assert!(exec.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parked_cancel_preserves_terminal_journal_ahead_of_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let blueprint = approval_blueprint();
+        let parked = Engine::start_with_id(
+            &blueprint,
+            "run-park",
+            serde_json::json!({}),
+            root,
+            &MockExecutor::new(),
+        )
+        .await
+        .unwrap();
+        let rejected = Engine::reject_approval(&blueprint, root, "gate", "actor", None)
+            .await
+            .unwrap();
+        let journal = read_events(root).unwrap();
+        // Fault cut after the rejection append but before its checkpoint.
+        write_checkpoint(root, &parked).unwrap();
+        std::fs::write(root.join("cancel.marker"), "cancelled").unwrap();
+
+        assert_eq!(
+            Engine::settle_cancel_request(root).unwrap(),
+            Some(rejected.clone())
+        );
+        assert_eq!(read_checkpoint(root).unwrap(), Some(rejected));
+        assert_eq!(read_events(root).unwrap(), journal);
+        assert!(!root.join("cancel.marker").exists());
+    }
+
+    #[tokio::test]
     async fn cancel_approval_parked_run_persists_terminal_failure_and_cleans_marker() {
         let dir = tempfile::tempdir().unwrap();
         let blueprint = approval_blueprint();
@@ -2786,7 +3158,8 @@ mod tests {
         assert_eq!(parked.status, RunStatus::AwaitingApproval);
         std::fs::remove_file(dir.path().join("blueprint.json")).unwrap();
 
-        let cancelled = Engine::cancel_awaiting(dir.path()).unwrap();
+        std::fs::write(dir.path().join("cancel.marker"), "cancelled").unwrap();
+        let cancelled = Engine::settle_cancel_request(dir.path()).unwrap().unwrap();
 
         assert_eq!(cancelled.status, RunStatus::Failed);
         assert_eq!(
