@@ -147,7 +147,8 @@ fn prepare_fire(
             Some(runs::acquire_run_driver(run_root).map_err(std::io::Error::other)?)
         };
         if failed.try_exists()? {
-            *retry = None;
+            // Keep a waiting launch's lock until its run has been replaced.
+            let _settled = retry.take();
             publish_staged_failure(request, run_root, &failed)?;
             return Ok(());
         }
@@ -217,18 +218,18 @@ fn prepare_fire(
                 &request.schedule_id,
                 resolved.input.clone(),
             )?;
-            Ok(PreparedLaunch {
-                request: request.clone(),
-                resolved,
-                state,
-                driver,
-            })
+            Ok((resolved, state))
         });
 
         match result {
-            Ok(launch) => {
+            Ok((resolved, state)) => {
                 publish_prepared_schedule_run(&staged, run_root)?;
-                *retry = Some(launch);
+                *retry = Some(PreparedLaunch {
+                    request: request.clone(),
+                    resolved,
+                    state,
+                    driver,
+                });
             }
             Err(message) => {
                 let failed = stage_schedule_launch_failure(request, run_root, &message)?;
