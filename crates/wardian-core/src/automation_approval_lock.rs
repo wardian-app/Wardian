@@ -12,20 +12,30 @@ use std::{
 /// alone do not prevent another task in the same process from taking the lock.
 static LOCKED_RUNS: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
-/// Held while a parked automation run transitions through an approval decision.
+/// One exclusive lock file that belongs to a run.
 ///
 /// The file lock coordinates separate Wardian processes, while `LOCKED_RUNS`
 /// closes the same-process advisory-lock gap.
-pub(crate) struct ApprovalDecisionGuard {
-    run_root: PathBuf,
+struct RunLock {
+    path: PathBuf,
     file: File,
 }
 
-impl Drop for ApprovalDecisionGuard {
+impl Drop for RunLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.file);
-        release_run(&self.run_root);
+        release(&self.path);
     }
+}
+
+/// Held while a parked automation run transitions through an approval decision.
+pub(crate) struct ApprovalDecisionGuard {
+    _lock: RunLock,
+}
+
+/// Held while one task may execute the nodes of a saved run.
+pub struct RunDriverGuard {
+    _lock: RunLock,
 }
 
 #[derive(Debug)]
@@ -42,55 +52,97 @@ pub(crate) fn acquire_approval_decision_guard(
     run_root: &Path,
 ) -> Result<ApprovalDecisionGuard, ApprovalDecisionLockError> {
     std::fs::create_dir_all(run_root).map_err(ApprovalDecisionLockError::Io)?;
-    let run_root = run_root
+    let run = run_root
         .canonicalize()
         .map_err(ApprovalDecisionLockError::Io)?;
-    reserve_run(&run_root)?;
+    lock(run.join(".approval-decision.lock")).map(|_lock| ApprovalDecisionGuard { _lock })
+}
 
-    let file = match open_lock_file(&run_root) {
+/// Become the only driver of a run, or return `None` while another caller is.
+/// Read the run's state after this, because the previous holder may have moved
+/// it on.
+///
+/// The run may not be saved yet, but the directory it goes into must exist.
+pub fn acquire_run_driver_guard(run_root: &Path) -> io::Result<Option<RunDriverGuard>> {
+    match lock(driver_lock_path(run_root)?) {
+        Ok(_lock) => Ok(Some(RunDriverGuard { _lock })),
+        Err(ApprovalDecisionLockError::Contended) => Ok(None),
+        Err(ApprovalDecisionLockError::Io(error)) => Err(error),
+    }
+}
+
+/// The lock file sits beside the run, not in it. A scheduled run is prepared
+/// elsewhere and moved into place, so its lock must exist before its directory
+/// does, and Windows cannot move a directory that contains an open file.
+fn driver_lock_path(run_root: &Path) -> io::Result<PathBuf> {
+    let no_name = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an automation run directory",
+        )
+    };
+    let run = match run_root.canonicalize() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => run_root
+            .parent()
+            .ok_or_else(no_name)?
+            .canonicalize()?
+            .join(run_root.file_name().ok_or_else(no_name)?),
+        run => run?,
+    };
+    let mut name = run.file_name().ok_or_else(no_name)?.to_os_string();
+    name.push(".lock");
+    let directory = run.with_file_name(".run-drivers");
+    match std::fs::create_dir(&directory) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(directory.join(name)),
+    }
+}
+
+fn lock(path: PathBuf) -> Result<RunLock, ApprovalDecisionLockError> {
+    reserve(&path)?;
+
+    let file = match open_lock_file(&path) {
         Ok(file) => file,
         Err(error) => {
-            release_run(&run_root);
+            release(&path);
             return Err(ApprovalDecisionLockError::Io(error));
         }
     };
     if let Err(error) = FileExt::try_lock_exclusive(&file) {
-        release_run(&run_root);
+        release(&path);
         if lock_is_contended(&error) {
             return Err(ApprovalDecisionLockError::Contended);
         }
         return Err(ApprovalDecisionLockError::Io(error));
     }
 
-    Ok(ApprovalDecisionGuard { run_root, file })
+    Ok(RunLock { path, file })
 }
 
-fn reserve_run(run_root: &Path) -> Result<(), ApprovalDecisionLockError> {
+fn reserve(path: &Path) -> Result<(), ApprovalDecisionLockError> {
     let mut locked_runs = LOCKED_RUNS.lock().map_err(|_| {
-        ApprovalDecisionLockError::Io(io::Error::other(
-            "automation approval lock state is poisoned",
-        ))
+        ApprovalDecisionLockError::Io(io::Error::other("automation run lock state is poisoned"))
     })?;
-    if !locked_runs.insert(run_root.to_path_buf()) {
+    if !locked_runs.insert(path.to_path_buf()) {
         return Err(ApprovalDecisionLockError::Contended);
     }
     Ok(())
 }
 
-fn release_run(run_root: &Path) {
+fn release(path: &Path) {
     let Ok(mut locked_runs) = LOCKED_RUNS.lock() else {
         return;
     };
-    locked_runs.remove(run_root);
+    locked_runs.remove(path);
 }
 
-fn open_lock_file(run_root: &Path) -> io::Result<File> {
+fn open_lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(run_root.join(".approval-decision.lock"))
+        .open(path)
 }
 
 fn lock_is_contended(error: &io::Error) -> bool {
@@ -123,6 +175,29 @@ mod tests {
 
         drop(first);
         acquire_approval_decision_guard(dir.path()).expect("lock after release");
+    }
+
+    #[test]
+    fn a_run_has_one_driver_from_before_it_is_published() {
+        let dir = tempfile::tempdir().expect("temp blueprint directory");
+        let run = dir.path().join("run-1");
+        let driver = acquire_run_driver_guard(&run).unwrap().unwrap();
+        assert!(!run.exists());
+
+        // Publishing moves a directory into place while the lock is open.
+        let staged = dir.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::rename(&staged, &run).unwrap();
+        assert!(acquire_run_driver_guard(&run).unwrap().is_none());
+
+        // Another run, and an approval decision for this one, are independent.
+        let _other = acquire_run_driver_guard(&dir.path().join("run-2"))
+            .unwrap()
+            .unwrap();
+        let _decision = acquire_approval_decision_guard(&run).expect("approval lock");
+
+        drop(driver);
+        assert!(acquire_run_driver_guard(&run).unwrap().is_some());
     }
 
     #[test]

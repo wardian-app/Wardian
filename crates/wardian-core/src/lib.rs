@@ -9,6 +9,7 @@ mod atomic_file;
 pub mod automation;
 mod automation_approval_lock;
 pub mod automation_execution_lock;
+pub use automation_approval_lock::{acquire_run_driver_guard, RunDriverGuard};
 pub mod automation_migration;
 pub mod browser;
 pub mod causality;

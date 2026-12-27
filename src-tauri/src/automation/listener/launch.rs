@@ -444,6 +444,7 @@ async fn launch(
         resolved,
         run_state,
         execution,
+        mut driver,
     } = match prepare_attempt(listener, fire, &mut claim) {
         Ok(prepared) => prepared,
         Err((message, failed_root)) => {
@@ -467,6 +468,7 @@ async fn launch(
     let mut dispatched = false;
     let outcome = handoff_attempt(&mut claim, run_id, || {
         dispatched = true;
+        let driver = driver.take();
         tauri::async_runtime::spawn(async move {
             let _execution = execution;
             let agent_catalog = {
@@ -492,6 +494,7 @@ async fn launch(
                 agent_catalog,
             )
             .await;
+            drop(driver);
             match result {
                 Ok(()) => mark_from_checkpoint(&listener_id, &run_root),
                 Err(error) => {
@@ -508,6 +511,7 @@ async fn launch(
         });
     });
     if !dispatched {
+        // `driver` was not taken, so nothing else can write to this run yet.
         let message = match &outcome {
             FireOutcome::Failed(error) | FireOutcome::SubmissionUnknown(error) => error.as_str(),
             _ => "listener handoff was not recorded",
@@ -557,12 +561,83 @@ fn handoff_attempt_with(
     FireOutcome::Started(run_id)
 }
 
+/// The delivery behind a run that is about to be resumed. While this is held,
+/// the same delivery cannot start another attempt.
+pub struct ResumeClaim {
+    claim: EventClaim,
+    run_id: String,
+}
+
+/// Claim the delivery that produced a run, or return `None` for a run that no
+/// delivery can repeat.
+pub fn claim_resume(
+    blueprint_id: &str,
+    run_id: &str,
+    invocation: Option<&runs::AutomationRunInvocation>,
+) -> Result<Option<ResumeClaim>, String> {
+    let Some(event) = invocation.and_then(|invocation| invocation.listener_event.as_deref()) else {
+        // Only listener runs have this prefix, so the run id still tells where
+        // a run came from when its invocation is missing or incomplete.
+        const PREFIX: &str = "listener-";
+        let digest = run_id
+            .get(..PREFIX.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+            .map(|prefix| &run_id[prefix.len()..]);
+        // Before receipts, the event key was the run id. Such a run already
+        // stops its delivery from starting another one.
+        let legacy = digest.is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        let from_listener = digest.is_some()
+            || invocation.is_some_and(|invocation| invocation.listener_id.is_some());
+        return if from_listener && !legacy {
+            Err("could not verify this run's delivery: the run does not name it".to_string())
+        } else {
+            Ok(None)
+        };
+    };
+    let runs_dir = wardian_core::paths::automation_runs_dir().ok_or("no wardian home")?;
+    EventClaim::claim_for_run(&runs_dir, event, blueprint_id, run_id)
+        .map(|claim| {
+            Some(ResumeClaim {
+                claim,
+                run_id: run_id.to_string(),
+            })
+        })
+        .map_err(|refusal| refusal.to_string())
+}
+
+impl ResumeClaim {
+    /// Start the resumed run. One that was never started is first recorded the
+    /// way a new delivery is. Any other receipt already refuses a repeat, and
+    /// keeps saying what was known about the original start.
+    pub fn start(mut self, dispatch: impl FnOnce(HeadlessExecutionGuard)) -> Result<(), String> {
+        let execution = acquire_headless_execution_guard()?;
+        let never_started = self
+            .claim
+            .receipt()
+            .is_some_and(|receipt| receipt.phase == DeliveryPhase::Preparing);
+        if !never_started {
+            dispatch(execution);
+            return Ok(());
+        }
+        match handoff_attempt(&mut self.claim, self.run_id, || dispatch(execution)) {
+            FireOutcome::Started(_) => Ok(()),
+            FireOutcome::Failed(error) | FireOutcome::SubmissionUnknown(error) => Err(error),
+            outcome => Err(format!("the resumed run was not started: {outcome:?}")),
+        }
+    }
+}
+
 struct PreparedAttempt {
     resolved: ResolvedFire,
     run_state: RunState,
     /// The driver takes this lock again. Holding it from before the handoff
     /// means a worktree deletion cannot refuse a delivery already accepted.
     execution: HeadlessExecutionGuard,
+    /// Held until the driver returns, so a resume cannot run beside it. The
+    /// handoff takes it, and an attempt that is not handed off keeps it.
+    driver: Option<wardian_core::RunDriverGuard>,
 }
 
 /// Prepare one run while the event claim is held. A failed attempt keeps its
@@ -581,14 +656,23 @@ fn prepare_attempt_with(
     claim: &mut EventClaim,
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<PreparedAttempt, (String, Option<PathBuf>)> {
+    let event = listener_run_id(&listener.id, &fire.event_identity);
     let run_id = format!("listener-{}", wardian_core::engine::driver::new_run_id());
     claim
         .prepare(listener.blueprint_id.clone(), run_id.clone())
         .map_err(|error| (error.to_string(), None))?;
 
+    // Declared here so that a failed attempt stays owned until it is recorded.
+    let mut driver = None;
     let result = resolve(listener, fire, &run_id).and_then(|resolved| {
         let execution = acquire_headless_execution_guard()?;
         let staged = staging_run_root(&resolved.run_root)?;
+        // Own the run before anything else can see it.
+        driver = Some(
+            wardian_core::acquire_run_driver_guard(&resolved.run_root)
+                .map_err(|error| error.to_string())?
+                .ok_or("the prepared listener run is already being executed")?,
+        );
         let run_state = runs::prepare_new_listener_run(
             runs::ListenerRunSetup {
                 blueprint: &resolved.blueprint,
@@ -599,6 +683,7 @@ fn prepare_attempt_with(
                 bindings: &resolved.bindings,
                 assignments: &resolved.assignments,
                 listener_id: &listener.id,
+                listener_event: &event,
             },
             resolved.input.clone(),
         )?;
@@ -607,10 +692,11 @@ fn prepare_attempt_with(
             resolved,
             run_state,
             execution,
+            driver: driver.take(),
         })
     });
     result.map_err(|message| {
-        let run_root = match record_launch_failure(listener, &run_id, &message) {
+        let run_root = match record_launch_failure(listener, &event, &run_id, &message) {
             Ok(run_root) => Some(run_root),
             Err(error) => {
                 crate::utils::logging::log_debug(&format!(
@@ -623,7 +709,7 @@ fn prepare_attempt_with(
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ResolvedFire {
     blueprint: wardian_core::automation::Blueprint,
     run_id: String,
@@ -694,6 +780,7 @@ fn staging_run_root(run_root: &Path) -> Result<PathBuf, String> {
 /// is the hardest listener failure to diagnose.
 fn record_launch_failure(
     listener: &AutomationListener,
+    event: &str,
     run_id: &str,
     message: &str,
 ) -> Result<PathBuf, String> {
@@ -727,7 +814,7 @@ fn record_launch_failure(
         &workspace,
         &listener.bindings,
         &assignments,
-        runs::InvokerAttribution::listener(&listener.id),
+        runs::InvokerAttribution::listener(&listener.id, event),
         None,
     )?;
     let event = Event::new(
@@ -960,9 +1047,11 @@ edges:
         let subject = listener("l1");
         let fire = sample_fire();
 
+        let event = listener_run_id(&subject.id, &fire.event_identity);
         let run_root = record_launch_failure(
             &subject,
-            &listener_run_id(&subject.id, &fire.event_identity),
+            &event,
+            "listener-failed-attempt",
             "blueprint went missing",
         )
         .expect("artifact");
@@ -977,6 +1066,7 @@ edges:
             .expect("invocation readable")
             .expect("invocation written");
         assert_eq!(invocation.listener_id.as_deref(), Some("l1"));
+        assert_eq!(invocation.listener_event, Some(event));
         assert_eq!(
             invocation.schedule_id, None,
             "a listener run must not claim schedule attribution"
@@ -1046,7 +1136,8 @@ edges:
         let subject = listener("l1");
         let event = listener_run_id(&subject.id, "old-delivery");
         let root = wardian_core::paths::automation_runs_dir().unwrap();
-        let failed_root = record_launch_failure(&subject, &event, "missing blueprint").unwrap();
+        let failed_root =
+            record_launch_failure(&subject, &event, &event, "missing blueprint").unwrap();
         assert!(preflight(&root, &event).is_ok());
 
         let other = listener_run_id(&subject.id, "older-ambiguous");
@@ -1169,6 +1260,9 @@ edges:
                 assert_eq!(input.provider, "mock");
                 assert_eq!(input.listener_id.as_deref(), Some("l1"));
                 assert!(!final_root.exists());
+                assert!(wardian_core::acquire_run_driver_guard(final_root)
+                    .unwrap()
+                    .is_none());
                 Err(std::io::Error::other("synthetic run publication failure"))
             })
             .err()
@@ -1237,6 +1331,132 @@ edges:
         ));
         assert_eq!(handoffs, 1);
         assert!(prepared.run_root.join("state.json").is_file());
+    }
+
+    /// Leave a published run whose driver never started, as a crash does.
+    fn interrupted_attempt(subject: &AutomationListener, fire: &ListenerFire) -> ResolvedFire {
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let event = listener_run_id(&subject.id, &fire.event_identity);
+        let mut claim = preflight(&root, &event).unwrap();
+        prepare_attempt(subject, fire, &mut claim).unwrap().resolved
+    }
+
+    fn resume_claim(run: &ResolvedFire) -> Result<Option<ResumeClaim>, String> {
+        let invocation = runs::read_run_invocation(&run.run_root).unwrap();
+        claim_resume(&run.blueprint.id, &run.run_id, invocation.as_ref())
+    }
+
+    #[test]
+    fn an_interrupted_run_is_either_resumed_or_sent_again() {
+        let home = TestHome::new();
+        home.seed_blueprint("listener-audit", BLUEPRINT);
+        let subject = listener("l1");
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let fire = |identity: &str| ListenerFire {
+            event_identity: identity.into(),
+            ..sample_fire()
+        };
+        let mut starts = Vec::new();
+
+        // Resumed first. A delivery arriving meanwhile waits for the decision.
+        let resumed = interrupted_attempt(&subject, &fire("resumed"));
+        let event = listener_run_id("l1", "resumed");
+        let claim = resume_claim(&resumed).unwrap().unwrap();
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::InProgress)
+        ));
+        claim.start(|_| starts.push("resumed")).unwrap();
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::AlreadyClaimed)
+        ));
+
+        // Sent again first. The earlier attempt stays readable but cannot run,
+        // and the attempt that replaced it can still be resumed.
+        let earlier = interrupted_attempt(&subject, &fire("sent-again"));
+        let event = listener_run_id("l1", "sent-again");
+        let mut claim = preflight(&root, &event).unwrap();
+        let later = prepare_attempt(&subject, &fire("sent-again"), &mut claim).unwrap();
+        assert!(resume_claim(&earlier)
+            .err()
+            .unwrap()
+            .contains("another request"));
+        handoff_attempt(&mut claim, later.resolved.run_id.clone(), || {
+            starts.push("sent again")
+        });
+        drop(claim);
+        assert!(resume_claim(&earlier)
+            .err()
+            .unwrap()
+            .contains(&later.resolved.run_id));
+        assert!(read_checkpoint(&earlier.run_root).unwrap().is_some());
+        let accepted = resume_claim(&later.resolved).unwrap().unwrap();
+        accepted
+            .start(|_| starts.push("accepted run resumed"))
+            .unwrap();
+
+        // A claim that starts nothing, as for a run that startup closed, leaves
+        // the delivery free to be sent again.
+        let closed = interrupted_attempt(&subject, &fire("closed"));
+        drop(resume_claim(&closed).unwrap().unwrap());
+        assert!(preflight(&root, &listener_run_id("l1", "closed")).is_ok());
+
+        assert_eq!(starts, ["resumed", "sent again", "accepted run resumed"]);
+    }
+
+    #[test]
+    fn resuming_an_uncertain_run_keeps_its_receipt_uncertain() {
+        let home = TestHome::new();
+        home.seed_blueprint("listener-audit", BLUEPRINT);
+        let subject = listener("l1");
+        let root = wardian_core::paths::automation_runs_dir().unwrap();
+        let event = listener_run_id("l1", &sample_fire().event_identity);
+        let mut claim = preflight(&root, &event).unwrap();
+        let prepared = prepare_attempt(&subject, &sample_fire(), &mut claim).unwrap();
+        claim.record_dispatching().unwrap();
+        drop(claim);
+
+        // The original driver still owns the run until it stops.
+        let run_root = &prepared.resolved.run_root;
+        assert!(wardian_core::acquire_run_driver_guard(run_root)
+            .unwrap()
+            .is_none());
+        let resolved = prepared.resolved.clone();
+        drop(prepared);
+        assert!(wardian_core::acquire_run_driver_guard(&resolved.run_root)
+            .unwrap()
+            .is_some());
+
+        let mut starts = 0;
+        let claim = resume_claim(&resolved).unwrap().unwrap();
+        claim.start(|_| starts += 1).unwrap();
+        assert_eq!(starts, 1);
+        assert!(matches!(
+            preflight(&root, &event),
+            Err(FireOutcome::SubmissionUnknown(_))
+        ));
+
+        // A run that cannot be matched to its delivery is not guessed at,
+        // while one from before receipts resumes as it always did.
+        let mut invocation = runs::read_run_invocation(&resolved.run_root)
+            .unwrap()
+            .unwrap();
+        invocation.listener_event = None;
+        assert!(claim_resume("listener-audit", &resolved.run_id, Some(&invocation)).is_err());
+        assert!(claim_resume("listener-audit", &event, Some(&invocation))
+            .unwrap()
+            .is_none());
+        // Losing the invocation does not turn a listener run into an ordinary one.
+        invocation.listener_id = None;
+        for invocation in [Some(&invocation), None] {
+            assert!(claim_resume("listener-audit", &resolved.run_id, invocation).is_err());
+            for ordinary in [event.as_str(), "1798320018043-bc511bb2"] {
+                assert!(claim_resume("listener-audit", ordinary, invocation)
+                    .unwrap()
+                    .is_none());
+            }
+        }
     }
 
     #[test]

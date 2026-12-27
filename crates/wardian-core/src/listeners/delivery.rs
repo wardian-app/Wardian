@@ -34,7 +34,59 @@ pub struct EventClaim {
     receipt: Option<DeliveryReceipt>,
 }
 
+/// Why a saved listener run must not be resumed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    /// Another request holds this event.
+    InProgress,
+    /// The delivery was sent again, and this later attempt took its place.
+    Replaced(String),
+    /// Nothing proves that this run is the delivery's only attempt.
+    Unverified(String),
+}
+
+impl std::fmt::Display for ResumeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InProgress => {
+                f.write_str("this delivery is being handled by another request; try again shortly")
+            }
+            Self::Replaced(run_id) => write!(
+                f,
+                "this delivery was sent again as run {run_id}, so this earlier run cannot be resumed"
+            ),
+            Self::Unverified(reason) => {
+                write!(f, "could not verify this run's delivery: {reason}")
+            }
+        }
+    }
+}
+
 impl EventClaim {
+    /// Claim an event on behalf of a run that already exists. Success means the
+    /// receipt names that run, so no other attempt of the delivery has replaced
+    /// it, and none can while the claim is held.
+    pub fn claim_for_run(
+        runs: &Path,
+        event_id: &str,
+        blueprint_id: &str,
+        run_id: &str,
+    ) -> Result<Self, ResumeRefusal> {
+        let claim = Self::try_open(runs, event_id)
+            .map_err(|error| ResumeRefusal::Unverified(error.to_string()))?
+            .ok_or(ResumeRefusal::InProgress)?;
+        match claim.receipt() {
+            None => Err(ResumeRefusal::Unverified("its receipt is missing".into())),
+            Some(receipt) if receipt.run_id != run_id => {
+                Err(ResumeRefusal::Replaced(receipt.run_id.clone()))
+            }
+            Some(receipt) if receipt.blueprint_id != blueprint_id => Err(
+                ResumeRefusal::Unverified("its receipt names another automation".into()),
+            ),
+            Some(_) => Ok(claim),
+        }
+    }
+
     /// Claim one event, or return `None` while another request holds it.
     /// `InvalidData` means a receipt exists but cannot be read as one.
     pub fn try_open(runs: &Path, event_id: &str) -> io::Result<Option<Self>> {

@@ -1980,6 +1980,11 @@ fn remote_inbox_action_gateway_error(error: &str) -> RemoteGatewayError {
         RemoteGatewayError::service_unavailable(
             crate::remote::operations::REMOTE_AUTOMATION_INBOX_UNAVAILABLE,
         )
+    } else if error == crate::automation::runs::RUN_BUSY {
+        RemoteGatewayError {
+            detail: Some(error.to_string()),
+            ..RemoteGatewayError::conflict("automation_run_busy")
+        }
     } else {
         RemoteGatewayError::bad_request("inbox_action_failed")
     }
@@ -5567,6 +5572,25 @@ mod tests {
             crate::remote::operations::REMOTE_AUTOMATION_INBOX_UNAVAILABLE
         );
 
+        let busy = run_inbox_action_with_executor(
+            ctx.clone(),
+            action_headers(&session),
+            RemoteInboxActionRequest {
+                action: "resolve_approval".to_string(),
+                item_id: Some("parked-run".to_string()),
+                choice: Some("Approve".to_string()),
+            },
+            reject_inbox_action_run_busy,
+        )
+        .await
+        .expect_err("a busy run should refuse the decision");
+        assert_eq!(busy.status, StatusCode::CONFLICT);
+        assert_eq!(busy.code, "automation_run_busy");
+        assert_eq!(
+            busy.detail.as_deref(),
+            Some(crate::automation::runs::RUN_BUSY)
+        );
+
         state.set_remote_inbox_runtime_items(0, Vec::new());
         let generic = run_inbox_action_with_executor(
             ctx,
@@ -6795,6 +6819,14 @@ mod tests {
         Box::pin(async {
             Err(crate::remote::operations::REMOTE_AUTOMATION_INBOX_UNAVAILABLE.to_string())
         })
+    }
+
+    fn reject_inbox_action_run_busy<R: Runtime>(
+        _app: AppHandle<R>,
+        _request: RemoteInboxActionRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'static>>
+    {
+        Box::pin(async { Err(crate::automation::runs::RUN_BUSY.to_string()) })
     }
 
     fn reject_inbox_action_generically<R: Runtime>(
