@@ -157,9 +157,11 @@ Resume, startup recovery, and human approval use the same durable run records:
   processes are no longer owned by the new app process. It takes the driver lock
   first and leaves a run unchanged when another process holds that lock or the
   lock cannot be checked;
-- detached launch and resume workers persist a `RunFailed` event and failed
-  checkpoint if the global headless-execution guard cannot be acquired, so a
-  worker-start failure cannot leave a run falsely active;
+- Resume takes the global headless-execution guard before starting a worker or
+  recording a listener handoff. A guard refusal leaves the run and receipt
+  unchanged so the same run can be retried. The worker holds the guard through
+  execution and releases the run driver before the Inbox update. Detached launch
+  workers still persist startup failures when they cannot acquire the guard;
 - scheduler resolution or validation failures persist a one-event terminal
   launch-failure artifact; CLI replay recognizes it without loading a blueprint;
 - `automation_approve` grants or rejects an approval gate;

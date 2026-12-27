@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, State};
+use wardian_core::automation_execution_lock::HeadlessExecutionGuard;
 use wardian_core::control::AutomationRunResponse;
 use wardian_core::engine::store::{read_checkpoint, read_events};
 use wardian_core::engine::RunStatus;
@@ -1201,6 +1202,38 @@ fn parse_control_automation_blueprint(path: &str) -> Result<Blueprint, String> {
     wardian_core::automation::parse_file(&requested).map_err(|error| error.to_string())
 }
 
+// Admit one resume synchronously. The callback owns both guards before the
+// command can return success or a listener receipt can record a handoff.
+fn start_automation_resume(
+    blueprint: &Blueprint,
+    run_root: &Path,
+    run_id: &str,
+    invocation: Option<&runs::AutomationRunInvocation>,
+    acquire_headless: impl FnOnce() -> Result<HeadlessExecutionGuard, String>,
+    dispatch: impl FnOnce(
+        wardian_core::engine::RunState,
+        wardian_core::RunDriverGuard,
+        HeadlessExecutionGuard,
+    ),
+) -> Result<(), String> {
+    use crate::automation::listener::launch::claim_resume;
+    // A new delivery also claims its event before it takes the driver.
+    let delivery = claim_resume(&blueprint.id, run_id, invocation)?;
+    let driver = runs::acquire_run_driver(run_root)?;
+    let state = wardian_core::engine::Engine::replay(blueprint, run_root)
+        .map_err(|error| error.to_string())?;
+    // A parked or terminal run must not use up a delivery that can be resent.
+    let delivery = delivery.filter(|_| state.status == RunStatus::Running);
+    let execution = acquire_headless()?;
+    match delivery {
+        Some(delivery) => delivery.start(execution, |guard| dispatch(state, driver, guard)),
+        None => {
+            dispatch(state, driver, execution);
+            Ok(())
+        }
+    }
+}
+
 /// Resume an interrupted or parked automation run.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -1261,86 +1294,51 @@ pub async fn automation_resume(
         &provider,
     )
     .await;
-    // The delivery is claimed before the driver, in the order a new delivery
-    // takes them. The state is read last, because either may have moved it on.
-    let delivery = crate::automation::listener::launch::claim_resume(
-        &blueprint_id,
-        &run_id,
-        invocation.as_ref(),
-    )?;
-    let driver = runs::acquire_run_driver(&run_root)?;
-    let resumed_state = wardian_core::engine::Engine::replay(&blueprint, &run_root)
-        .map_err(|error| error.to_string())?;
-    // Only a running run executes anything. Resuming any other must not use up
-    // a delivery that can still be sent again.
-    let delivery = delivery.filter(|_| resumed_state.status == RunStatus::Running);
     let app_for_inbox = app.clone();
     let blueprint_for_inbox = blueprint.clone();
     let run_root_for_inbox = run_root.clone();
 
     // Each way out releases the run before announcing it, so that a decision
     // made in response is not refused as busy.
-    let resume = async move {
-        let _headless_execution =
-            match wardian_core::automation_execution_lock::acquire_headless_execution_guard() {
-                Ok(guard) => guard,
-                Err(error) => {
-                    let message = format!("automation resume could not start: {error}");
-                    match runs::mark_run_failed(&run_root, &message) {
-                        Ok(_) => crate::utils::logging::log_debug(&format!(
-                            "[automation] resume failed: {message}"
-                        )),
-                        Err(persist_error) => crate::utils::logging::log_debug(&format!(
-                            "[automation] resume failed: {message}; failed to persist terminal failure: {persist_error}"
-                        )),
-                    }
-                    drop(driver);
-                    runs::emit_automation_inbox_update(
-                        &app_for_inbox,
-                        &blueprint_for_inbox,
-                        &run_root_for_inbox,
-                    );
-                    return;
-                }
-            };
-        let exec = runs::live_executor_with_catalog_assignments_and_app(
-            app,
-            (&resumed_state, &run_root),
-            workspace,
-            provider,
-            bindings,
-            assignments,
-            agent_catalog,
-        );
-        let exec = match memory_principal {
-            Some(agent_id) => exec.with_memory_principal(agent_id),
-            None => exec,
-        };
-        if let Err(error) = wardian_core::engine::Engine::resume(&blueprint, &run_root, &exec)
-            .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-        {
-            crate::utils::logging::log_debug(&format!("[automation] resume failed: {error}"));
-        }
-        drop(driver);
-        runs::emit_automation_inbox_update(
-            &app_for_inbox,
-            &blueprint_for_inbox,
-            &run_root_for_inbox,
-        );
-    };
-    match delivery {
-        Some(delivery) => delivery.start(|execution| {
+    start_automation_resume(
+        &blueprint,
+        &run_root,
+        &run_id,
+        invocation.as_ref(),
+        wardian_core::automation_execution_lock::acquire_headless_execution_guard,
+        move |resumed_state, driver, execution| {
+            let blueprint = blueprint_for_inbox;
+            let run_root = run_root_for_inbox;
             tokio::spawn(async move {
-                let _execution = execution;
-                resume.await;
+                let _headless_execution = execution;
+                let exec = runs::live_executor_with_catalog_assignments_and_app(
+                    app,
+                    (&resumed_state, &run_root),
+                    workspace,
+                    provider,
+                    bindings,
+                    assignments,
+                    agent_catalog,
+                );
+                let exec = match memory_principal {
+                    Some(agent_id) => exec.with_memory_principal(agent_id),
+                    None => exec,
+                };
+                if let Err(error) =
+                    wardian_core::engine::Engine::resume(&blueprint, &run_root, &exec)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                {
+                    crate::utils::logging::log_debug(&format!(
+                        "[automation] resume failed: {error}"
+                    ));
+                }
+                drop(driver);
+                runs::emit_automation_inbox_update(&app_for_inbox, &blueprint, &run_root);
             });
-        })?,
-        None => {
-            tokio::spawn(resume);
-        }
-    }
+        },
+    )?;
 
     Ok(serde_json::json!({ "ok": true, "run_id": run_id }))
 }
@@ -2415,6 +2413,133 @@ mod tests {
         assert_eq!(result["status"], "running");
         assert_eq!(result["worker_cancellation_acknowledged"], false);
         assert!(run_root.join("cancel.marker").exists());
+    }
+
+    #[test]
+    fn resume_contention_preserves_saved_state_and_transfers_one_guard_on_retry() {
+        use wardian_core::automation_execution_lock::{
+            acquire_headless_execution_guard, try_acquire_worktree_mutation_guard,
+        };
+        use wardian_core::engine::Engine;
+        use wardian_core::listeners::delivery::{DeliveryPhase, EventClaim};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set(temp.path());
+        let blueprint = automation::parse_file(&seed_automation_blueprint(temp.path())).unwrap();
+        let runs_root = wardian_core::paths::automation_runs_dir().unwrap();
+
+        for run_id in ["ordinary", "listener-attempt", "listener-closed"] {
+            let listener = run_id.starts_with("listener-");
+            // Resuming a closed run executes nothing, so its delivery stays unused.
+            let closed = run_id == "listener-closed";
+            let event = format!("listener-{}", if closed { "b" } else { "a" }.repeat(64));
+            let receipt_path = runs_root
+                .with_file_name("listener-deliveries")
+                .join(format!("{event}.json"));
+            let run_root = runs_root.join(&blueprint.id).join(run_id);
+            Engine::initialize_with_id(&blueprint, run_id, serde_json::json!({}), &run_root)
+                .unwrap();
+            let attribution = if listener {
+                let mut claim = EventClaim::try_open(&runs_root, &event).unwrap().unwrap();
+                claim.prepare(blueprint.id.clone(), run_id.into()).unwrap();
+                runs::InvokerAttribution::listener("synthetic-listener", &event)
+            } else {
+                runs::InvokerAttribution::default()
+            };
+            runs::write_run_invocation_with_authority(
+                &run_root,
+                "mock",
+                temp.path(),
+                &HashMap::new(),
+                &HashMap::new(),
+                attribution,
+                None,
+            )
+            .unwrap();
+            if closed {
+                runs::mark_run_failed(&run_root, "closed by startup").unwrap();
+            }
+            let invocation = runs::read_run_invocation(&run_root).unwrap().unwrap();
+            let saved = || {
+                ["events.jsonl", "state.json", "invocation.json"]
+                    .map(|name| std::fs::read(run_root.join(name)).unwrap())
+            };
+            let original = saved();
+            let receipt = || listener.then(|| std::fs::read(&receipt_path).unwrap());
+            let preparing = receipt();
+            let refuse_dispatch = |_, _, _| panic!("a refused Resume must not reach the worker");
+
+            if listener {
+                let owner = runs::acquire_run_driver(&run_root).unwrap();
+                assert_eq!(
+                    start_automation_resume(
+                        &blueprint,
+                        &run_root,
+                        run_id,
+                        Some(&invocation),
+                        || panic!("a busy driver must refuse before headless admission"),
+                        refuse_dispatch,
+                    )
+                    .err()
+                    .as_deref(),
+                    Some(runs::RUN_BUSY)
+                );
+                assert_eq!(saved(), original);
+                assert_eq!(receipt(), preparing);
+                drop(owner);
+            }
+
+            let deletion = try_acquire_worktree_mutation_guard().unwrap().unwrap();
+            let error = start_automation_resume(
+                &blueprint,
+                &run_root,
+                run_id,
+                Some(&invocation),
+                acquire_headless_execution_guard,
+                refuse_dispatch,
+            )
+            .unwrap_err();
+            assert!(error.contains("managed worktree deletion"), "{error}");
+            assert_eq!(saved(), original);
+            assert_eq!(receipt(), preparing);
+            drop(deletion);
+
+            let mut acquisitions = 0;
+            let mut worker = None;
+            start_automation_resume(
+                &blueprint,
+                &run_root,
+                run_id,
+                Some(&invocation),
+                || {
+                    acquisitions += 1;
+                    acquire_headless_execution_guard()
+                },
+                |state, driver, execution| {
+                    assert_eq!(state.run_id, run_id);
+                    worker = Some((driver, execution));
+                },
+            )
+            .unwrap();
+            assert_eq!(acquisitions, 1);
+            assert_eq!(saved(), original);
+            if closed {
+                assert_eq!(receipt(), preparing);
+            } else if listener {
+                let claim = EventClaim::try_open(&runs_root, &event).unwrap().unwrap();
+                assert_eq!(claim.receipt().unwrap().phase, DeliveryPhase::Accepted);
+                assert_eq!(claim.receipt().unwrap().run_id, run_id);
+            }
+            let worker = worker.expect("Resume must hand both guards to the worker");
+            assert!(try_acquire_worktree_mutation_guard().unwrap().is_none());
+            assert_eq!(
+                runs::acquire_run_driver(&run_root).err().as_deref(),
+                Some(runs::RUN_BUSY)
+            );
+            drop(worker);
+            assert!(try_acquire_worktree_mutation_guard().unwrap().is_some());
+            assert!(runs::acquire_run_driver(&run_root).is_ok());
+        }
     }
 
     #[tokio::test]

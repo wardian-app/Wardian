@@ -611,8 +611,11 @@ impl ResumeClaim {
     /// Start the resumed run. One that was never started is first recorded the
     /// way a new delivery is. Any other receipt already refuses a repeat, and
     /// keeps saying what was known about the original start.
-    pub fn start(mut self, dispatch: impl FnOnce(HeadlessExecutionGuard)) -> Result<(), String> {
-        let execution = acquire_headless_execution_guard()?;
+    pub fn start(
+        mut self,
+        execution: HeadlessExecutionGuard,
+        dispatch: impl FnOnce(HeadlessExecutionGuard),
+    ) -> Result<(), String> {
         let never_started = self
             .claim
             .receipt()
@@ -1366,7 +1369,11 @@ edges:
             preflight(&root, &event),
             Err(FireOutcome::InProgress)
         ));
-        claim.start(|_| starts.push("resumed")).unwrap();
+        claim
+            .start(acquire_headless_execution_guard().unwrap(), |_| {
+                starts.push("resumed")
+            })
+            .unwrap();
         assert!(matches!(
             preflight(&root, &event),
             Err(FireOutcome::AlreadyClaimed)
@@ -1393,7 +1400,9 @@ edges:
         assert!(read_checkpoint(&earlier.run_root).unwrap().is_some());
         let accepted = resume_claim(&later.resolved).unwrap().unwrap();
         accepted
-            .start(|_| starts.push("accepted run resumed"))
+            .start(acquire_headless_execution_guard().unwrap(), |_| {
+                starts.push("accepted run resumed");
+            })
             .unwrap();
 
         // A claim that starts nothing, as for a run that startup closed, leaves
@@ -1430,7 +1439,9 @@ edges:
 
         let mut starts = 0;
         let claim = resume_claim(&resolved).unwrap().unwrap();
-        claim.start(|_| starts += 1).unwrap();
+        claim
+            .start(acquire_headless_execution_guard().unwrap(), |_| starts += 1)
+            .unwrap();
         assert_eq!(starts, 1);
         assert!(matches!(
             preflight(&root, &event),
