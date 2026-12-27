@@ -5,7 +5,7 @@ pub mod messaging;
 mod windows_pipe;
 
 use std::{fmt, io};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use wardian_core::control::{ControlRequest, MessageOrigin};
 
 /// A typed error returned by Wardian's local control endpoint.
@@ -136,6 +136,11 @@ async fn exchange_json<T>(stream: &mut T, req: ControlRequest) -> io::Result<ser
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let bounded_receipt = matches!(
+        req,
+        ControlRequest::ControllerAutomationLaunch { .. }
+            | ControlRequest::ControllerAutomationLookup { .. }
+    );
     let request =
         serde_json::to_string(&req).map_err(|error| io::Error::other(error.to_string()))?;
     stream.write_all(request.as_bytes()).await?;
@@ -144,7 +149,21 @@ where
 
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).await?;
+    if bounded_receipt {
+        const MAX_RECEIPT_BYTES: usize = 64 * 1024;
+        reader
+            .take((MAX_RECEIPT_BYTES + 1) as u64)
+            .read_line(&mut line)
+            .await?;
+        if line.len() > MAX_RECEIPT_BYTES || !line.ends_with('\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Incomplete or oversized automation receipt",
+            ));
+        }
+    } else {
+        reader.read_line(&mut line).await?;
+    }
 
     // Detect backend error envelope {"error": {...}}.
     let value: serde_json::Value =

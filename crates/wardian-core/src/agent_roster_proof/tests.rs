@@ -2,6 +2,23 @@ use super::*;
 use crate::{agent_spawn::AgentSpawnRequest, db};
 use std::time::Duration;
 
+/// Rebuild and compare the complete proof before writing a durable reservation.
+/// The callback may use only this transaction for its reservation. In
+/// particular it must return before the caller starts any provider effects.
+pub(crate) fn reserve_current<T>(
+    conn: &Connection,
+    sources: &Sources<'_>,
+    expected: &ExpectedCurrent,
+    reserve: impl FnOnce(&Transaction<'_>) -> Result<T, ProofError>,
+) -> Result<T, ProofError> {
+    with_current(conn, sources, expected, true, |tx, current| {
+        if current.revision != expected.revision {
+            return Err(ProofError::Stale);
+        }
+        reserve(tx)
+    })
+}
+
 fn configuration() -> AgentConfig {
     AgentConfig {
         session_id: Uuid::new_v4().to_string(),

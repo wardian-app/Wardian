@@ -25,6 +25,10 @@ pub struct Event {
     /// replay so unsupported evidence cannot change the run's outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_recovery: Option<serde_json::Value>,
+    /// Startup closed an interrupted run without supplying engine completion.
+    /// This provenance is independent of restart grouping evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub startup_interrupted: bool,
     #[serde(flatten)]
     pub kind: EventKind,
 }
@@ -36,6 +40,7 @@ impl Event {
             seq,
             ts: chrono::Utc::now().to_rfc3339(),
             restart_recovery: None,
+            startup_interrupted: false,
             kind,
         }
     }
@@ -45,6 +50,7 @@ impl Event {
             seq,
             ts,
             restart_recovery: None,
+            startup_interrupted: false,
             kind,
         }
     }

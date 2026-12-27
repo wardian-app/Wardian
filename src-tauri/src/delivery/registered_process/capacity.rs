@@ -104,7 +104,7 @@ impl CoupledOwner {
         &self.lease_guard
     }
 
-    pub(super) fn begin_effect(&self) -> Result<bool, String> {
+    pub(super) fn begin_effect(&self, permitted: impl FnOnce() -> bool) -> Result<bool, String> {
         self.dispatch.begin_effect(
             &self.lease,
             &self.binding,
@@ -112,7 +112,13 @@ impl CoupledOwner {
             |effect| {
                 let _ = self
                     .ticket
-                    .with_effect_permission(|receipt| effect.commit(&binding(receipt)))
+                    .with_effect_permission(|receipt| {
+                        if permitted() {
+                            effect.commit(&binding(receipt))
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .map_err(|error| error.to_string())?
                     .transpose()?;
                 Ok(())
@@ -143,8 +149,25 @@ impl CoupledOwner {
 
     pub(super) fn record_closure(&self, proof: DispatchClosure) -> Result<(), String> {
         let record = exact_record(&self.identity)?;
-        if matches!(proof, DispatchClosure::NoChild) && record.effect == DispatchEffect::Possible {
-            record_coupled_effect(&record, DispatchEffectEvidence::NoEffect)?;
+        if matches!(proof, DispatchClosure::NoChild) {
+            match record.effect {
+                DispatchEffect::Prepared => {
+                    // The original worker proved it did not spawn. Fence its
+                    // exact pre-effect attempt before recording physical closure.
+                    if fence_prepared(&self.identity, CoupledClosure::NoChild)?.is_some()
+                        || exact_record(&self.identity)?.closure == Some(CoupledClosure::NoChild)
+                    {
+                        return Ok(());
+                    }
+                    return Err(
+                        "Registered no-child proof could not fence the prepared attempt".into(),
+                    );
+                }
+                DispatchEffect::Possible => {
+                    record_coupled_effect(&record, DispatchEffectEvidence::NoEffect)?;
+                }
+                DispatchEffect::Fenced => {}
+            }
         }
         let closure = match proof {
             DispatchClosure::NoChild => CoupledClosure::NoChild,
@@ -771,6 +794,7 @@ mod tests {
         let host = state.resource_admission_host().await.unwrap();
         let mut attempts = Vec::new();
         for (agent, effect, proved) in [
+            ("expired-gate", false, false),
             ("closed", true, true),
             ("held", true, false),
             ("before-effect", false, false),
@@ -807,6 +831,53 @@ mod tests {
             let Submission::Admitted(receipt) = ticket.submit(&identity.attempt_id).unwrap() else {
                 panic!("fixture capacity was unavailable")
             };
+            if agent == "expired-gate" {
+                let capacity = binding(&receipt);
+                dispatch.bind_submitted_capacity(&capacity).unwrap();
+                claim.lease.retain_on_drop();
+                let owner = CoupledOwner {
+                    identity: identity.clone(),
+                    dispatch,
+                    host: host.clone(),
+                    ticket,
+                    lease: claim.acquisition,
+                    lease_guard: claim.lease,
+                    binding: capacity,
+                };
+                let competing_writer = rusqlite::Connection::open(
+                    wardian_core::resource_admission::admission_db_path(home.path()),
+                )
+                .unwrap();
+                competing_writer
+                    .busy_timeout(std::time::Duration::ZERO)
+                    .unwrap();
+                let mut checked_inside_writer = false;
+                assert!(!owner
+                    .begin_effect(|| {
+                        let error = competing_writer
+                            .execute_batch("BEGIN IMMEDIATE")
+                            .unwrap_err();
+                        assert_eq!(
+                            error.sqlite_error_code(),
+                            Some(rusqlite::ErrorCode::DatabaseBusy)
+                        );
+                        checked_inside_writer = true;
+                        false
+                    })
+                    .unwrap());
+                assert!(checked_inside_writer);
+                assert_eq!(
+                    exact_record(&identity).unwrap().effect,
+                    DispatchEffect::Prepared
+                );
+                owner.record_closure(DispatchClosure::NoChild).unwrap();
+                let closed = exact_record(&identity).unwrap();
+                assert_eq!(closed.effect, DispatchEffect::Fenced);
+                assert_eq!(closed.closure, Some(CoupledClosure::NoChild));
+                owner.finish_publication();
+                assert!(exact_record(&identity).unwrap().released);
+                continue;
+            }
             if effect {
                 let capacity = binding(&receipt);
                 dispatch.bind_submitted_capacity(&capacity).unwrap();

@@ -84,9 +84,22 @@ impl Engine {
         );
         core::apply(&g, &mut s, &event)?;
         if let EventKind::RunStarted { inbox_source, .. } = &mut event.kind {
-            *inbox_source = inbox_agent(&s.registry).map(|agent| InboxWorkflowSource {
-                workflow_name: bp.name.clone(),
-                agent,
+            *inbox_source = inbox_agent(&s.registry).map(|mut agent| {
+                let mut workflow_name = bp.name.clone();
+                if crate::db::automation_reservations::is_controller_run_id(&s.run_id) {
+                    // Exact receipt lookup reads a bounded start frame. These
+                    // labels are presentation metadata, not execution inputs.
+                    const MAX_CONTROLLER_LABEL_BYTES: usize = 1024;
+                    workflow_name
+                        .truncate(workflow_name.floor_char_boundary(MAX_CONTROLLER_LABEL_BYTES));
+                    agent
+                        .name
+                        .truncate(agent.name.floor_char_boundary(MAX_CONTROLLER_LABEL_BYTES));
+                }
+                InboxWorkflowSource {
+                    workflow_name,
+                    agent,
+                }
             });
         }
         persist_event(run_root, &s, &event)?;
@@ -116,6 +129,11 @@ impl Engine {
         ensure_valid_blueprint(bp)?;
         let g = Graph::new(bp);
         let (mut s, events) = load_state_with_events(&g, run_root)?;
+        if crate::db::automation_reservations::is_controller_run_id(&s.run_id) {
+            return Err(crate::engine::EngineError::InvalidState(
+                "Controller automation can only be reconciled by exact receipt lookup".into(),
+            ));
+        }
         ensure_blueprint_matches(bp, &s)?;
         if s.status == RunStatus::AwaitingApproval {
             return Ok(s); // still needs a human; grant_approval drives it onward

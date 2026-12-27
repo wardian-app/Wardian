@@ -38,6 +38,14 @@ pub enum ControlRequest {
         #[serde(default)]
         requested_agent_ids: Vec<String>,
     },
+    ControllerAutomationLaunch {
+        token: ControllerSecret,
+        request: Box<crate::db::automation_reservations::LaunchRequest>,
+    },
+    ControllerAutomationLookup {
+        token: ControllerSecret,
+        request: Box<crate::db::automation_reservations::LookupRequest>,
+    },
     AgentDelete {
         target: String,
         confirm_name: String,

@@ -1,5 +1,6 @@
 //! Owner-issued capabilities for external controllers, separate from managed agents.
 //! Credentials are printed only by explicit issuance; only SHA-256 digests are stored.
+use crate::agent_lifecycle_intent::ExpectedActiveLifecycle;
 use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -16,11 +17,18 @@ use uuid::Uuid;
 /// denote an HTTP endpoint.
 pub const OWNER_ROSTER_RESOURCE: &str = "https://wardian.local/authority/roster-proof/v1";
 
+/// Audience for the local automation reservation and exact lookup controls.
+pub const AUTOMATION_RESOURCE: &str = "https://wardian.local/authority/automation-reservation/v1";
+
 /// Explicit controller permissions. Target operations also require a selected UUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControllerScope {
     #[serde(rename = "roster:proof")]
     OwnerRosterProof,
+    #[serde(rename = "automation:launch")]
+    AutomationLaunch,
+    #[serde(rename = "automation:lookup")]
+    AutomationLookup,
     #[serde(rename = "agents:read")]
     AgentsRead,
     #[serde(rename = "messages:send")]
@@ -81,6 +89,8 @@ impl ControllerPrincipal {
                 | ControllerScope::TasksSubmit
                 | ControllerScope::AgentsWake
                 | ControllerScope::AgentsInterrupt
+                | ControllerScope::AutomationLaunch
+                | ControllerScope::AutomationLookup
         );
         if requires_target && target.is_none() {
             return Err(denied());
@@ -95,12 +105,50 @@ impl ControllerPrincipal {
     }
 }
 
+/// Owner-selected immutable workflow and task plus the canonical workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationGrant {
+    pub workflow_id: String,
+    pub workflow_version: String,
+    pub node_id: String,
+    pub workspace: PathBuf,
+    pub registration: crate::agent_roster_proof::ExpectedCurrent,
+    /// Absent in legacy records and lookup-only grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_lifecycle: Option<ExpectedActiveLifecycle>,
+}
+
+impl AutomationGrant {
+    fn valid(&self) -> bool {
+        crate::paths::is_safe_path_component(&self.workflow_id)
+            && self.workflow_id.len() <= 128
+            && self.node_id.len() <= 128
+            && crate::paths::is_safe_path_component(&self.node_id)
+            && self.workflow_version.len() == 64
+            && self
+                .workflow_version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && self.workspace.is_absolute()
+            && crate::agent_roster_proof::canonical_id(&self.registration.authority)
+            && crate::agent_roster_proof::canonical_id(&self.registration.agent_id)
+            && self.registration.revision > 0
+            && self.registration.incarnation > 0
+            && self
+                .active_lifecycle
+                .is_none_or(|expected| expected.revision > 0)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantRecord {
     version: u8,
     principal: ControllerPrincipal,
     token_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation: Option<AutomationGrant>,
 }
 
 /// Result of explicit local issuance. Debug intentionally never includes bearer material.
@@ -115,6 +163,14 @@ impl std::fmt::Debug for IssuedController {
             .field("token", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Current grant with revocation excluded until the synchronous owner commit
+/// returns. Keep this value out of provider work and asynchronous waits.
+pub struct ControllerCommitAuthority {
+    pub principal: ControllerPrincipal,
+    pub automation: Option<AutomationGrant>,
+    _revocation_guard: fs::File,
 }
 
 /// Disk-backed authority. Every authentication reloads its record, so revocation
@@ -151,7 +207,7 @@ impl ControllerStore {
         {
             return Err(invalid("roster proof requires dedicated owner issuance"));
         }
-        self.issue(name, resource, agent_ids, scopes, expires_at)
+        self.issue(name, resource, agent_ids, scopes, expires_at, None)
     }
 
     /// Dedicated owner issuance. This credential has no agent, messaging or
@@ -167,6 +223,31 @@ impl ControllerStore {
             Vec::new(),
             vec![ControllerScope::OwnerRosterProof],
             Some(expires_at),
+            None,
+        )
+    }
+
+    /// Explicit owner issuance for exactly one registered workflow task.
+    pub fn create_automation_grant(
+        &self,
+        name: &str,
+        recipient_id: String,
+        grant: AutomationGrant,
+        scopes: Vec<ControllerScope>,
+        expires_at: i64,
+    ) -> io::Result<IssuedController> {
+        if scopes.contains(&ControllerScope::AutomationLaunch) && grant.active_lifecycle.is_none() {
+            return Err(invalid(
+                "automation launch requires an owner-observed Active lifecycle",
+            ));
+        }
+        self.issue(
+            name,
+            AUTOMATION_RESOURCE,
+            vec![recipient_id],
+            scopes,
+            Some(expires_at),
+            Some(grant),
         )
     }
 
@@ -177,12 +258,19 @@ impl ControllerStore {
         agent_ids: Vec<String>,
         scopes: Vec<ControllerScope>,
         expires_at: Option<i64>,
+        automation: Option<AutomationGrant>,
     ) -> io::Result<IssuedController> {
         validate_resource(resource)?;
         if name.trim().is_empty()
             || name.len() > 100
             || name.chars().any(char::is_control)
-            || !valid_policy(resource, &agent_ids, &scopes, expires_at)
+            || !valid_policy(
+                resource,
+                &agent_ids,
+                &scopes,
+                expires_at,
+                automation.as_ref(),
+            )
             || expires_at.is_some_and(|expiry| expiry <= Utc::now().timestamp())
         {
             return Err(invalid("invalid controller grant"));
@@ -218,6 +306,7 @@ impl ControllerStore {
             version: 1,
             principal: principal.clone(),
             token_sha256: hex(&Sha256::digest(token.as_bytes())),
+            automation,
         };
         self.prepare_directory()?;
         let path = self.path(&principal.id)?;
@@ -276,6 +365,26 @@ impl ControllerStore {
             return Err(denied());
         }
         Ok(principal)
+    }
+
+    /// Authenticate while retaining the same cross-process exclusion used by
+    /// revocation. A competing writer is an unavailable admission, so callers
+    /// can release any roster or lifecycle guards without waiting for it.
+    pub fn authenticate_for_owner_commit(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> io::Result<ControllerCommitAuthority> {
+        self.authenticate_token_for_resource(token, audience)?;
+        let lock = self.open_owner_lock()?;
+        fs2::FileExt::try_lock_shared(&lock)?;
+        let principal = self.authenticate_token_for_resource(token, audience)?;
+        let automation = self.read(&principal.id)?.automation;
+        Ok(ControllerCommitAuthority {
+            principal,
+            automation,
+            _revocation_guard: lock,
+        })
     }
 
     /// Authenticate only the dedicated roster-proof audience, with ordinary
@@ -337,20 +446,7 @@ impl ControllerStore {
         Ok(result)
     }
     pub fn revoke(&self, id: &str) -> io::Result<ControllerPrincipal> {
-        // Shared lock serializes owner modifications, including repeated revocation.
-        self.prepare_directory()?;
-        let lock_path = self.directory.join(".owner.lock");
-        if lock_path.exists() {
-            check_path(&lock_path, false)?;
-        }
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options.open(lock_path)?;
+        let lock = self.open_owner_lock()?;
         fs2::FileExt::lock_exclusive(&lock)?;
         let mut record = self.read(id)?;
         record
@@ -368,6 +464,22 @@ impl ControllerStore {
         crate::atomic_file::replace_staged_atomic_durable(&staged, &path)?;
         Ok(record.principal)
     }
+    fn open_owner_lock(&self) -> io::Result<fs::File> {
+        self.prepare_directory()?;
+        let lock_path = self.directory.join(".owner.lock");
+        if lock_path.exists() {
+            check_path(&lock_path, false)?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(lock_path)
+    }
+
     fn path(&self, id: &str) -> io::Result<PathBuf> {
         canonical_uuid(id)?;
         Ok(self.directory.join(format!("{id}.json")))
@@ -408,6 +520,7 @@ impl ControllerStore {
                 &record.principal.agent_ids,
                 &record.principal.scopes,
                 record.principal.expires_at,
+                record.automation.as_ref(),
             )
         {
             return Err(invalid("invalid controller grant record"));
@@ -425,7 +538,24 @@ fn valid_policy(
     ids: &[String],
     scopes: &[ControllerScope],
     expires_at: Option<i64>,
+    automation: Option<&AutomationGrant>,
 ) -> bool {
+    let is_automation_scope = |scope: &ControllerScope| {
+        matches!(
+            scope,
+            ControllerScope::AutomationLaunch | ControllerScope::AutomationLookup
+        )
+    };
+    if resource == AUTOMATION_RESOURCE {
+        return automation.is_some_and(|grant| {
+            grant.valid() && matches!(ids, [id] if id == &grant.registration.agent_id)
+        }) && !scopes.is_empty()
+            && scopes.iter().all(is_automation_scope)
+            && expires_at.is_some();
+    }
+    if automation.is_some() || scopes.iter().any(is_automation_scope) {
+        return false;
+    }
     if resource == OWNER_ROSTER_RESOURCE {
         return ids.is_empty()
             && scopes == [ControllerScope::OwnerRosterProof]
@@ -542,6 +672,33 @@ mod tests {
         assert!(store.registered(&issued.principal.mailbox_owner()).unwrap());
         assert!(!store.registered("controller:../../other").unwrap());
     }
+    #[test]
+    fn owner_commit_and_controller_revocation_exclude_each_other() {
+        let (_temp, store, issued, agent) = fixture();
+        let audience = &issued.principal.resource;
+        let revocation_lock = store.open_owner_lock().unwrap();
+        {
+            let commit = store
+                .authenticate_for_owner_commit(&issued.token, audience)
+                .unwrap();
+            commit
+                .principal
+                .authorize(ControllerScope::MessagesSend, Some(&agent))
+                .unwrap();
+            assert!(fs2::FileExt::try_lock_exclusive(&revocation_lock).is_err());
+        }
+        fs2::FileExt::try_lock_exclusive(&revocation_lock).unwrap();
+        assert!(store
+            .authenticate_for_owner_commit(&issued.token, audience)
+            .is_err());
+        drop(revocation_lock);
+
+        store.revoke(&issued.principal.id).unwrap();
+        assert!(store
+            .authenticate_for_owner_commit(&issued.token, audience)
+            .is_err());
+    }
+
     #[test]
     fn unsolicited_mailbox_sender_requires_active_selected_receive_grant() {
         let (_temp, store, issued, agent) = fixture();
@@ -685,6 +842,78 @@ mod tests {
             assert!(validate_resource(resource).is_err());
         }
     }
+    #[test]
+    fn automation_authority_is_dedicated_and_target_scoped() {
+        let (_temp, store, unrelated, recipient) = fixture();
+        let grant = AutomationGrant {
+            workflow_id: "workflow".into(),
+            workflow_version: "a".repeat(64),
+            node_id: "task".into(),
+            workspace: std::env::current_dir().unwrap(),
+            registration: crate::agent_roster_proof::ExpectedCurrent {
+                authority: Uuid::new_v4().to_string(),
+                revision: 1,
+                agent_id: recipient.clone(),
+                incarnation: 1,
+            },
+            active_lifecycle: None,
+        };
+        let expiration = chrono::Utc::now().timestamp() + 600;
+        assert!(store
+            .create(
+                "ordinary",
+                AUTOMATION_RESOURCE,
+                vec![recipient.clone()],
+                vec![ControllerScope::AutomationLaunch],
+                Some(expiration)
+            )
+            .is_err());
+        assert!(store
+            .authenticate_for_owner_commit(&unrelated.token, AUTOMATION_RESOURCE)
+            .is_err());
+        assert!(store
+            .create_automation_grant(
+                "legacy launch fixture",
+                recipient.clone(),
+                grant.clone(),
+                vec![ControllerScope::AutomationLaunch],
+                expiration,
+            )
+            .is_err());
+        let issued = store
+            .create_automation_grant(
+                "workflow fixture",
+                recipient.clone(),
+                grant.clone(),
+                vec![ControllerScope::AutomationLookup],
+                expiration,
+            )
+            .unwrap();
+        let authorized = store
+            .authenticate_for_owner_commit(&issued.token, AUTOMATION_RESOURCE)
+            .unwrap();
+        assert_eq!(authorized.automation, Some(grant));
+        let principal = &authorized.principal;
+        assert!(principal
+            .authorize(ControllerScope::AutomationLookup, Some(&recipient))
+            .is_ok());
+        assert!(principal
+            .authorize(ControllerScope::AutomationLookup, None)
+            .is_err());
+        assert!(principal
+            .authorize(
+                ControllerScope::AutomationLookup,
+                Some(&Uuid::new_v4().to_string())
+            )
+            .is_err());
+        assert!(principal
+            .authorize(ControllerScope::AutomationLaunch, Some(&recipient))
+            .is_err());
+        assert!(principal
+            .authorize(ControllerScope::OwnerRosterProof, None)
+            .is_err());
+    }
+
     #[test]
     fn grant_and_record_bounds_match_transport_limits() {
         let temp = tempfile::tempdir().unwrap();
