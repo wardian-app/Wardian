@@ -168,9 +168,10 @@ Resume, startup recovery, and human approval use the same durable run records:
 - `automation_cancel` writes a cancellation marker. An active automation-owned
   headless worker observes it, terminates and reaps its exact child process, and
   records a generation-guarded cancelled outcome before the command reports worker
-  acknowledgement. Runs without an active provider worker consume the marker at
-  the next dispatch boundary. A run parked for approval immediately records a
-  durable `run_failed` cancellation event.
+  acknowledgement. A running driver consumes the marker at its next safe
+  boundary. At an approval gate the driver checks after publishing the parked
+  checkpoint. The command reads the checkpoint after writing the marker. Parked
+  cancellation records one durable `run_failed` event under the approval guard.
 
 Headless execution separates definite failures from uncertain outcomes. A rejected
 launch or observed non-zero exit fails the worker. A timeout, lost observation, or
