@@ -394,3 +394,37 @@ fn removal_does_not_follow_nested_shared_session_links() {
         "shared"
     );
 }
+
+#[test]
+fn only_contention_repeats_a_removal_step_and_only_within_its_limits() {
+    use super::{repeat_contended_for, CONTENTION_ATTEMPTS};
+    use std::time::Duration;
+    use wardian_core::agent_spawn::RemovalError::{Contended, Refused};
+    let limit = Duration::from_millis(50);
+    let mut calls = 0;
+    // A first attempt that outlasts the limit is not contention time.
+    let result = repeat_contended_for(limit, || {
+        calls += 1;
+        if calls == 1 {
+            std::thread::sleep(limit * 2);
+            return Err(Contended);
+        }
+        Ok(calls)
+    });
+    assert_eq!(result, Ok(2));
+
+    calls = 0;
+    let result = repeat_contended_for::<()>(Duration::ZERO, || {
+        calls += 1;
+        Err(Contended)
+    });
+    assert!(result.unwrap_err().contains("was not committed"));
+    assert_eq!(calls, CONTENTION_ATTEMPTS);
+
+    calls = 0;
+    let result = repeat_contended_for::<()>(limit, || {
+        calls += 1;
+        Err(Refused("lost".into()))
+    });
+    assert_eq!((result, calls), (Err("lost".into()), 1));
+}

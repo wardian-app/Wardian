@@ -5,6 +5,10 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
+use wardian_core::agent_spawn::RemovalError;
+use wardian_core::conversation_lease::{
+    try_hold_lifecycle_lease, LifecycleLeaseHold, LifecycleLeaseHoldError,
+};
 
 const LIFECYCLE_LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -102,6 +106,27 @@ impl LifecycleLeaseHeartbeat {
         self.ensure_active_with(operation, || (self.renew)(&self.owner))
     }
 
+    /// Keep this exact acquisition exclusive for a removal transaction that
+    /// already owns the SQLite writer. This never waits. A busy store is not a
+    /// lost lease, so it leaves this heartbeat active.
+    pub(super) fn hold_for_removal(
+        &self,
+        operation: &str,
+        agent_id: &str,
+    ) -> Result<Option<LifecycleLeaseHold>, RemovalError> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(lease_lost(operation).into());
+        }
+        match try_hold_lifecycle_lease(&self.owner, agent_id, LIFECYCLE_LEASE_DURATION) {
+            Ok(hold) => Ok(Some(hold)),
+            Err(LifecycleLeaseHoldError::Busy) => Err(RemovalError::Contended),
+            Err(_) => {
+                self.active.store(false, Ordering::Release);
+                Err(lease_lost(operation).into())
+            }
+        }
+    }
+
     pub(crate) fn ensure_codex_recovery_scope(
         &self,
         operation: &str,
@@ -191,6 +216,10 @@ impl LifecycleLeaseHeartbeat {
         self.task.abort();
         let _ = (&mut self.task).await;
     }
+}
+
+fn lease_lost(operation: &str) -> String {
+    format!("cannot {operation} agent because its lifecycle conversation lease was lost")
 }
 
 impl Drop for LifecycleLeaseHeartbeat {

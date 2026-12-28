@@ -14,12 +14,12 @@ pub use legacy_names::{
     abort_legacy_rename, begin_legacy_name_effects, complete_legacy_name, finalize_legacy_name,
     recover_legacy_names, reserve_legacy_name, LegacyNameFinalization, LegacyNamePurpose,
 };
-pub(crate) use removal::reject_bound_ordinary_delete;
 pub use removal::{
     admit_bound_removal, bound_removal_ticket, complete_bound_removal, pending_bound_removals,
     requires_bound_removal, seal_bound_removal, BoundRemovalTicket, RemovalAgentIdentity,
-    RemovalClosureReceipt, RemovalProfileIdentity,
+    RemovalClosureReceipt, RemovalError, RemovalProfileIdentity,
 };
+pub(crate) use removal::{reject_bound_ordinary_delete, still_held};
 
 pub const MAX_QUEUED_OPERATIONS: usize = 64;
 pub const MAX_OBSERVER_WAIT_MS: u64 = 60_000;

@@ -1,6 +1,8 @@
 use super::*;
 use crate::models::AgentConfig;
 
+mod contention;
+
 fn profile() -> RemovalProfileIdentity {
     RemovalProfileIdentity {
         directory_id: None,
@@ -10,7 +12,10 @@ fn profile() -> RemovalProfileIdentity {
 
 fn fixture() -> (tempfile::TempDir, AgentConfig) {
     let home = tempfile::tempdir().unwrap();
-    crate::db::init_db_at_path(&home.path().join("state.db")).unwrap();
+    // The production migrations and name ownership need about one hundred
+    // commits. In memory they need no file sync. Each fixture repeats them, so
+    // each has its own roster authority.
+    crate::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
     let config = AgentConfig {
         session_id: uuid::Uuid::new_v4().to_string(),
         session_name: "Bound".into(),
@@ -43,6 +48,14 @@ fn fixture() -> (tempfile::TempDir, AgentConfig) {
     .unwrap();
     super::super::complete_legacy_name(&attempt, &config.session_id, std::slice::from_ref(&config))
         .unwrap();
+    // From here on everything uses the file, opened as at a production start.
+    let path = home.path().join("state.db");
+    crate::db::get_db_conn(|conn| {
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+        Ok(())
+    })
+    .unwrap();
+    crate::db::init_db_at_path(&path).unwrap();
     (home, config)
 }
 
@@ -51,7 +64,7 @@ fn admit(config: &AgentConfig) -> BoundRemovalTicket {
         &RemovalAgentIdentity::from(config),
         None,
         &profile(),
-        || Ok(()),
+        || Ok(None),
     )
     .unwrap()
     .unwrap()
@@ -127,9 +140,9 @@ fn check_roster_retirement(changed_native: bool) {
         "Renaming",
     )
     .unwrap();
-    let sealed = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(())).unwrap();
+    let sealed = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(None)).unwrap();
     assert_eq!(read(&[]).disposition, Disposition::Hold);
-    complete_bound_removal(&sealed, &[], &profile(), || Ok(())).unwrap();
+    complete_bound_removal(&sealed, &[], &profile(), || Ok(None)).unwrap();
     let retired = read(&[]);
     if changed_native {
         assert_eq!(retired.disposition, Disposition::Hold);
@@ -153,9 +166,9 @@ fn bound_delete_abort_retains_sealed_proof_across_reopen_then_same_ticket_is_ide
         "Foreign",
     )
     .unwrap();
-    let ticket = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(())).unwrap();
+    let ticket = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(None)).unwrap();
     sql("CREATE TRIGGER cut_delete BEFORE DELETE ON agents BEGIN SELECT RAISE(ABORT, 'delete cut'); END;");
-    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(())).is_err());
+    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(None)).is_err());
     assert!(crate::db::get_all_agents()
         .unwrap()
         .iter()
@@ -165,8 +178,8 @@ fn bound_delete_abort_retains_sealed_proof_across_reopen_then_same_ticket_is_ide
     let reopened = bound_removal_ticket(&config.session_id).unwrap().unwrap();
     assert_eq!(reopened, ticket);
     sql("DROP TRIGGER cut_delete");
-    complete_bound_removal(&reopened, &[], &profile(), || Ok(())).unwrap();
-    complete_bound_removal(&reopened, &[], &profile(), || Ok(())).unwrap();
+    complete_bound_removal(&reopened, &[], &profile(), || Ok(None)).unwrap();
+    complete_bound_removal(&reopened, &[], &profile(), || Ok(None)).unwrap();
     assert!(crate::db::get_all_agents().unwrap().is_empty());
     assert_eq!(
         bound_removal_ticket(&config.session_id)
@@ -192,28 +205,27 @@ fn bound_intent_and_unsealed_closure_cuts_never_authorize_metadata_completion() 
         &RemovalAgentIdentity::from(&config),
         None,
         &profile(),
-        || Ok(())
+        || Ok(None)
     )
     .is_err());
     assert!(bound_removal_ticket(&config.session_id).unwrap().is_none());
     sql("DROP TRIGGER cut_intent");
     let ticket = admit(&config);
-    assert!(complete_bound_removal(
-        &ticket,
-        std::slice::from_ref(&config),
-        &profile(),
-        || Ok(())
-    )
-    .is_err());
-    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(())).is_err());
+    assert!(
+        complete_bound_removal(&ticket, std::slice::from_ref(&config), &profile(), || Ok(
+            None
+        ))
+        .is_err()
+    );
+    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(None)).is_err());
     let mut unproved = closure();
     unproved.all_process_handles_joined = false;
-    assert!(seal_bound_removal(&ticket, &unproved, &profile(), || Ok(())).is_err());
+    assert!(seal_bound_removal(&ticket, &unproved, &profile(), || Ok(None)).is_err());
     sql(
         "CREATE TRIGGER cut_seal BEFORE UPDATE OF removal_state ON legacy_name_attempts
         WHEN NEW.removal_state = 'closure_proved' BEGIN SELECT RAISE(ABORT, 'seal cut'); END;",
     );
-    assert!(seal_bound_removal(&ticket, &closure(), &profile(), || Ok(())).is_err());
+    assert!(seal_bound_removal(&ticket, &closure(), &profile(), || Ok(None)).is_err());
     assert_eq!(
         bound_removal_ticket(&config.session_id)
             .unwrap()
@@ -221,7 +233,7 @@ fn bound_intent_and_unsealed_closure_cuts_never_authorize_metadata_completion() 
             .state,
         "intent"
     );
-    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(())).is_err());
+    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(None)).is_err());
     assert_eq!(crate::db::get_all_agents().unwrap().len(), 1);
 }
 
@@ -231,7 +243,7 @@ fn bound_completion_rejects_changed_json_database_profile_and_name_owner() {
     for change in ["json", "database", "profile", "claim"] {
         let (_home, config) = fixture();
         let ticket =
-            seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(())).unwrap();
+            seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(None)).unwrap();
         let mut actual_profile = profile();
         let mut roster = Vec::new();
         match change {
@@ -243,7 +255,7 @@ fn bound_completion_rejects_changed_json_database_profile_and_name_owner() {
             ),
         }
         assert!(
-            complete_bound_removal(&ticket, &roster, &actual_profile, || Ok(())).is_err(),
+            complete_bound_removal(&ticket, &roster, &actual_profile, || Ok(None)).is_err(),
             "{change}"
         );
         assert_eq!(crate::db::get_all_agents().unwrap().len(), 1);
@@ -261,7 +273,7 @@ fn bound_completion_rejects_changed_json_database_profile_and_name_owner() {
 fn terminal_later_attempt_never_revives_an_older_deletion_ticket() {
     let _env = crate::tests::env_lock();
     let (_home, config) = fixture();
-    let ticket = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(())).unwrap();
+    let ticket = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(None)).unwrap();
     crate::db::get_db_conn(|conn| {
         conn.execute(
             "INSERT INTO legacy_name_attempts
@@ -272,7 +284,7 @@ fn terminal_later_attempt_never_revives_an_older_deletion_ticket() {
     })
     .unwrap();
     assert!(bound_removal_ticket(&config.session_id).is_err());
-    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(())).is_err());
+    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(None)).is_err());
     assert_eq!(crate::db::get_all_agents().unwrap().len(), 1);
 }
 
@@ -280,7 +292,7 @@ fn terminal_later_attempt_never_revives_an_older_deletion_ticket() {
 fn uncertain_operation_is_not_covered_by_a_legacy_process_join() {
     let _env = crate::tests::env_lock();
     let (_home, config) = fixture();
-    let ticket = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(())).unwrap();
+    let ticket = seal_bound_removal(&admit(&config), &closure(), &profile(), || Ok(None)).unwrap();
     let request = super::super::AgentSpawnRequest {
         provider: "mock".into(),
         class: "Coder".into(),
@@ -296,7 +308,7 @@ fn uncertain_operation_is_not_covered_by_a_legacy_process_join() {
         None,
     )
     .unwrap();
-    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(())).is_err());
+    assert!(complete_bound_removal(&ticket, &[], &profile(), || Ok(None)).is_err());
     assert!(super::super::claimed_names().unwrap().contains("Uncertain"));
     assert_eq!(crate::db::get_all_agents().unwrap().len(), 1);
 }

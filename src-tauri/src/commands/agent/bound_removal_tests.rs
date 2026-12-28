@@ -2,6 +2,9 @@
 use super::*;
 use wardian_core::agent_spawn as ledger;
 
+#[path = "removal_contention_tests.rs"]
+mod contention;
+
 async fn fixture() -> (tauri::App<tauri::test::MockRuntime>, AgentConfig) {
     let app = tauri::test::mock_app();
     app.manage(AppState::new());

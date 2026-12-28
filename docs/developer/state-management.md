@@ -228,6 +228,16 @@ lease before compensation. Map/order/config locks are released before physical
 I/O. Compensation never reuses a pre-admission or pre-delete snapshot.
 This sequencing does not establish crash atomicity
 between the filesystem and SQLite.
+
+The conversation lease store comes before SQLite in the lock order: Pause
+confirmation, hold release and Codex recovery write rows while they hold it.
+A deletion transaction needs the opposite order, because it must check its lease
+after it has waited for the SQLite writer. It therefore only tries the lease
+store, renews its exact acquisition there, and keeps the store until the
+transaction ends. If the store is busy, the transaction rolls back and releases
+SQLite before the deletion repeats that transaction with all its checks. Never
+wait for the lease store inside a SQLite transaction or a `get_db_conn` callback.
+
 After both durable stores commit, local publication completes under the retained
 lifecycle guard; a later heartbeat failure cannot leave a deleted incarnation
 advertised in the live roster.

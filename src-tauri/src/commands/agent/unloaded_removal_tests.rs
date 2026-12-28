@@ -199,7 +199,7 @@ async fn persisted_unloaded_sql_rechecks_identity_spawn_and_lease_before_cascade
             if case == "lease" {
                 Err("lost retained lifecycle authority".into())
             } else {
-                Ok(())
+                Ok(None)
             }
         })
         .unwrap_err()

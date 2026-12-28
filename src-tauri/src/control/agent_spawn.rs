@@ -507,7 +507,7 @@ mod tests {
             &ledger::RemovalAgentIdentity::from(&config),
             None,
             &profile,
-            || Ok(()),
+            || Ok(None),
         )
         .unwrap()
         .unwrap();
@@ -520,10 +520,10 @@ mod tests {
                 broker_closed: true,
             },
             &profile,
-            || Ok(()),
+            || Ok(None),
         )
         .unwrap();
-        ledger::complete_bound_removal(&ticket, &[], &profile, || Ok(())).unwrap();
+        ledger::complete_bound_removal(&ticket, &[], &profile, || Ok(None)).unwrap();
         assert!(wardian_core::db::get_all_agents().unwrap().is_empty());
         let state = AppState::new();
         assert_eq!(

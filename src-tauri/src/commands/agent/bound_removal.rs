@@ -5,6 +5,7 @@ use wardian_core::agent_spawn::{
     self as ledger, BoundRemovalTicket, RemovalAgentIdentity, RemovalClosureReceipt,
     RemovalProfileIdentity,
 };
+use wardian_core::conversation_lease::LifecycleLeaseHold;
 
 pub(super) fn pending(ticket: &BoundRemovalTicket, error: impl std::fmt::Display) -> String {
     format!("[agent-name-ownership-pending] Agent {} roster removal committed with durable ownership pending (attempt {}): {error}",
@@ -65,45 +66,47 @@ pub(super) async fn admit(
     let admission = ownership.admission.clone();
     let identity = RemovalAgentIdentity::from(config);
     tokio::task::spawn_blocking(move || {
-        let _barrier = admission.barrier;
-        admission
-            .authority
-            .lifecycle_heartbeat
-            .ensure_active("classify removal")?;
-        if !ledger::requires_bound_removal(&identity.agent_id)? {
-            return Ok(None);
-        }
-        let prior = ledger::bound_removal_ticket(&identity.agent_id)?;
-        let saved = roster(&home)?;
-        let matches = saved
-            .iter()
-            .filter(|config| config.session_id == identity.agent_id)
-            .collect::<Vec<_>>();
-        if matches.len() > 1
-            || matches
-                .first()
-                .is_some_and(|config| RemovalAgentIdentity::from(*config) != identity)
-            || (matches.is_empty()
-                && prior.as_ref().is_none_or(|ticket| {
-                    ticket.state != "intent" || ticket.identity() != &identity
-                }))
-        {
-            return Err("Bound removal actual roster identity is missing or incompatible".into());
-        }
-        let _preparation =
-            crate::utils::codex_home::acquire_preparation(&home, &identity.agent_id)?;
-        let profile = profile(&home, &identity.agent_id)?;
-        ledger::admit_bound_removal(&identity, generation, &profile, || {
-            admission
-                .authority
-                .lifecycle_heartbeat
-                .ensure_active("admit bound removal")
-        })?
-        .map(Some)
-        .ok_or_else(|| "Removal classification changed before admission".into())
+        repeat_contended(|| admit_once(&admission, &home, &identity, generation))
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn admit_once(
+    admission: &RemovalAdmission,
+    home: &Path,
+    identity: &RemovalAgentIdentity,
+    generation: Option<u64>,
+) -> Result<Option<BoundRemovalTicket>, RemovalError> {
+    let heartbeat = &admission.authority.lifecycle_heartbeat;
+    heartbeat.ensure_active("classify removal")?;
+    if !ledger::requires_bound_removal(&identity.agent_id)? {
+        return Ok(None);
+    }
+    let prior = ledger::bound_removal_ticket(&identity.agent_id)?;
+    let saved = roster(home)?;
+    let matches = saved
+        .iter()
+        .filter(|config| config.session_id == identity.agent_id)
+        .collect::<Vec<_>>();
+    if matches.len() > 1
+        || matches
+            .first()
+            .is_some_and(|config| RemovalAgentIdentity::from(*config) != *identity)
+        || (matches.is_empty()
+            && prior
+                .as_ref()
+                .is_none_or(|ticket| ticket.state != "intent" || ticket.identity() != identity))
+    {
+        return Err("Bound removal actual roster identity is missing or incompatible".into());
+    }
+    let _preparation = crate::utils::codex_home::acquire_preparation(home, &identity.agent_id)?;
+    let profile = profile(home, &identity.agent_id)?;
+    ledger::admit_bound_removal(identity, generation, &profile, || {
+        heartbeat.hold_for_removal("admit bound removal", &identity.agent_id)
+    })?
+    .map(Some)
+    .ok_or_else(|| "Removal classification changed before admission".into())
 }
 
 pub(super) fn seal(
@@ -111,8 +114,8 @@ pub(super) fn seal(
     receipt: &RemovalClosureReceipt,
     home: &Path,
     pre_sql: impl FnOnce() -> Result<(), String>,
-    sql_lease: impl FnOnce() -> Result<(), String>,
-) -> Result<BoundRemovalTicket, String> {
+    sql_lease: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<BoundRemovalTicket, RemovalError> {
     let _preparation = crate::utils::codex_home::acquire_preparation(home, &ticket.agent_id)?;
     let profile = profile(home, &ticket.agent_id)?;
     if roster(home)?
@@ -129,8 +132,8 @@ pub(super) fn complete(
     ticket: &BoundRemovalTicket,
     home: &Path,
     pre_sql: impl FnOnce() -> Result<(), String>,
-    sql_lease: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    sql_lease: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<(), RemovalError> {
     let _preparation = crate::utils::codex_home::acquire_preparation(home, &ticket.agent_id)?;
     let profile = profile(home, &ticket.agent_id)?;
     let saved = roster(home)?;
@@ -217,23 +220,25 @@ pub(super) async fn retry<R: tauri::Runtime>(
         state
             .interactions
             .delete_agent_durable_state_fenced(&agent_id, move || {
-                complete(
-                    &delete_ticket,
-                    &delete_home,
-                    || {
-                        tauri::async_runtime::block_on(validate_no_replacement(
-                            &delete_admission,
-                            &delete_app,
-                            &delete_ticket,
-                        ))
-                    },
-                    || {
-                        delete_admission
-                            .authority
-                            .lifecycle_heartbeat
-                            .ensure_active("retry bound SQL")
-                    },
-                )
+                repeat_contended(|| {
+                    complete(
+                        &delete_ticket,
+                        &delete_home,
+                        || {
+                            tauri::async_runtime::block_on(validate_no_replacement(
+                                &delete_admission,
+                                &delete_app,
+                                &delete_ticket,
+                            ))
+                        },
+                        || {
+                            delete_admission
+                                .authority
+                                .lifecycle_heartbeat
+                                .hold_for_removal("retry bound SQL", &delete_ticket.agent_id)
+                        },
+                    )
+                })
             })
             .await
             .map_err(|error| pending(&ticket, error))?;
@@ -285,7 +290,7 @@ pub(crate) fn recover_bound_removals() -> Result<(), String> {
         if ticket.state != "closure_proved" {
             continue;
         }
-        match complete(&ticket, &home, || Ok(()), || Ok(())) {
+        match complete(&ticket, &home, || Ok(()), || Ok(None)) {
             Ok(()) => {
                 // The durable done receipt remains even if physical cleanup is
                 // busy or detects a changed profile. No roster is recreated.
