@@ -16,7 +16,7 @@ export interface AgentPowerFailure {
 
 function failureReason(error: unknown): AgentPowerFailureReason {
   const message = String(error);
-  if (/earlier runtime stop is still unconfirmed|exact old-provider exit evidence/.test(message)) {
+  if (/earlier runtime stop is still unconfirmed|previous runtime stopped before resuming|exact old-provider exit evidence/.test(message)) {
     return "unverified";
   }
   return message.includes("saved conversation is in use") ? "busy" : "other";
@@ -25,8 +25,7 @@ function failureReason(error: unknown): AgentPowerFailureReason {
 /**
  * Pause and start agents, and keep the last failure of each agent visible.
  *
- * Calls for one agent can overlap. Only the latest one may report a failure,
- * and a success clears a failure of the same action whichever call came first.
+ * Calls for one agent can overlap. Only the latest one decides what is shown.
  * The backend error can contain internal owner IDs, so it goes to the console
  * and the failure carries only its kind.
  */
@@ -49,9 +48,6 @@ export function useAgentPowerActions(
     setFailures(others);
     try {
       await command(session_id);
-      setFailures((current) => current.filter(
-        (failure) => failure.session_id !== session_id || failure.action !== action,
-      ));
     } catch (error) {
       console.error(error);
       if (latest.current.get(session_id) !== request) return;
