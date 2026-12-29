@@ -1,3 +1,6 @@
+mod owner_peer;
+pub(super) use owner_peer::is_owner_peer;
+
 use std::future::Future;
 use std::io;
 use std::time::Duration;
@@ -15,7 +18,13 @@ pub(super) async fn serve(
 ) -> io::Result<()> {
     serve_with_factory(
         first_server,
-        || std::future::ready(ServerOptions::new().create(pipe_name)),
+        || {
+            std::future::ready(
+                ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(pipe_name),
+            )
+        },
         dispatch,
     )
     .await

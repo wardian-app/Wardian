@@ -6,6 +6,7 @@ pub(crate) mod automation_reservation;
 mod hold_release;
 mod operator;
 pub(crate) mod owner_roster_proof;
+mod pause_recovery;
 mod pi_startup;
 use pi_startup::pi_output_has_startup_ready_prompt;
 
@@ -121,6 +122,7 @@ pub(crate) fn claim_control_endpoint() -> std::io::Result<ControlEndpointClaim> 
     run_in_tokio_runtime(|| {
         ServerOptions::new()
             .first_pipe_instance(true)
+            .reject_remote_clients(true)
             .create(&pipe_name)
     })
 }
@@ -177,7 +179,9 @@ async fn run_control_server(
     windows_pipe::serve(&pipe_name, first_server, move |server| {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle_connection(server, app_handle).await {
+            if let Err(error) =
+                handle_connection(server, app_handle, windows_pipe::is_owner_peer).await
+            {
                 crate::utils::logging::log_debug(&format!(
                     "[Wardian] control request failed: {error}"
                 ));
@@ -200,7 +204,7 @@ async fn run_control_server(
         let (stream, _) = listener.accept().await?;
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle_connection(stream, app_handle).await {
+            if let Err(error) = handle_connection(stream, app_handle, is_unix_owner_peer).await {
                 crate::utils::logging::log_debug(&format!(
                     "[Wardian] control request failed: {error}"
                 ));
@@ -209,7 +213,20 @@ async fn run_control_server(
     }
 }
 
-async fn handle_connection<T>(stream: T, app: AppHandle) -> std::io::Result<()>
+#[cfg(unix)]
+fn is_unix_owner_peer(stream: &tokio::net::UnixStream) -> bool {
+    // SAFETY: geteuid reads the current effective OS principal.
+    let owner = unsafe { libc::geteuid() };
+    stream
+        .peer_cred()
+        .is_ok_and(|credentials| credentials.uid() == owner)
+}
+
+async fn handle_connection<T>(
+    stream: T,
+    app: AppHandle,
+    is_owner_peer: fn(&T) -> bool,
+) -> std::io::Result<()>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -217,7 +234,7 @@ where
     let mut line = String::new();
     reader.read_line(&mut line).await?;
 
-    let result = dispatch_request(&line, &app).await;
+    let result = dispatch_request(&line, &app, || is_owner_peer(reader.get_ref())).await;
 
     let payload = match result {
         Ok(json) => json,
@@ -231,9 +248,23 @@ where
     Ok(())
 }
 
-async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, ControlError> {
+async fn dispatch_request(
+    line: &str,
+    app: &AppHandle,
+    is_owner_peer: impl FnOnce() -> bool,
+) -> Result<String, ControlError> {
     let req = serde_json::from_str::<ControlRequest>(line)
         .map_err(|e| ControlError::bad_request(format!("malformed control request JSON: {e}")))?;
+    if matches!(
+        req,
+        ControlRequest::AgentPauseRecoveryStatus { .. } | ControlRequest::AgentRecoverPause { .. }
+    ) && !is_owner_peer()
+    {
+        return Err(ControlError::coded(
+            "pause_recovery_owner_required",
+            "Pause recovery requires a local peer with the Desktop owner's OS identity",
+        ));
+    }
 
     match req {
         ControlRequest::ControllerMessaging {
@@ -424,6 +455,8 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
         | ControlRequest::OwnerRosterProof { .. }
         | ControlRequest::RemoteClientPairingOffer { .. }
         | ControlRequest::AgentReleaseHold { .. }
+        | ControlRequest::AgentPauseRecoveryStatus { .. }
+        | ControlRequest::AgentRecoverPause { .. }
         | ControlRequest::AgentAdoptArchive { .. }
         | ControlRequest::AgentArchiveVacancy { .. }
         | ControlRequest::AgentRestart { .. }

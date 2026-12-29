@@ -256,6 +256,10 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
         Some(AgentCommand::Restart { target }) => agent_control::restart(target),
         Some(AgentCommand::NewSession { target }) => agent_control::new_session(target),
         Some(AgentCommand::ReleaseHold(args)) => agent_control::release_hold(args),
+        Some(AgentCommand::PauseRecoveryStatus { agent_id }) => {
+            agent_control::pause_recovery_status(agent_id)
+        }
+        Some(AgentCommand::RecoverPause(args)) => agent_control::recover_pause(args),
         Some(AgentCommand::AdoptArchive(args)) => agent_control::adopt_archive(args),
         Some(AgentCommand::ArchiveVacancy(args)) => agent_control::archive_vacancy(args),
         Some(AgentCommand::Pause { target }) => agent_control::pause(target),

@@ -44,6 +44,10 @@ pub(super) async fn dispatch(
         request @ ControlRequest::AgentReleaseHold { .. } => {
             hold_release::dispatch(request, app).await
         }
+        request @ (ControlRequest::AgentPauseRecoveryStatus { .. }
+        | ControlRequest::AgentRecoverPause { .. }) => {
+            super::pause_recovery::dispatch(request, app).await
+        }
         request @ ControlRequest::AgentAdoptArchive { .. } => {
             archive_adoption::dispatch(request, app).await
         }

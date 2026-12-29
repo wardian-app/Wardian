@@ -804,6 +804,44 @@ lease and audit before deciding whether to retry. See
 [PTY lifecycle recovery](../developer/pty-lifecycle.md) for the conservative
 verification boundary.
 
+For a **Stop unconfirmed** Codex agent stranded across a Desktop restart with
+no bound Pause hold, inspect the exact target without changing it:
+
+```bash
+wardian agent pause-recovery-status <agent-uuid>
+```
+
+The old Pause row identifies the host and runtime generation. It does not
+record the original Codex thread. First obtain evidence linking that exact
+agent, revision, host and generation to the original Codex thread, and verify
+exit of its writer and every descendant writer. The saved conversation is
+only a conflict check. A Desktop restart, expired lease, absent PID or empty
+process scan is insufficient. If the historical identity or exit cannot be
+established independently, keep the agent in **Stop unconfirmed**.
+
+Use the exact tuple, the independently identified thread, and an opaque
+reference to that evidence:
+
+```bash
+wardian agent recover-pause <agent-uuid> \
+  --revision <revision> --old-host <old-host-uuid> --runtime-generation <generation> \
+  --original-provider-session <original-thread-id> --exit-evidence-ref <evidence-record-id> \
+  --operator-verified-exit
+```
+
+In PowerShell, pass the same arguments on one line. These local commands require
+the running Desktop and the same OS account. Recovery refuses an active owner, uncertain
+process observation, registered stop, or prior-provider hold for the agent or
+its saved conversation. For a bound hold use the exact hold procedure above.
+An unbound hold release cannot confirm the Pause on its own.
+
+The Desktop syncs an authorization-only record to the agent's lifecycle
+history before it confirms the existing Pause. Confirmation does not start
+Codex. If the result reports `pause_projection_pending`, read the status again
+and use **Retry Pause** to refresh the confirmed state. After a transport error
+inspect the exact durable status before considering another attempt. There is
+no offline fallback.
+
 For an explicitly approved interval of a replaced Codex log, `agent adopt-archive`
 records an operator authorization and schedules a fixed archive import. It
 requires the target agent, authorization UUID, saved conversation, provider

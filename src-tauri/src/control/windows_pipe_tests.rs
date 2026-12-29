@@ -89,6 +89,28 @@ impl Drop for TestTasks {
 }
 
 #[tokio::test]
+async fn pause_recovery_pipe_checks_the_principal_of_the_read_request() {
+    let name = unique_pipe();
+    let server = ServerOptions::new()
+        .reject_remote_clients(true)
+        .create(&name)
+        .unwrap();
+    let mut client = ClientOptions::new().open(&name).unwrap();
+    client.write_all(b"fixture\n").await.unwrap();
+    let verified = tokio::time::timeout(Duration::from_secs(2), async {
+        server.connect().await.unwrap();
+        let mut reader = BufReader::new(server);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "fixture\n");
+        is_owner_peer(reader.get_ref())
+    })
+    .await
+    .unwrap();
+    assert!(verified);
+}
+
+#[tokio::test]
 async fn pipe_capacity_and_exclusive_claim_have_distinct_os_errors() {
     let capacity_name = unique_pipe();
     let capacity = ServerOptions::new()

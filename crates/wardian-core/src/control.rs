@@ -71,6 +71,20 @@ pub enum ControlRequest {
         #[serde(default)]
         origin: Option<MessageOrigin>,
     },
+    /// Read the exact ordinary unbound Pause tuple.
+    AgentPauseRecoveryStatus {
+        agent_id: uuid::Uuid,
+    },
+    /// Attest independently verified writer exit for that exact Pause.
+    AgentRecoverPause {
+        agent_id: uuid::Uuid,
+        expected: crate::agent_lifecycle_intent::UnboundPauseRecovery,
+        original_provider_session: String,
+        exit_evidence_ref: String,
+        operator_verified_exit: bool,
+        #[serde(default)]
+        origin: Option<MessageOrigin>,
+    },
     /// Adopt one archive range using recorded operator approval and a stable authorization ID.
     AgentAdoptArchive {
         target: String,
@@ -699,6 +713,24 @@ pub struct TopologyMutationResponse {
 pub struct OkResponse {
     pub schema: u8,
     pub ok: bool,
+}
+
+/// Durable target for an operator to match against independent exit evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentPauseRecoveryStatusResponse {
+    pub schema: u8,
+    pub agent_id: uuid::Uuid,
+    pub pause: crate::agent_lifecycle_intent::UnboundPauseRecovery,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRecoverPauseResponse {
+    pub schema: u8,
+    pub ok: bool,
+    pub agent_id: uuid::Uuid,
+    pub revision: i64,
+    pub authorization_id: String,
+    pub pause_projection_pending: bool,
 }
 
 /// Exact hold released after a durable operator authorization was recorded.

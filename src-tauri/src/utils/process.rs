@@ -1531,11 +1531,14 @@ pub(crate) fn check_codex_process_absence(
         return Err(CodexProcessEvidence::Unavailable);
     }
     let mut system = sysinfo::System::new();
-    system.refresh_processes_specifics(
+    let observed = system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
         true,
         sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
     );
+    if observed == 0 || observed != system.processes().len() {
+        return Err(CodexProcessEvidence::Unavailable);
+    }
     let candidates: Vec<_> = system
         .processes()
         .iter()
@@ -1546,20 +1549,24 @@ pub(crate) fn check_codex_process_absence(
                 .iter()
                 .map(|value| value.to_string_lossy().into_owned())
                 .collect();
-            let codex = name.to_ascii_lowercase().starts_with("codex-")
-                || is_wardian_provider_process_candidate_args("codex", &name, &args);
-            codex.then_some(*pid)
+            is_codex_evidence_candidate(&name, &args).then_some(*pid)
         })
         .collect();
     if candidates.is_empty() {
         return Ok(());
     }
-    system.refresh_processes_specifics(
+    let inspected = system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&candidates),
         true,
         sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::OnlyIfNotSet),
     );
-    for process in candidates.iter().filter_map(|pid| system.process(*pid)) {
+    if inspected != candidates.len() {
+        return Err(CodexProcessEvidence::Unavailable);
+    }
+    for pid in candidates {
+        let process = system
+            .process(pid)
+            .ok_or(CodexProcessEvidence::Unavailable)?;
         let args: Vec<_> = process
             .cmd()
             .iter()
@@ -1573,6 +1580,28 @@ pub(crate) fn check_codex_process_absence(
         check_codex_candidate(agent_id, native_id, &args, &environ)?;
     }
     Ok(())
+}
+
+fn is_codex_evidence_candidate(name: &str, args: &[String]) -> bool {
+    let base = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    base.starts_with("codex-")
+        || is_wardian_provider_process_candidate_args("codex", name, args)
+        || (args.is_empty()
+            && matches!(
+                base.as_str(),
+                "node"
+                    | "node.exe"
+                    | "cmd"
+                    | "cmd.exe"
+                    | "pwsh"
+                    | "pwsh.exe"
+                    | "powershell"
+                    | "powershell.exe"
+            ))
 }
 
 fn check_codex_candidate(
@@ -1754,6 +1783,13 @@ mod tests {
 
     #[test]
     fn spawn_abandon_rejects_positive_or_incomplete_process_evidence() {
+        for wrapper in ["node.exe", "cmd.exe", "powershell.exe", "pwsh"] {
+            assert!(super::is_codex_evidence_candidate(wrapper, &[]));
+            assert!(matches!(
+                super::check_codex_candidate("agent", Some("thread"), &[], &[]),
+                Err(super::CodexProcessEvidence::Unavailable)
+            ));
+        }
         use super::{check_codex_candidate, check_codex_process_absence, CodexProcessEvidence};
 
         let args = ["codex.exe".to_string()];
