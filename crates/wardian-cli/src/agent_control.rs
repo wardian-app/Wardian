@@ -54,6 +54,13 @@ pub(crate) fn validate_output(args: &crate::args::AgentArgs) -> Result<(), CliEr
     Ok(())
 }
 
+pub(crate) fn doctor(target: &str) -> Result<String, CliError> {
+    let response = live::agent_doctor(target).map_err(control_error)?;
+    serde_json::to_string(&response)
+        .map(|json| format!("{json}\n"))
+        .map_err(|error| CliError::generic(error.to_string()))
+}
+
 pub(crate) fn models(provider: &str, force_refresh: bool) -> Result<String, CliError> {
     let catalog = live::agent_models(provider, force_refresh).map_err(control_error)?;
     serde_json::to_string(&catalog)
