@@ -68,6 +68,20 @@ pub(super) async fn monitor<R: tauri::Runtime>(
                 .registration
                 .as_ref()
                 .is_none_or(|value| value.state() == RegistrationPublicationState::COMMITTED);
+            if committed
+                && !cancelled
+                && pause_handoff::pause_owns_runtime(
+                    &state,
+                    &session_id,
+                    &status,
+                    runtime_generation,
+                )
+                .await
+            {
+                // Pause owns the child and its stop from here.
+                let _ = lease.release();
+                return;
+            }
             let bridge_state = startup.borrow_and_update().clone();
             let current = status.lock().map(|value| value.clone()).unwrap_or_default();
             let failed = match bridge_state {

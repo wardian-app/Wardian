@@ -242,8 +242,7 @@ async fn pause_agent_owned(
                 .await;
         }
     }
-    let lifecycle_lease =
-        acquire_agent_lifecycle_transition_lease_for_session(state, &session_id, "pause").await?;
+    let lifecycle_lease = acquire_pause_lease(state, &session_id).await?;
     let lifecycle_guard = lock_agent_lifecycle(state, &session_id).await;
     retire_quiesced_runtime(
         state,
@@ -255,6 +254,30 @@ async fn pause_agent_owned(
         None,
     )
     .await
+}
+
+/// Take the conversation lease for a committed Pause.
+///
+/// The watcher of a runtime that is still starting holds that lease and gives
+/// it up only after it sees this Pause. Wait briefly for that handoff. A lease
+/// that remains belongs to someone else, so the acquisition refuses it.
+pub(crate) async fn acquire_pause_lease(
+    state: &AppState,
+    session_id: &str,
+) -> Result<wardian_core::conversation_lease::PersistedConversationLeaseGuard, String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline
+        && wardian_core::conversation_lease::find_active_conflict(
+            &wardian_core::conversation_lease::load_leases_checked()?,
+            session_id,
+            "",
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .is_some_and(|lease| lease.mode == "lifecycle_transition")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    acquire_agent_lifecycle_transition_lease_for_session(state, session_id, "pause").await
 }
 
 async fn await_registered_pause_stops(session_id: &str, revision: i64) -> Result<(), String> {
