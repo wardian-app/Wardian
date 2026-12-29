@@ -3587,6 +3587,39 @@ describe("Sidebar Navigation", () => {
 // ── Agent Off State Tests ──────────────────────────────────────────────
 
 describe("Agent Off State Operations", () => {
+  it("shows a failed pause without internal owner details and clears it when a retry succeeds", async () => {
+    setupDefaultMocks(sampleAgents, defaultClasses);
+    const invokeDefault = mockInvoke.getMockImplementation()!;
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failing = true;
+    mockInvoke.mockImplementation((command: string, args?: any) =>
+      command === "pause_agent" && failing
+        ? Promise.reject("cannot pause agent Alpha while its saved conversation is in use by agent_lifecycle clear:owner-id (lifecycle_transition)")
+        : invokeDefault(command, args));
+    await act(async () => {
+      render(<App />);
+    });
+    const pauseAlpha = async () => {
+      const row = (await screen.findByText("Alpha", { selector: "p" })).closest("div.watchlist-row")!;
+      fireEvent.contextMenu(row);
+      await act(async () => {
+        fireEvent.click(await screen.findByTestId("context-pause"));
+      });
+    };
+
+    await pauseAlpha();
+    const notice = await screen.findByTestId("agent-power-failure-notice");
+    expect(notice).toHaveTextContent("could not confirm that Alpha stopped. It may still be running. Another operation is still using its conversation.");
+    expect(notice).not.toHaveTextContent("owner-id");
+    expect(currentAgents.find((agent) => agent.session_id === "agent-1")?.is_off).not.toBe(true);
+
+    failing = false;
+    await pauseAlpha();
+    await waitFor(() => expect(screen.queryByTestId("agent-power-failure-notice")).not.toBeInTheDocument());
+    expect(currentAgents.find((agent) => agent.session_id === "agent-1")?.is_off).toBe(true);
+    consoleError.mockRestore();
+  });
+
   it("keeps a focused paused agent readable, hides it when unfocused, and requires Start to resume", async () => {
     setupDefaultMocks(sampleAgents, defaultClasses);
     await act(async () => {

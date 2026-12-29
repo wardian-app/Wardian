@@ -45,6 +45,11 @@ identify the exact previous writer during recovery.
 conversation remains held after a restart, use the exact
 [previous-owner recovery procedure](../developer/pty-lifecycle.md) before resuming.
 
+You can pause an agent that is still starting, for example after a restart or
+**New Session**. If a pause or start fails, Wardian shows a notice with the agent's
+name and whether another try can help. The notice stays until you dismiss it or
+try the action again.
+
 **Sleep after verified idle** in Agent Configuration saves a preference and
 defaults to **Never**. Automatic sleep is currently inactive. Agent Configuration
 can report whether the running provider has the required idle and restore
