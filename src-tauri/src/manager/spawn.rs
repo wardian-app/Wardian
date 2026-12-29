@@ -331,6 +331,8 @@ impl RegistrationPublicationState {
 }
 
 mod antigravity_status;
+#[path = "spawn/pause_handoff.rs"]
+mod pause_handoff;
 #[path = "spawn/recovery_publication.rs"]
 mod recovery_publication;
 #[path = "spawn/startup_lease.rs"]
@@ -2398,6 +2400,23 @@ fn release_provider_spawn_lease_after_readiness<R: tauri::Runtime>(
                     }
                     break;
                 }
+            }
+            // No readiness wake: the input of a paused runtime is sealed.
+            if committed
+                && pause_handoff::pause_owns_runtime(
+                    &app.state::<AppState>(),
+                    &session_id,
+                    &current_status,
+                    runtime_generation,
+                )
+                .await
+            {
+                if let Err(error) = lease.release() {
+                    log_debug(&format!(
+                        "[Wardian] Startup lease handoff to Pause failed for {session_id}: {error}"
+                    ));
+                }
+                break;
             }
 
             if last_renewal.elapsed() >= PROVIDER_SPAWN_LEASE_HEARTBEAT {
@@ -5995,6 +6014,10 @@ pub async fn resize_pty(
         Err(error) => Err(error.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "spawn/pause_handoff_tests.rs"]
+mod pause_handoff_tests;
 
 #[cfg(test)]
 #[path = "spawn/pi_startup_tests.rs"]
