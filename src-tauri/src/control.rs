@@ -3,9 +3,11 @@ mod agent_spawn;
 mod archive_adoption;
 mod archive_vacancy;
 pub(crate) mod automation_reservation;
+mod connection;
 mod hold_release;
 mod operator;
 pub(crate) mod owner_roster_proof;
+mod pause_recovery;
 mod pi_startup;
 use pi_startup::pi_output_has_startup_ready_prompt;
 
@@ -58,7 +60,6 @@ use tauri::{AppHandle, Emitter, Manager};
 pub(crate) use test_support::deliver_prompt_to_agent;
 #[cfg(test)]
 use test_support::{conversation_delivery_state_is_recordable, record_conversation_delivery};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use wardian_core::control::{
     AgentDoctorResponse, AgentListResponse, AgentResponse, AgentUpdateResponse, AgentWatchResponse,
     AgentWorktreeListResponse, AgentWorktreeMutationResponse, AgentWorktreeSummary, ApprovalAction,
@@ -121,6 +122,7 @@ pub(crate) fn claim_control_endpoint() -> std::io::Result<ControlEndpointClaim> 
     run_in_tokio_runtime(|| {
         ServerOptions::new()
             .first_pipe_instance(true)
+            .reject_remote_clients(true)
             .create(&pipe_name)
     })
 }
@@ -177,7 +179,9 @@ async fn run_control_server(
     windows_pipe::serve(&pipe_name, first_server, move |server| {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle_connection(server, app_handle).await {
+            if let Err(error) =
+                connection::handle(server, app_handle, windows_pipe::is_owner_peer).await
+            {
                 crate::utils::logging::log_debug(&format!(
                     "[Wardian] control request failed: {error}"
                 ));
@@ -200,7 +204,9 @@ async fn run_control_server(
         let (stream, _) = listener.accept().await?;
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle_connection(stream, app_handle).await {
+            if let Err(error) =
+                connection::handle(stream, app_handle, connection::is_unix_owner_peer).await
+            {
                 crate::utils::logging::log_debug(&format!(
                     "[Wardian] control request failed: {error}"
                 ));
@@ -209,32 +215,7 @@ async fn run_control_server(
     }
 }
 
-async fn handle_connection<T>(stream: T, app: AppHandle) -> std::io::Result<()>
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-
-    let result = dispatch_request(&line, &app).await;
-
-    let payload = match result {
-        Ok(json) => json,
-        Err(error) => error_payload(&error)?,
-    };
-    let stream = reader.get_mut();
-    stream.write_all(payload.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await?;
-
-    Ok(())
-}
-
-async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, ControlError> {
-    let req = serde_json::from_str::<ControlRequest>(line)
-        .map_err(|e| ControlError::bad_request(format!("malformed control request JSON: {e}")))?;
-
+async fn dispatch_request(req: ControlRequest, app: &AppHandle) -> Result<String, ControlError> {
     match req {
         ControlRequest::ControllerMessaging {
             request,
@@ -424,6 +405,8 @@ async fn dispatch_request(line: &str, app: &AppHandle) -> Result<String, Control
         | ControlRequest::OwnerRosterProof { .. }
         | ControlRequest::RemoteClientPairingOffer { .. }
         | ControlRequest::AgentReleaseHold { .. }
+        | ControlRequest::AgentPauseRecoveryStatus { .. }
+        | ControlRequest::AgentRecoverPause { .. }
         | ControlRequest::AgentAdoptArchive { .. }
         | ControlRequest::AgentArchiveVacancy { .. }
         | ControlRequest::AgentRestart { .. }

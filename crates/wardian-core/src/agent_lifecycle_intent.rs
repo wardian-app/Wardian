@@ -815,6 +815,11 @@ fn confirm_pause_from_verified_hold(
     Ok(())
 }
 
+mod pause_recovery;
+pub use pause_recovery::{
+    confirm_unbound_pause_recovery, inspect_unbound_pause, UnboundPauseRecovery,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
