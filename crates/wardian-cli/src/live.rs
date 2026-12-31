@@ -51,6 +51,7 @@ enum ControlOperation {
     AgentRestart,
     AgentNewSession,
     AgentReleaseHold,
+    AgentPauseRecovery,
     AgentAdoptArchive,
     AgentArchiveVacancy,
     AgentPause,
@@ -406,6 +407,16 @@ pub fn agent_release_hold(
         }),
     )?;
     serde_json::from_value(value).map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// Submit a local Pause recovery request with no offline fallback.
+pub(crate) fn pause_recovery(request: ControlRequest) -> io::Result<serde_json::Value> {
+    let runtime = build_runtime()?;
+    timeout_block(
+        &runtime,
+        ControlOperation::AgentPauseRecovery,
+        send_request(request),
+    )
 }
 
 /// Submit recorded approval once; retries retain the caller's authorization ID.
@@ -1032,6 +1043,7 @@ fn operation_timeout(operation: &ControlOperation) -> Duration {
         | ControlOperation::AgentRestart
         | ControlOperation::AgentNewSession
         | ControlOperation::AgentReleaseHold
+        | ControlOperation::AgentPauseRecovery
         | ControlOperation::AgentAdoptArchive
         | ControlOperation::AgentArchiveVacancy
         | ControlOperation::AgentPause

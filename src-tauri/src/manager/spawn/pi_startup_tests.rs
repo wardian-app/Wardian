@@ -111,8 +111,14 @@ async fn stale_pi_startup_failure_cannot_stop_or_publish_into_replacement() {
     failure_case(Case::Stale).await;
 }
 
+#[tokio::test]
+async fn committed_pause_takes_over_a_starting_pi_without_stopping_it() {
+    failure_case(Case::Paused).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
+    Paused,
     Normal,
     ObserverCancelled,
     KillFailed,
@@ -241,6 +247,35 @@ async fn failure_case(case: Case) {
             ..Default::default()
         },
     );
+    if case == Case::Paused {
+        wardian_core::agent_lifecycle_intent::record_agent_pause(
+            &config.session_id,
+            None,
+            wardian_core::agent_lifecycle_intent::PauseTarget {
+                host_incarnation: crate::commands::agent::host_incarnation(),
+                runtime_generation: Some(7),
+            },
+        )
+        .unwrap();
+        state
+            .agents
+            .lock()
+            .await
+            .get_mut(&config.session_id)
+            .unwrap()
+            .current_status = Arc::new(Mutex::new("Stop unconfirmed".into()));
+        crate::commands::agent::power::acquire_pause_lease(&state, &config.session_id)
+            .await
+            .expect("Pause takes over the Pi startup lease");
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(signals.kills.load(Ordering::SeqCst), 0);
+        signals.exited.store(true, Ordering::SeqCst);
+        other.exited.store(true, Ordering::SeqCst);
+        return;
+    }
     if case == Case::Unpublished {
         tokio::time::timeout(Duration::from_secs(2), watcher)
             .await

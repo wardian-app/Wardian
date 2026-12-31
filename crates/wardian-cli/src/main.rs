@@ -256,6 +256,10 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
         Some(AgentCommand::Restart { target }) => agent_control::restart(target),
         Some(AgentCommand::NewSession { target }) => agent_control::new_session(target),
         Some(AgentCommand::ReleaseHold(args)) => agent_control::release_hold(args),
+        Some(AgentCommand::PauseRecoveryStatus { agent_id }) => {
+            agent_control::pause_recovery_status(agent_id)
+        }
+        Some(AgentCommand::RecoverPause(args)) => agent_control::recover_pause(args),
         Some(AgentCommand::AdoptArchive(args)) => agent_control::adopt_archive(args),
         Some(AgentCommand::ArchiveVacancy(args)) => agent_control::archive_vacancy(args),
         Some(AgentCommand::Pause { target }) => agent_control::pause(target),
@@ -283,7 +287,7 @@ fn handle_agent(args: AgentArgs) -> Result<String, CliError> {
             model.as_deref(),
             reasoning_effort.as_deref(),
         ),
-        Some(AgentCommand::Doctor { target }) => handle_agent_doctor(target),
+        Some(AgentCommand::Doctor { target }) => agent_control::doctor(target),
         Some(AgentCommand::Clone { target, name }) => {
             handle_agent_clone(target, name.as_deref(), &args)
         }
@@ -336,13 +340,6 @@ fn handle_agent_delete(target: &str, confirm_name: &str, force: bool) -> Result<
         }))
         .unwrap()
     ))
-}
-
-fn handle_agent_doctor(target: &str) -> Result<String, CliError> {
-    let response = live::agent_doctor(target).map_err(control_error)?;
-    serde_json::to_string(&response)
-        .map(|json| format!("{json}\n"))
-        .map_err(|error| CliError::generic(error.to_string()))
 }
 
 fn handle_agent_clone(

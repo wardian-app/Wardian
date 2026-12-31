@@ -353,9 +353,17 @@ fn validate_history_tail(file: &mut (impl Read + Seek)) -> Result<(), String> {
 /// Preserve all prior bytes. Only the tail and new record are bounded; total
 /// history size never requires truncation or archival to authorize release.
 fn append_authorization(home: &Path, authorization: &Authorization) -> Result<(), String> {
+    append_lifecycle_authorization(home, &authorization.hold.agent_id, authorization)
+}
+
+pub(super) fn append_lifecycle_authorization(
+    home: &Path,
+    agent_id: &str,
+    authorization: &impl Serialize,
+) -> Result<(), String> {
     let path = home
         .join("agents")
-        .join(&authorization.hold.agent_id)
+        .join(agent_id)
         .join("lifecycle-history.jsonl");
     let mut body = serde_json::to_vec(authorization).map_err(|error| error.to_string())?;
     body.push(b'\n');

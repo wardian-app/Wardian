@@ -1372,6 +1372,27 @@ pub struct ReleaseHoldArgs {
     pub operator_verified_exit: bool,
 }
 
+/// Verify closure of the exact old Codex writer before running this command.
+#[derive(Debug, Args)]
+pub struct RecoverPauseArgs {
+    /// Exact Wardian agent UUID.
+    pub agent_id: String,
+    #[arg(long)]
+    pub revision: i64,
+    #[arg(long)]
+    pub old_host: String,
+    #[arg(long)]
+    pub runtime_generation: u64,
+    /// Original Codex thread identified by independent evidence, before the upgrade.
+    #[arg(long)]
+    pub original_provider_session: String,
+    /// Record linking the exact old Pause tuple to that thread and all writer exits.
+    #[arg(long)]
+    pub exit_evidence_ref: String,
+    #[arg(long, required = true)]
+    pub operator_verified_exit: bool,
+}
+
 /// Explicit authorization from recorded user approval for an exact archive range.
 #[derive(Debug, Args)]
 pub struct AdoptArchiveArgs {
@@ -1488,6 +1509,10 @@ pub enum AgentCommand {
     NewSession { target: String },
     /// Release one legacy hold after explicit operator verification of old-provider exit.
     ReleaseHold(ReleaseHoldArgs),
+    /// Show the exact old host and runtime of an ordinary unbound Codex Pause.
+    PauseRecoveryStatus { agent_id: String },
+    /// Confirm an exact old unbound Codex Pause after independent writer-exit verification.
+    RecoverPause(RecoverPauseArgs),
     /// Adopt one archive range using explicit recorded user approval.
     AdoptArchive(AdoptArchiveArgs),
     /// Inspect an archive sequence vacancy or authorize an evidence-gated repair.
@@ -2779,6 +2804,45 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn recover_pause_requires_exact_tuple_and_attestation() {
+        let mut args = vec![
+            "wardian",
+            "agent",
+            "recover-pause",
+            "00000000-0000-0000-0000-000000000001",
+            "--revision",
+            "1",
+            "--old-host",
+            "00000000-0000-0000-0000-000000000002",
+            "--runtime-generation",
+            "2",
+            "--original-provider-session",
+            "thread-id",
+            "--exit-evidence-ref",
+            "verified-record",
+        ];
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.push("--operator-verified-exit");
+        let Command::Agent(agent) = Cli::try_parse_from(&args).unwrap().command else {
+            panic!("expected Agent command")
+        };
+        assert!(
+            matches!(agent.command, Some(AgentCommand::RecoverPause(recovery))
+            if recovery.revision == 1 && recovery.runtime_generation == 2
+            && recovery.operator_verified_exit)
+        );
+        args.drain(12..14);
+        assert!(Cli::try_parse_from(&args).is_err());
+        assert!(Cli::try_parse_from([
+            "wardian",
+            "agent",
+            "pause-recovery-status",
+            "00000000-0000-0000-0000-000000000001"
+        ])
+        .is_ok());
     }
 
     #[test]

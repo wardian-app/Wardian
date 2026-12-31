@@ -60,6 +60,8 @@ import {
 import { AppShell } from "../layout/AppShell";
 import { AgentResourceContext } from "../features/agents/AgentResourceContext";
 import { runNewSessionAction } from "../features/agents/newSessionAction";
+import { AgentPowerFailureNotice } from "../features/agents/AgentPowerFailureNotice";
+import { useAgentPowerActions } from "../features/agents/useAgentPowerActions";
 import {
   useAgentResourceController,
   type AgentStatusTransition,
@@ -1089,21 +1091,10 @@ function AppBody() {
     } catch (e) { console.error(e); }
   }
 
-  const onPause = async (id: string) => {
-    try {
-      await agentResources.pause_agent(id);
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const onRestart = async (id: string) => {
-    try {
-      await agentResources.resume_agent(id);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+  const { failures: powerFailures, dismissFailures, onPause, onRestart } = useAgentPowerActions(
+    agentResources.pause_agent,
+    agentResources.resume_agent,
+  );
 
   const onClear = async (id: string) => {
     await runNewSessionAction(agentResources.clear_agent, id);
@@ -1829,8 +1820,9 @@ function AppBody() {
       titlebarTelemetryVisible={resolvedTitlebarTelemetryVisible}
         />}
 
-        status={workbenchNotice || (updateAvailable && !updateNoticeDismissed) ? (
+        status={workbenchNotice || powerFailures.length > 0 || (updateAvailable && !updateNoticeDismissed) ? (
           <>
+            <AgentPowerFailureNotice failures={powerFailures} agents={agents} onDismiss={dismissFailures} />
             {workbenchNotice ? (
               <div
                 role="status"

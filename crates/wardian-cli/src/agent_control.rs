@@ -9,8 +9,22 @@ pub(crate) use archive_vacancy::archive_vacancy;
 /// Archive repair must bypass startup migrations, including when live control is unavailable.
 pub(crate) fn dispatch_early(command: &crate::args::Command) -> Option<i32> {
     if let crate::args::Command::Agent(args) = command {
-        if let Some(crate::args::AgentCommand::ArchiveVacancy(args)) = &args.command {
-            return Some(crate::finish(archive_vacancy(args)));
+        use crate::args::AgentCommand;
+        match &args.command {
+            Some(AgentCommand::ArchiveVacancy(args)) => {
+                return Some(crate::finish(archive_vacancy(args)))
+            }
+            Some(AgentCommand::PauseRecoveryStatus { agent_id }) => {
+                return Some(crate::finish(
+                    validate_output(args).and_then(|()| pause_recovery_status(agent_id)),
+                ))
+            }
+            Some(AgentCommand::RecoverPause(recovery)) => {
+                return Some(crate::finish(
+                    validate_output(args).and_then(|()| recover_pause(recovery)),
+                ))
+            }
+            _ => {}
         }
     }
     crate::early_commands::dispatch(command)
@@ -38,6 +52,13 @@ pub(crate) fn validate_output(args: &crate::args::AgentArgs) -> Result<(), CliEr
         ));
     }
     Ok(())
+}
+
+pub(crate) fn doctor(target: &str) -> Result<String, CliError> {
+    let response = live::agent_doctor(target).map_err(control_error)?;
+    serde_json::to_string(&response)
+        .map(|json| format!("{json}\n"))
+        .map_err(|error| CliError::generic(error.to_string()))
 }
 
 pub(crate) fn models(provider: &str, force_refresh: bool) -> Result<String, CliError> {
@@ -85,6 +106,44 @@ pub(crate) fn release_hold(args: &crate::args::ReleaseHoldArgs) -> Result<String
         args.operator_verified_exit,
     )
     .map_err(control_error)?;
+    serde_json::to_string(&response)
+        .map(|json| format!("{json}\n"))
+        .map_err(|error| CliError::generic(error.to_string()))
+}
+
+pub(crate) fn pause_recovery_status(agent_id: &str) -> Result<String, CliError> {
+    let agent_id = agent_id
+        .parse()
+        .map_err(|_| CliError::generic("Expected exact agent UUID"))?;
+    pause_recovery(wardian_core::control::ControlRequest::AgentPauseRecoveryStatus { agent_id })
+}
+
+pub(crate) fn recover_pause(args: &crate::args::RecoverPauseArgs) -> Result<String, CliError> {
+    let agent_id = args
+        .agent_id
+        .parse()
+        .map_err(|_| CliError::generic("Expected exact agent UUID"))?;
+    let old_host = args
+        .old_host
+        .parse()
+        .map_err(|_| CliError::generic("Expected old host UUID"))?;
+    pause_recovery(wardian_core::control::ControlRequest::AgentRecoverPause {
+        agent_id,
+        expected: wardian_core::agent_lifecycle_intent::UnboundPauseRecovery {
+            revision: args.revision,
+            old_host,
+            runtime_generation: args.runtime_generation,
+            stop_confirmed: false,
+        },
+        original_provider_session: args.original_provider_session.clone(),
+        exit_evidence_ref: args.exit_evidence_ref.clone(),
+        operator_verified_exit: args.operator_verified_exit,
+        origin: live::require_current_message_origin().ok(),
+    })
+}
+
+fn pause_recovery(request: wardian_core::control::ControlRequest) -> Result<String, CliError> {
+    let response = live::pause_recovery(request).map_err(control_error)?;
     serde_json::to_string(&response)
         .map(|json| format!("{json}\n"))
         .map_err(|error| CliError::generic(error.to_string()))

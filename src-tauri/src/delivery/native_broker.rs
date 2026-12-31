@@ -674,7 +674,7 @@ impl NativeDeliveryBroker {
     /// lease. Pending preparations count as owners; failed launch metadata does
     /// not. Check preparations before published slots so handoff is not missed.
     pub(crate) async fn has_agent_owner(&self, agent_id: &str) -> Result<bool, String> {
-        self.has_agent_owner_matching(agent_id, true).await
+        self.has_agent_owner_matching(agent_id, true, false).await
     }
 
     /// Registered Codex preparations cannot spawn after a Pause at the
@@ -684,13 +684,27 @@ impl NativeDeliveryBroker {
         &self,
         agent_id: &str,
     ) -> Result<bool, String> {
-        self.has_agent_owner_matching(agent_id, false).await
+        self.has_agent_owner_matching(agent_id, false, false).await
+    }
+
+    /// Keep new Codex preparations out while the local recovery owner verifies
+    /// vacancy and commits stop evidence. Existing preparations are a veto.
+    pub(crate) async fn fence_vacant_codex_for_pause_recovery(
+        &self,
+        agent_id: &str,
+    ) -> Result<CodexStopAdmission, String> {
+        let fence = self.fence_codex_start_for_pause(agent_id)?;
+        if self.has_agent_owner_matching(agent_id, true, true).await? {
+            return Err("A live, preparing, or stopping native owner still exists".into());
+        }
+        Ok(fence)
     }
 
     async fn has_agent_owner_matching(
         &self,
         agent_id: &str,
         include_registered: bool,
+        owns_stop_fence: bool,
     ) -> Result<bool, String> {
         {
             let revisions = self
@@ -712,7 +726,7 @@ impl NativeDeliveryBroker {
                 .stopping
                 .lock()
                 .map_err(|_| "Could not inspect stopping Codex ownership")?;
-            if stopping.contains_key(agent_id) {
+            if stopping.get(agent_id).copied().unwrap_or_default() > (owns_stop_fence as usize) {
                 return Ok(true);
             }
         }
@@ -4128,6 +4142,38 @@ mod agent_owner_tests {
             !broker.has_agent_owner("agent").await.unwrap(),
             "an unused owner gate does not own a runtime"
         );
+    }
+
+    #[tokio::test]
+    async fn pause_recovery_fence_preserves_native_vacancy_until_dropped() {
+        let broker = NativeDeliveryBroker::new();
+        let pending = broker
+            .codex_creations
+            .register("agent", 2, CodexCreationKind::Attached)
+            .unwrap();
+        assert!(broker
+            .fence_vacant_codex_for_pause_recovery("agent")
+            .await
+            .is_err());
+        drop(pending);
+
+        let recovery = broker
+            .fence_vacant_codex_for_pause_recovery("agent")
+            .await
+            .unwrap();
+        assert!(broker
+            .fence_vacant_codex_for_pause_recovery("agent")
+            .await
+            .is_err());
+        assert!(broker
+            .codex_creations
+            .register("agent", 3, CodexCreationKind::Attached)
+            .is_err());
+        drop(recovery);
+        assert!(broker
+            .codex_creations
+            .register("agent", 3, CodexCreationKind::Attached)
+            .is_ok());
     }
 
     #[tokio::test]
