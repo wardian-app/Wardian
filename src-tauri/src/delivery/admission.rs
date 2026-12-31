@@ -18,6 +18,11 @@ pub(crate) struct AutomationTaskFence {
     deadline: Instant,
     cancellation_marker: Option<PathBuf>,
     closed: Arc<AtomicBool>,
+    target: Option<crate::control::LiveConversation>,
+    deadline_ms: i64,
+    detached: bool,
+    claim: Option<(String, String)>,
+    contention: Arc<tokio::sync::Notify>,
 }
 
 impl AutomationTaskFence {
@@ -31,20 +36,164 @@ impl AutomationTaskFence {
             deadline,
             cancellation_marker,
             closed: Arc::new(AtomicBool::new(false)),
+            target: None,
+            deadline_ms: i64::MAX,
+            detached: false,
+            claim: None,
+            contention: Arc::default(),
         }
     }
 
+    pub(crate) fn bind(
+        mut self,
+        target: crate::control::LiveConversation,
+        deadline_ms: i64,
+    ) -> Self {
+        self.deadline_ms = deadline_ms;
+        self.target = Some(target);
+        self
+    }
+
+    pub(crate) fn for_claim(
+        mut self,
+        claim: &wardian_core::db::agent_messaging::TaskClaim,
+    ) -> Self {
+        self.claim = Some((claim.record.id.clone(), claim.token.clone()));
+        self
+    }
+
+    /// Only at a physical write, outside the database transactions that
+    /// create and select the interaction.
+    pub(crate) fn still_owned(&self) -> bool {
+        use wardian_core::db::agent_messaging as store;
+        self.claim.as_ref().is_none_or(|(id, token)| {
+            store::with_db(|conn| {
+                store::host_write_current(conn, id, token, self.generation, self.deadline_ms)
+            })
+            .unwrap_or(false)
+        }) && self.permitted()
+    }
+
+    pub(crate) fn detached(mut self) -> Self {
+        self.detached = true;
+        self
+    }
+
+    pub(crate) fn window(
+        &self,
+        mode: wardian_core::db::agent_messaging::HostTaskMode,
+    ) -> Result<wardian_core::db::agent_messaging::HostAdmission, &'static str> {
+        let revision = match &self.target {
+            Some(target) => target
+                .revision
+                .clone()
+                .map_err(|_| "Lifecycle unavailable")?,
+            #[cfg(test)]
+            None => None,
+            #[cfg(not(test))]
+            None => return Err("Missing selected live conversation"),
+        };
+        Ok(wardian_core::db::agent_messaging::HostAdmission {
+            mode,
+            deadline_ms: self.deadline_ms,
+            revision,
+        })
+    }
+
     pub(crate) fn is_open(&self) -> bool {
-        !self.closed.load(Ordering::Acquire)
+        self.write_allowed(None)
+    }
+
+    pub(crate) fn write_allowed(&self, fenced_generation: Option<u64>) -> bool {
+        self.acquire_write(fenced_generation).is_ok()
+    }
+
+    pub(crate) fn acquire_write(
+        &self,
+        fenced_generation: Option<u64>,
+    ) -> Result<Option<crate::control::LiveWritePermit>, &'static str> {
+        if !self.permitted() {
+            return Err("automation_task_closed");
+        }
+        let Some(target) = &self.target else {
+            return Ok(None);
+        };
+        match target.acquire_write(self.detached, fenced_generation) {
+            Ok(permit) if self.still_owned() => Ok(Some(permit)),
+            Err("automation_task_contended") => {
+                // Wake is only a hint. The monitor must see this exact ID at
+                // the durable pending head after a proven prewrite release.
+                self.contention.notify_one();
+                Err("automation_task_contended")
+            }
+            _ => Err("automation_task_closed"),
+        }
+    }
+
+    /// Called under the mailbox transaction. The store checks the persisted
+    /// revision and deadline on this same connection, never recursively.
+    pub(crate) fn claimable(&self) -> bool {
+        if !self.permitted() {
+            return false;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return true;
+        };
+        match target.current() {
+            Ok(true) => true,
+            Ok(false) => {
+                // The worker may otherwise exit with an empty queue while
+                // the recipient stays Idle. Preserve one wake across the race
+                // between scheduling that worker and awaiting its decision.
+                self.contention.notify_one();
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) async fn wait_for_contention(&self) {
+        self.contention.notified().await;
+    }
+
+    // The admission transaction already owns the exact configuration guard.
+    pub(crate) fn permitted(&self) -> bool {
+        !self.is_closed()
             && Instant::now() < self.deadline
+            && chrono::Utc::now().timestamp_millis() < self.deadline_ms
             && self
                 .cancellation_marker
                 .as_ref()
                 .is_none_or(|path| matches!(path.try_exists(), Ok(false)))
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// OpenCode's native dispatch record is single-use. A contended automation
+/// must defer while it is still Queued, before reserving the HTTP message ID.
+pub(crate) enum HttpWriteAuthority<'a> {
+    Remote(&'a crate::remote::client_messages::ClientSendAuthority),
+    Automation(
+        &'a AutomationTaskFence,
+        Option<crate::control::LiveWritePermit>,
+    ),
+}
+
+impl<'a> HttpWriteAuthority<'a> {
+    pub(crate) fn prepare(authority: &'a ProviderWriteAuthority) -> Result<Self, &'static str> {
+        match authority {
+            ProviderWriteAuthority::Remote(client) => Ok(Self::Remote(client)),
+            ProviderWriteAuthority::Automation(fence) => {
+                Ok(Self::Automation(fence, fence.acquire_write(None)?))
+            }
+        }
     }
 }
 

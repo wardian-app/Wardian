@@ -31,9 +31,9 @@ pub(super) async fn submit_codex_task(
         .automation_task_fence(claim)
         .await
         .map_err(|error| CodexSharedError::unsupported(error.to_string()))?;
-    if let Some(fence) = fence.as_ref() {
+    if let Some(fence) = fence {
         client
-            .followup_with_automation_fence(&claim.record.id, context, fence)
+            .followup_with_automation_fence(&claim.record.id, context, &fence.detached())
             .await
     } else {
         client.followup(&claim.record.id, context).await
@@ -138,16 +138,9 @@ pub(super) async fn observe_codex_task(
             "Codex did not report a recognized terminal task outcome.",
         ));
     };
-    if let Some(receipt) =
-        client.task_delivery_receipt(&binding.request_id, &binding.provider_turn_id)
-    {
-        interactions
-            .record_agent_task_delivery_receipt(binding, &receipt)
-            .await
-            .map_err(control_error)?;
-    }
+    let receipt = client.task_delivery_receipt(&binding.request_id, &binding.provider_turn_id);
     let reply = interactions
-        .complete_agent_task_turn(binding, status, &body)
+        .complete_agent_task_turn(binding, status, &body, receipt.as_ref())
         .await
         .map_err(control_error)?;
     Ok((reply, answer))
@@ -169,7 +162,20 @@ pub(super) fn spawn_codex_task_completion(
     binding: store::TaskTurnBinding,
 ) {
     tokio::spawn(async move {
-        match observe_codex_task(&interactions, &client, &binding, Duration::from_secs(900)).await {
+        let result =
+            observe_codex_task(&interactions, &client, &binding, Duration::from_secs(900)).await;
+        // Idle and an explicit reply may both precede the terminal commit.
+        // Restore a consumed peer opportunity only after exact host closure.
+        if let Some(app) = app.as_ref() {
+            match store::with_db(|conn| store::host_turn_settled(conn, &binding)) {
+                Ok(true) => super::super::spawn_pending_tasks(app, &binding.recipient),
+                Ok(false) => {}
+                Err(error) => {
+                    manager::log_debug(&format!("[WARDIAN] host turn settlement: {error}"))
+                }
+            }
+        }
+        match result {
             Ok((Some(reply), _)) => publish_completion(app.as_ref(), &reply),
             Ok((None, _)) => {
                 if let Some(app) = app.as_ref() {

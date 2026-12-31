@@ -1567,6 +1567,7 @@ pub fn run() {
         ) {
             let state = app_handle.state::<AppState>();
             tauri::async_runtime::block_on(async {
+                state.interactions.shutdown_host_tasks().await;
                 if let Err(error) = state.remote_listener.shutdown().await {
                     crate::utils::logging::log_debug(&format!(
                         "Remote gateway exit cleanup: {error}"

@@ -834,120 +834,157 @@ async fn explicit_done_failed_and_blocked_win_over_later_automatic_final() {
 }
 
 #[tokio::test]
-async fn replacement_fences_late_final_and_deletion_wakes_and_rejects_waiter() {
-    // Fresh acknowledged tasks keep deletion evidence independent of the
-    // replacement fence. A surviving roster entry cannot authorize a deleted ID.
-    for deleted in [None, Some(REQUESTER), Some(RECIPIENT)] {
-        scenario(move |fixture| {
-            Box::pin(async move {
-                let binding = fixture.task("invalidated", false).await;
-                {
-                    let observer = observe_codex_task(
-                        &fixture.state.interactions,
-                        &fixture.client,
-                        &binding,
-                        WAIT,
-                    );
-                    let wait = receive(&fixture.state, REQUESTER, 60_000, None, None);
-                    tokio::pin!(observer, wait);
-                    assert_pending(observer.as_mut()).await;
-                    assert_pending(wait.as_mut()).await;
-                    if let Some(id) = deleted {
-                        fixture
-                            .state
-                            .interactions
-                            .delete_agent_durable_state(id)
+async fn replacement_fences_late_final() {
+    assert_invalidated_turn(None).await;
+}
+
+#[tokio::test]
+async fn requester_deletion_wakes_waiter_and_preserves_turn_exclusion() {
+    assert_invalidated_turn(Some(REQUESTER)).await;
+}
+
+#[tokio::test]
+async fn recipient_deletion_rejects_waiter_and_late_final() {
+    assert_invalidated_turn(Some(RECIPIENT)).await;
+}
+
+// Each history starts with its own acknowledged task and isolated database.
+// A surviving roster entry cannot authorize a deleted ID.
+async fn assert_invalidated_turn(deleted: Option<&'static str>) {
+    scenario(move |fixture| {
+        Box::pin(async move {
+            let binding = fixture.task("invalidated", false).await;
+            let admit_host = || {
+                store::with_db(|conn| {
+                    store::admit_host_task(
+                        conn,
+                        ("run", "node"),
+                        RECIPIENT,
+                        "work",
+                        binding.generation,
+                        store::HostAdmission {
+                            mode: store::HostTaskMode::IfVacant,
+                            deadline_ms: i64::MAX,
+                            revision: None,
+                        },
+                    )
+                })
+            };
+            {
+                let observer = observe_codex_task(
+                    &fixture.state.interactions,
+                    &fixture.client,
+                    &binding,
+                    WAIT,
+                );
+                let wait = receive(&fixture.state, REQUESTER, 60_000, None, None);
+                tokio::pin!(observer, wait);
+                assert_pending(observer.as_mut()).await;
+                assert_pending(wait.as_mut()).await;
+                if let Some(id) = deleted {
+                    fixture
+                        .state
+                        .interactions
+                        .delete_agent_durable_state(id)
+                        .await
+                        .unwrap();
+                    if id == REQUESTER {
+                        assert_eq!(admit_host().err().unwrap().code, store::HOST_TASK_BUSY);
+                        assert_eq!(wait.as_mut().await.unwrap_err().code, "unauthorized");
+                    }
+                    assert_eq!(
+                        receive(&fixture.state, id, 0, None, None)
                             .await
-                            .unwrap();
-                        if id == REQUESTER {
-                            assert_eq!(wait.as_mut().await.unwrap_err().code, "unauthorized");
-                        }
-                        assert_eq!(
-                            receive(&fixture.state, id, 0, None, None)
-                                .await
-                                .unwrap_err()
-                                .code,
-                            "unauthorized"
-                        );
-                        let sender = if id == REQUESTER {
-                            RECIPIENT
-                        } else {
-                            REQUESTER
-                        };
-                        let admission = handle_in_state(
+                            .unwrap_err()
+                            .code,
+                        "unauthorized"
+                    );
+                    let sender = if id == REQUESTER {
+                        RECIPIENT
+                    } else {
+                        REQUESTER
+                    };
+                    let admission = handle_in_state(
+                        None,
+                        &fixture.state,
+                        Request::SendMessage {
+                            target: id.into(),
+                            message: "late info".into(),
+                            idempotency_key: None,
+                        },
+                        origin(sender),
+                    )
+                    .await;
+                    assert_eq!(admission.unwrap_err().code, "not_found");
+                } else {
+                    let next = fixture
+                        .state
+                        .interactions
+                        .start_provider_input_generation(
+                            RECIPIENT,
+                            ProviderInputReadiness::Ready,
                             None,
-                            &fixture.state,
-                            Request::SendMessage {
-                                target: id.into(),
-                                message: "late info".into(),
-                                idempotency_key: None,
-                            },
-                            origin(sender),
                         )
                         .await;
-                        assert_eq!(admission.unwrap_err().code, "not_found");
-                    } else {
-                        let next = fixture
-                            .state
-                            .interactions
-                            .start_provider_input_generation(
-                                RECIPIENT,
-                                ProviderInputReadiness::Ready,
-                                None,
-                            )
-                            .await;
-                        assert!(next.generation > binding.generation);
-                        assert!(fixture
-                            .state
-                            .interactions
-                            .claim_agent_task(RECIPIENT, next.generation)
-                            .await
-                            .unwrap()
-                            .is_none());
-                    }
-                    fixture.peer.complete(THREAD, "invalidated", FINAL).await;
-                    let error = observer
-                        .await
-                        .err()
-                        .expect("invalidated task must reject late final");
-                    if deleted != Some(REQUESTER) {
-                        assert_eq!(error.code, "stale_claim");
-                        assert_pending(wait.as_mut()).await;
-                        assert!(receive(&fixture.state, REQUESTER, 0, None, None)
-                            .await
-                            .unwrap()
-                            .messages
-                            .is_empty());
-                    }
-                    if deleted.is_none() {
-                        assert_eq!(
-                            store::with_db(|conn| store::load(conn, &binding.request_id))
-                                .unwrap()
-                                .status,
-                            InteractionStatus::AwaitingReply
-                        );
-                    }
+                    assert!(next.generation > binding.generation);
                     assert!(fixture
                         .state
                         .interactions
-                        .structured_reply(&binding.request_id)
+                        .claim_agent_task(RECIPIENT, next.generation)
                         .await
+                        .unwrap()
                         .is_none());
-                    let replies = store::with_db(|conn| {
-                        Ok(conn.query_row(
-                            "SELECT COUNT(*) FROM structured_replies WHERE request_id=?1",
-                            [&binding.request_id],
-                            |row| row.get::<_, i64>(0),
-                        )?)
-                    })
-                    .unwrap();
-                    assert_eq!(replies, 0);
                 }
-                fixture.assert_no_process_start(1).await;
-            })
+                fixture.peer.complete(THREAD, "invalidated", FINAL).await;
+                let error = observer
+                    .await
+                    .err()
+                    .expect("invalidated task must reject late final");
+                if deleted == Some(REQUESTER) {
+                    let host = admit_host().unwrap();
+                    assert!(store::with_db(|conn| store::expire_pending_host_task(
+                        conn,
+                        &host.record.id
+                    ))
+                    .unwrap()
+                    .is_some());
+                } else {
+                    assert_eq!(error.code, "stale_claim");
+                    assert_pending(wait.as_mut()).await;
+                    assert!(receive(&fixture.state, REQUESTER, 0, None, None)
+                        .await
+                        .unwrap()
+                        .messages
+                        .is_empty());
+                }
+                if deleted.is_none() {
+                    assert_eq!(
+                        store::with_db(|conn| store::load(conn, &binding.request_id))
+                            .unwrap()
+                            .status,
+                        InteractionStatus::AwaitingReply
+                    );
+                }
+                assert!(fixture
+                    .state
+                    .interactions
+                    .structured_reply(&binding.request_id)
+                    .await
+                    .is_none());
+                let replies = store::with_db(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM structured_replies WHERE request_id=?1",
+                        [&binding.request_id],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap();
+                assert_eq!(replies, 0);
+            }
+            fixture.assert_no_process_start(1).await;
         })
-        .await;
-    }
+    })
+    .await;
 }
 
 #[tokio::test]

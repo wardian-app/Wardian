@@ -22,7 +22,7 @@ use wardian_core::temporary_workers::{
 };
 
 type AgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
-type LiveAgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+type LiveAgentRunFuture<'a> = Pin<Box<dyn Future<Output = Result<String, StepError>> + Send + 'a>>;
 const PROVIDER_ADMISSION_WAIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
@@ -75,16 +75,11 @@ pub struct LiveAgentRunSpec {
     pub node: String,
     pub session_id: String,
     pub prompt: String,
-    pub timeout: Duration,
-    pub(super) admission: LiveAdmission,
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) deadline_ms: i64,
+    pub(super) busy_policy: BusyPolicy,
+    pub(super) target: Option<crate::control::LiveConversation>,
     pub(super) inbox_agent: Option<InboxAgentDispatch>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LiveAdmission {
-    Ready,
-    Wait,
-    Queue,
 }
 
 /// Boundary between the executor logic and the real headless runtime. Unit tests
@@ -615,31 +610,71 @@ impl LiveAgentRunner for TauriLiveAgentRunner {
 async fn run_live_agent_prompt(
     app: &tauri::AppHandle,
     spec: LiveAgentRunSpec,
-) -> Result<String, String> {
+) -> Result<String, StepError> {
     let state = app.state::<crate::state::AppState>();
     let cancellation = spec
         .inbox_agent
         .as_ref()
         .map(|agent| agent.run_root.join("cancel.marker"));
-    let deadline = tokio::time::Instant::now() + spec.timeout;
-    let task = admit_live_task_for_run(&state, &spec, cancellation.as_deref(), deadline).await?;
-    crate::control::spawn_agent_messaging_after_restore(app, &spec.session_id);
-    let reply = wait_for_live_agent_reply(
+    let task = admit_live_task_for_run(&state, &spec, cancellation.as_deref()).await?;
+    let waiting = wait_for_live_agent_reply(
         &state,
         task.watch_state,
         task.cursor,
         &task.task_id,
         cancellation.as_deref(),
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-    )
-    .await;
+        spec.deadline
+            .saturating_duration_since(tokio::time::Instant::now()),
+    );
+    let monitor = async {
+        // A Queue visit may sit behind a prior claim whose late reply is
+        // the only wake. Never dispatch it on another conversation.
+        if spec.busy_policy == BusyPolicy::Queue {
+            wait_for_live_turn(&state, &spec.session_id, &task.task_id).await?;
+        }
+        loop {
+            crate::control::spawn_agent_messaging_after_restore(app, &spec.session_id);
+            wait_for_live_retry(&state, &spec.session_id, &task.task_id, &task.permit.0).await?;
+        }
+    };
+    let revoked = async {
+        loop {
+            if state.interactions.host_tasks_stopped() {
+                return Err("Live automation is shutting down".to_owned());
+            }
+            let Some(target) = spec.target.as_ref() else {
+                return Err("Missing live automation target".to_owned());
+            };
+            if chrono::Utc::now().timestamp_millis() >= spec.deadline_ms {
+                return Err("Live automation deadline expired".to_owned());
+            }
+            if !target.lifecycle_current()
+                || target.current().is_err()
+                || state
+                    .interactions
+                    .current_provider_input_generation(&spec.session_id)
+                    .await
+                    != target.generation
+            {
+                return Err("Agent conversation changed during live automation".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let reply = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(spec.deadline) => Err("Live automation deadline expired".to_owned()),
+        result=waiting=>result,
+        result=revoked=>result,
+        result=monitor=>result,
+    };
     match reply {
         Ok(reply) => {
             state
                 .interactions
                 .close_automation_task_fence(&task.task_id)
                 .await;
-            automation_reply_result(&spec.node, reply)
+            automation_reply_result(&spec.node, reply).map_err(StepError::new)
         }
         Err(error) => {
             let withdrawal = state
@@ -651,10 +686,51 @@ async fn run_live_agent_prompt(
                 Ok(false) => "task claim and delivery evidence retained".to_string(),
                 Err(error) => format!("could not withdraw pending task: {error}"),
             };
-            Err(format!(
+            Err(StepError::new(format!(
                 "automation run {} node {} task {}: {error}; {outcome}",
                 spec.run_id, spec.node, task.task_id
-            ))
+            )))
+        }
+    }
+}
+
+/// Only a contended identity check can request a repeat wake. The permit's
+/// original deadline and the outer cancellation/reply wait still apply.
+/// A claimed or uncertain row can never pass the pending-head check.
+async fn wait_for_live_retry(
+    state: &crate::state::AppState,
+    recipient: &str,
+    id: &str,
+    fence: &AutomationTaskFence,
+) -> Result<(), String> {
+    fence.wait_for_contention().await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    wait_for_live_turn(state, recipient, id).await
+}
+
+/// Subscribe before reading the durable head. The worker still has to
+/// win the same transactional claim. The bounded recheck covers missed
+/// notifications from storage recovery outside the desktop.
+async fn wait_for_live_turn(
+    state: &crate::state::AppState,
+    recipient: &str,
+    id: &str,
+) -> Result<(), String> {
+    let mut changes = state.interactions.subscribe_agent_mailbox(recipient).await;
+    loop {
+        if state
+            .interactions
+            .next_dispatchable_task_id(recipient, true)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some(id)
+        {
+            return Ok(());
+        }
+        tokio::select! {
+            changed=changes.changed()=>if changed.is_err() || changes.borrow().deleted {return Err("Live automation recipient unavailable".into())},
+            _=tokio::time::sleep(Duration::from_millis(250))=>{}
         }
     }
 }
@@ -663,7 +739,7 @@ struct AdmittedLiveTask {
     task_id: String,
     watch_state: std::sync::Arc<Mutex<crate::state::AgentWatchState>>,
     cursor: String,
-    _permit: LiveTaskPermit,
+    permit: LiveTaskPermit,
 }
 
 struct LiveTaskPermit(AutomationTaskFence);
@@ -674,133 +750,184 @@ impl Drop for LiveTaskPermit {
     }
 }
 
+type ReadyGuard<'a> = (
+    std::sync::MutexGuard<'a, AgentConfig>,
+    std::sync::MutexGuard<'a, String>,
+);
+
+/// Keep identity and readiness fixed across a synchronous insert. `None` means
+/// that either one is contended or readiness is no longer `expected`.
+fn ready_guard<'a>(
+    target: &crate::control::LiveConversation,
+    config: &'a std::sync::Arc<Mutex<AgentConfig>>,
+    status: &'a Mutex<String>,
+    expected: AgentAdmission,
+    input_blocked: bool,
+) -> Result<Option<ReadyGuard<'a>>, &'static str> {
+    if !target.current()? {
+        return Ok(None);
+    }
+    let Some(identity) = target.lock_current(config)? else {
+        return Ok(None);
+    };
+    let guard = match status.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::sync::TryLockError::Poisoned(_)) => return Err("agent status lock poisoned"),
+    };
+    let latest = AgentAdmission::decide(
+        &wardian_core::identity::normalize_status(&guard),
+        false,
+        input_blocked,
+    );
+    Ok((latest == expected).then_some((identity, guard)))
+}
+
 async fn admit_live_task_for_run(
     state: &crate::state::AppState,
     spec: &LiveAgentRunSpec,
     cancellation: Option<&Path>,
-    deadline: tokio::time::Instant,
-) -> Result<AdmittedLiveTask, String> {
-    let generation = state
-        .interactions
-        .current_provider_input_generation(&spec.session_id)
-        .await
-        .unwrap_or(0);
-    let config_identity = state
-        .agents
-        .lock()
-        .await
-        .get(&spec.session_id)
-        .ok_or_else(|| format!("Agent {} not found", spec.session_id))?
-        .config
-        .clone();
-    let (provider, conversation) = {
-        let config = config_identity
-            .lock()
-            .map_err(|_| "agent config lock poisoned")?;
-        (config.provider.clone(), config.resume_session.clone())
+) -> Result<AdmittedLiveTask, StepError> {
+    use wardian_core::db::agent_messaging::{HostTaskMode, HOST_TASK_BUSY};
+    let mode = if spec.busy_policy == BusyPolicy::Queue {
+        HostTaskMode::Queue
+    } else {
+        HostTaskMode::IfVacant
     };
-    let fence = AutomationTaskFence::new(generation, deadline, cancellation.map(Path::to_path_buf));
+    let target = spec
+        .target
+        .as_ref()
+        .ok_or_else(|| StepError::new("Missing live automation target"))?;
+    let fence = AutomationTaskFence::new(
+        target.generation.unwrap_or(0),
+        spec.deadline,
+        cancellation.map(Path::to_path_buf),
+    )
+    .bind(target.clone(), spec.deadline_ms);
     let permit = LiveTaskPermit(fence.clone());
-    loop {
-        // Check and admit under the lifecycle gate. Only the worker can claim
-        // this pending task later, after checking the active input generation.
-        if cancellation.is_some_and(Path::is_file) {
-            return Err("automation cancelled before live task admission".into());
+    let remaining = || {
+        if state.interactions.host_tasks_stopped() {
+            return Err(StepError::new("Live automation is shutting down"));
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("timed out before live automation task admission".into());
-        }
-        let Some(lifecycle) = state.try_lock_agent_lifecycle(&spec.session_id).await else {
-            tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
-            continue;
-        };
-        let matches_conversation = {
-            let agents = state.agents.lock().await;
-            agents.get(&spec.session_id).is_some_and(|agent| {
-                std::sync::Arc::ptr_eq(&agent.config, &config_identity)
-                    && agent.config.lock().is_ok_and(|config| {
-                        config.provider == provider && config.resume_session == conversation
-                    })
-            })
-        };
-        if !matches_conversation
-            || state
-                .interactions
-                .current_provider_input_generation(&spec.session_id)
-                .await
-                .unwrap_or(0)
-                != generation
-        {
-            return Err("Agent conversation changed before live automation admission".into());
-        }
-        let admission = crate::control::registered_agent_admission(state, &spec.session_id).await?;
-        if admission == AgentAdmission::Ready
-            || (spec.admission == LiveAdmission::Queue
-                && matches!(
-                    admission,
-                    AgentAdmission::Busy
-                        | AgentAdmission::ApprovalRequired
-                        | AgentAdmission::NotReady
-                ))
-        {
-            let watch_state = state
-                .agents
-                .lock()
-                .await
-                .get(&spec.session_id)
-                .ok_or_else(|| format!("Agent {} not found", spec.session_id))?
-                .watch_state
-                .clone();
-            let cursor = watch_state
-                .lock()
-                .map_err(|_| "watch state lock poisoned")?
-                .latest_cursor();
-            let task = admit_live_agent_prompt(&state.interactions, spec, fence).await?;
-            return Ok(AdmittedLiveTask {
-                task_id: task.id,
-                watch_state,
-                cursor,
-                _permit: permit,
-            });
-        }
-        if spec.admission != LiveAdmission::Wait
-            || matches!(
-                admission,
-                AgentAdmission::Dormant | AgentAdmission::Failed | AgentAdmission::LeaseUnavailable
-            )
-        {
-            return Err(format!(
-                "live automation task admission refused: {}",
-                admission.failure_code()
+        if start_cancelled(cancellation) {
+            return Err(StepError::new(
+                "automation cancelled before live task admission",
             ));
         }
-        drop(lifecycle);
-        tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
-    }
-}
+        let left = spec
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() || chrono::Utc::now().timestamp_millis() >= spec.deadline_ms {
+            return Err(StepError::new(
+                "timed out before live automation task admission",
+            ));
+        }
+        Ok(left)
+    };
+    loop {
+        let left = remaining()?;
+        let Some(lifecycle) = state.try_lock_agent_lifecycle(&spec.session_id).await else {
+            tokio::time::sleep(left.min(Duration::from_millis(25))).await;
+            continue;
+        };
+        let (admission, current) =
+            crate::control::registered_agent_admission(state, &spec.session_id)
+                .await
+                .map_err(StepError::new)?;
+        let left = remaining()?;
+        if !target.matches(&current) {
+            return Err(StepError::new(
+                "Agent conversation changed before live automation admission",
+            ));
+        }
 
-async fn admit_live_agent_prompt(
-    interactions: &crate::state::InteractionState,
-    spec: &LiveAgentRunSpec,
-    fence: AutomationTaskFence,
-) -> Result<wardian_core::control::InteractionRecord, String> {
-    interactions
-        .admit_host_automation_task_for_run(
-            &spec.run_id,
-            &spec.node,
-            &spec.session_id,
-            &spec.prompt,
-            fence,
-            || {
-                if let Some(agent) = &spec.inbox_agent {
-                    agent.record();
+        // Recheck the original policy under lifecycle exclusion. This route
+        // cannot switch to a background conversation, even if the agent went off.
+        use AgentAdmission::*;
+        match (admission, spec.busy_policy) {
+            (Ready, _) | (Busy | ApprovalRequired | NotReady, BusyPolicy::Queue) => {}
+            (Busy | ApprovalRequired | NotReady | Leased, BusyPolicy::Wait) => {
+                drop(lifecycle);
+                tokio::time::sleep(left.min(Duration::from_millis(25))).await;
+                continue;
+            }
+            (Busy | ApprovalRequired | NotReady | Leased, BusyPolicy::Skip) => {
+                return Err(StepError::skipped(format!(
+                    "live automation task skipped: {}",
+                    admission.failure_code()
+                )));
+            }
+            _ => {
+                return Err(StepError::new(format!(
+                    "live automation task admission refused: {}",
+                    admission.failure_code()
+                )))
+            }
+        }
+        let (watch_state, status, config) = {
+            let agents = state.agents.lock().await;
+            let agent = agents
+                .get(&spec.session_id)
+                .ok_or_else(|| StepError::new(format!("Agent {} not found", spec.session_id)))?;
+            (
+                agent.watch_state.clone(),
+                agent.current_status.clone(),
+                agent.config.clone(),
+            )
+        };
+        let cursor = watch_state
+            .lock()
+            .map_err(|_| StepError::new("watch state lock poisoned"))?
+            .latest_cursor();
+        // Lifecycle exclusion pins the incarnation, not input readiness.
+        // Status can change while we wait for the mailbox. Never block its
+        // global mutation lock on the per-agent status lock.
+        let task = state
+            .interactions
+            .try_admit_host_automation_task_for_run(
+                (&spec.run_id, &spec.node, mode),
+                &spec.session_id,
+                &spec.prompt,
+                fence.clone(),
+                |input_blocked| ready_guard(target, &config, &status, admission, input_blocked),
+                || {
+                    if let Some(agent) = &spec.inbox_agent {
+                        agent.record();
+                    }
+                },
+            )
+            .await;
+        // A parked worker can leave input Ready long after an earlier
+        // admission. The mailbox transaction, not the readiness observation,
+        // decides which live visit owns the recipient.
+        let task = match task {
+            Ok(admitted) => admitted,
+            Err(error) if error.code == HOST_TASK_BUSY => match spec.busy_policy {
+                BusyPolicy::Wait => None,
+                BusyPolicy::Skip => {
+                    return Err(StepError::skipped(
+                        "live automation task skipped: target_processing",
+                    ))
+                }
+                _ => {
+                    return Err(StepError::new(
+                        "live automation task admission refused: target_processing",
+                    ))
                 }
             },
-        )
-        .await
-        .map(|task| task.record)
-        .map_err(|error| error.to_string())
+            Err(error) => return Err(StepError::new(error.to_string())),
+        };
+        if let Some(task) = task {
+            return Ok(AdmittedLiveTask {
+                task_id: task.record.id,
+                watch_state,
+                cursor,
+                permit,
+            });
+        }
+        drop(lifecycle);
+        tokio::time::sleep(remaining()?.min(Duration::from_millis(25))).await;
+    }
 }
 
 fn automation_reply_result(
@@ -824,7 +951,7 @@ async fn wait_for_live_agent_reply(
     cancellation: Option<&Path>,
     timeout: Duration,
 ) -> Result<wardian_core::control::StructuredReply, String> {
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     loop {
         if let Some(reply) = app_state.interactions.structured_reply(request_id).await {
             return Ok(reply);
@@ -1005,12 +1132,22 @@ impl LiveAgentRunner for FakeLiveAgentRunner {
                     .current_provider_input_generation(&spec.session_id)
                     .await
                     .unwrap_or(0);
-                let fence = AutomationTaskFence::new(
-                    generation,
-                    tokio::time::Instant::now() + spec.timeout,
-                    None,
-                );
-                admit_live_agent_prompt(mailbox, &spec, fence).await?;
+                let fence = AutomationTaskFence::new(generation, spec.deadline, None);
+                mailbox
+                    .admit_host_automation_task_for_run(
+                        &spec.run_id,
+                        &spec.node,
+                        &spec.session_id,
+                        &spec.prompt,
+                        fence,
+                        || {
+                            if let Some(agent) = &spec.inbox_agent {
+                                agent.record();
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(|error| StepError::new(error.to_string()))?;
             } else if let Some(agent) = &spec.inbox_agent {
                 agent.record();
             }
@@ -1301,54 +1438,651 @@ mod tests {
         assert_eq!(reply.status, ReplyStatus::Done);
         assert_eq!(reply.body, "{\"ok\":true}");
     }
+    async fn ready_spec(
+        state: &crate::state::AppState,
+        run: &str,
+        policy: BusyPolicy,
+    ) -> LiveAgentRunSpec {
+        use crate::automation::resolve::{choose_agent_route, PlannedAgentRoute};
+        use wardian_core::models::AgentConversationMode;
+
+        let (first, target) = crate::control::registered_agent_admission(state, "receiver")
+            .await
+            .unwrap();
+        assert_eq!(first, AgentAdmission::Ready);
+        let PlannedAgentRoute::OpenSession(busy_policy) =
+            choose_agent_route(AgentConversationMode::Current, policy, first)
+        else {
+            panic!("ready current conversation must use the live route");
+        };
+        LiveAgentRunSpec {
+            run_id: run.into(),
+            node: "work".into(),
+            session_id: "receiver".into(),
+            prompt: "wait for idle".into(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+            deadline_ms: chrono::Utc::now().timestamp_millis() + 2000,
+            busy_policy,
+            target: Some(target),
+            inbox_agent: None,
+        }
+    }
+
+    async fn idle_receiver() -> crate::state::AppState {
+        let state = crate::state::AppState::new();
+        let agent = crate::control::tests::test_agent("receiver", "Receiver", "Test");
+        *agent.current_status.lock().unwrap() = "Idle".into();
+        state.agents.lock().await.insert("receiver".into(), agent);
+        state
+    }
+
+    fn host_visits() -> Vec<(String, String)> {
+        wardian_core::db::agent_messaging::with_db(|conn| {
+            let mut query = conn.prepare(
+                "SELECT h.run_id,h.interaction_id FROM agent_message_host_tasks h
+                JOIN agent_message_availability a ON a.interaction_id=h.interaction_id
+                WHERE a.recipient='receiver' ORDER BY a.sequence",
+            )?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn live_automation_distinguishes_wait_and_queue_on_the_same_conversation() {
-        use crate::control::test_support::next_pending_task_id;
+    async fn ready_waiters_exclude_each_other_until_the_exact_reply() {
         let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let state = idle_receiver().await;
+        let left = ready_spec(&state, "first", BusyPolicy::Wait).await;
+        let right = ready_spec(&state, "second", BusyPolicy::Wait).await;
+        // Both have selected Ready. Park the real mailbox writer with the
+        // first inside lifecycle exclusion, and keep the worker unscheduled.
+        let gate = state.interactions.hold_mailbox_admission().await;
+        let mut one = std::pin::pin!(admit_live_task_for_run(&state, &left, None));
+        let mut two = std::pin::pin!(admit_live_task_for_run(&state, &right, None));
+        assert!(futures_util::poll!(&mut one).is_pending());
+        assert!(state.try_lock_agent_lifecycle("receiver").await.is_none());
+        assert!(futures_util::poll!(&mut two).is_pending());
+        drop(gate);
+        let first = one.await.unwrap();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(futures_util::poll!(&mut two).is_pending());
+        assert!(state.try_lock_agent_lifecycle("receiver").await.is_some());
+        drop(state.interactions.hold_mailbox_admission().await);
+        let peer = crate::control::tests::test_agent("peer", "Peer", "Test");
+        *peer.current_status.lock().unwrap() = "Idle".into();
+        state.agents.lock().await.insert("peer".into(), peer);
+        let mut peer = ready_spec(&state, "independent", BusyPolicy::Wait).await;
+        peer.session_id = "peer".into();
+        peer.target = Some(
+            crate::control::registered_agent_admission(&state, "peer")
+                .await
+                .unwrap()
+                .1,
+        );
+        let parallel = admit_live_task_for_run(&state, &peer, None).await.unwrap();
+        assert!(state
+            .interactions
+            .expire_pending_host_task(&parallel.task_id)
+            .await
+            .unwrap());
+        for policy in [BusyPolicy::Fail, BusyPolicy::Skip] {
+            let spec = ready_spec(&state, "refused", policy).await;
+            let err = admit_live_task_for_run(&state, &spec, None)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.skipped_reason().is_some(), policy == BusyPolicy::Skip);
+            assert!(err.0.contains("target_processing"));
+        }
+        let claim = state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, first.task_id);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(futures_util::poll!(&mut two).is_pending());
+        state
+            .interactions
+            .finish_agent_task(&claim, "provider_visible")
+            .await
+            .unwrap();
+        assert!(state
+            .interactions
+            .reply_agent_message("other", &first.task_id, ReplyStatus::Done, "wrong")
+            .await
+            .is_err());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(futures_util::poll!(&mut two).is_pending());
+        let mut expected = vec![("first".to_string(), first.task_id.clone())];
+        assert_eq!(host_visits(), expected);
+        state
+            .interactions
+            .reply_agent_message("receiver", &first.task_id, ReplyStatus::Done, "first only")
+            .await
+            .unwrap();
+        let second = two.await.unwrap();
+        assert_ne!(second.task_id, first.task_id);
+        let persisted = wardian_core::db::agent_messaging::with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT host_deadline_ms FROM agent_message_delivery WHERE interaction_id=?1",
+                [&second.task_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+        assert_eq!(persisted, right.deadline_ms);
+        expected.push(("second".into(), second.task_id.clone()));
+        assert_eq!(host_visits(), expected);
+        assert!(state
+            .interactions
+            .expire_pending_host_task(&second.task_id)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_host_reply_finishes_step_but_only_exact_turn_closure_reopens_task_claims() {
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = idle_receiver().await;
+        let mailbox = &state.interactions;
+        let generation = mailbox
+            .start_provider_input_generation(
+                "receiver",
+                wardian_core::control::ProviderInputReadiness::Ready,
+                None,
+            )
+            .await
+            .generation;
+        let spec = ready_spec(&state, "first", BusyPolicy::Wait).await;
+        let first = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        let claim = mailbox
+            .claim_agent_task("receiver", generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, first.task_id);
+        mailbox
+            .prepare_agent_codex_task_root(&claim, "receiver", "session")
+            .await
+            .unwrap();
+        mailbox
+            .reply_agent_message("receiver", &first.task_id, ReplyStatus::Done, "early")
+            .await
+            .unwrap();
+        assert_eq!(
+            mailbox.structured_reply(&first.task_id).await.unwrap().body,
+            "early"
+        );
+        // The workflow can drop its permit even before the provider ACK.
+        drop(first);
+        let fail = ready_spec(&state, "fail", BusyPolicy::Fail).await;
+        assert!(admit_live_task_for_run(&state, &fail, None)
+            .await
+            .err()
+            .unwrap()
+            .0
+            .contains("target_processing"));
+        let queue = ready_spec(&state, "queued", BusyPolicy::Queue).await;
+        let second = admit_live_task_for_run(&state, &queue, None).await.unwrap();
+        let peer = mailbox
+            .admit_agent_message(wardian_core::db::agent_messaging::Admission {
+                sender: "peer",
+                recipient: "receiver",
+                message: "ordinary",
+                idempotency_key: None,
+                task: true,
+                generation,
+            })
+            .await
+            .unwrap()
+            .record
+            .id;
+        assert!(mailbox
+            .claim_exact_background_task("receiver", generation, &peer)
+            .await
+            .unwrap()
+            .is_none());
+        let binding = mailbox
+            .bind_agent_task_turn(&claim, "session", "turn", "start")
+            .await
+            .unwrap();
+        // Poll only the waiter outside this test task's cooperative budget.
+        // A scheduler yield after the preceding mailbox operations must not
+        // look like a missed notification. No time advances between polls.
+        let mut waiting = std::pin::pin!(tokio::task::unconstrained(wait_for_live_turn(
+            &state,
+            "receiver",
+            &second.task_id
+        )));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let mut wrong = binding.clone();
+        wrong.provider_turn_id = "unrelated".into();
+        assert!(mailbox
+            .complete_agent_task_turn(&wrong, ReplyStatus::Done, "other", None)
+            .await
+            .is_err());
+        assert!(mailbox
+            .claim_agent_task("receiver", generation)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(mailbox
+            .claim_exact_background_task("receiver", generation, &peer)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(mailbox
+            .receive_agent_messages("receiver", None, None, 100)
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+
+        assert!(mailbox
+            .complete_agent_task_turn(&binding, ReplyStatus::Done, "later", None)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            mailbox
+                .structured_reply(&binding.request_id)
+                .await
+                .unwrap()
+                .body,
+            "early"
+        );
+        use wardian_core::db::agent_messaging as store;
+        assert!(store::with_db(|conn| store::host_turn_settled(conn, &binding)).unwrap());
+        assert!(matches!(
+            futures_util::poll!(&mut waiting),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(mailbox
+            .expire_pending_host_task(&second.task_id)
+            .await
+            .unwrap());
+        assert_eq!(
+            mailbox
+                .claim_exact_background_task("receiver", generation, &peer)
+                .await
+                .unwrap()
+                .unwrap()
+                .record
+                .id,
+            peer
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncertain_host_survives_restart_and_blocks_queue_handoff() {
+        let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let id = {
+            let state = idle_receiver().await;
+            let spec = ready_spec(&state, "before", BusyPolicy::Wait).await;
+            let first = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+            let claim = state
+                .interactions
+                .claim_agent_task("receiver", 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.record.id, first.task_id);
+            state
+                .interactions
+                .finish_agent_task(&claim, "uncertain")
+                .await
+                .unwrap();
+            assert!(!state
+                .interactions
+                .expire_pending_host_task(&first.task_id)
+                .await
+                .unwrap());
+            first.task_id
+        };
+        let runs = tempfile::tempdir().unwrap();
+        assert!(crate::automation::runs::fail_interrupted_runs(runs.path()).is_empty());
+        let state = idle_receiver().await;
+        let mut wait = ready_spec(&state, "deadline", BusyPolicy::Wait).await;
+        wait.deadline = tokio::time::Instant::now() + Duration::from_millis(75);
+        assert!(admit_live_task_for_run(&state, &wait, None)
+            .await
+            .err()
+            .unwrap()
+            .0
+            .contains("timed out"));
+        let finished = tokio::time::Instant::now();
+        assert!(finished >= wait.deadline && finished <= wait.deadline + Duration::from_millis(2));
+        assert_eq!(host_visits(), vec![("before".to_string(), id.clone())]);
+
+        let spec = ready_spec(&state, "queued", BusyPolicy::Queue).await;
+        let next = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        assert_ne!(next.task_id, id);
+        let mut turn = std::pin::pin!(wait_for_live_turn(&state, "receiver", &next.task_id));
+        assert!(futures_util::poll!(&mut turn).is_pending());
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .is_none());
+        state
+            .interactions
+            .reply_agent_message("receiver", &id, ReplyStatus::Done, "late")
+            .await
+            .unwrap();
+        assert!(matches!(
+            futures_util::poll!(&mut turn),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        let claim = state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, next.task_id);
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(host_visits().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_or_reassigned_receiver_cannot_inherit_a_visit() {
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = idle_receiver().await;
+        let spec = ready_spec(&state, "owner", BusyPolicy::Wait).await;
+        let task = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        let spec = ready_spec(&state, "cancel", BusyPolicy::Wait).await;
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("cancel.marker");
+        let mut cancelled = std::pin::pin!(admit_live_task_for_run(&state, &spec, Some(&marker)));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        std::fs::write(&marker, b"cancelled").unwrap();
+        assert!(cancelled.await.err().unwrap().0.contains("cancelled"));
+        let other = ready_spec(&state, "other", BusyPolicy::Wait).await;
+        let mut waiting = std::pin::pin!(admit_live_task_for_run(&state, &other, None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let agent = state.agents.lock().await.remove("receiver").unwrap();
+        assert!(waiting.await.is_err());
+        agent.config.lock().unwrap().resume_session = Some("different".into());
+        state.agents.lock().await.insert("receiver".into(), agent);
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state
+            .interactions
+            .expire_pending_host_task(&task.task_id)
+            .await
+            .unwrap());
+        assert_eq!(host_visits().len(), 1);
+
+        let spec = ready_spec(&state, "shutdown", BusyPolicy::Wait).await;
+        let _active = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        let mut pending = std::pin::pin!(admit_live_task_for_run(&state, &spec, None));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        state.interactions.shutdown_host_tasks().await;
+        assert!(pending.await.err().unwrap().0.contains("shutting down"));
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(host_visits().len(), 2);
+        assert!(wardian_core::db::agent_messaging::with_db(|conn| {
+            wardian_core::db::agent_messaging::pending_host_visits(conn, "receiver")
+        })
+        .unwrap()
+        .is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_visit_releases_only_after_proven_prewrite_return() {
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = idle_receiver().await;
+        let spec = ready_spec(&state, "expired", BusyPolicy::Wait).await;
+        let first = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        let claim = state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!state
+            .interactions
+            .expire_pending_host_task(&first.task_id)
+            .await
+            .unwrap());
+        let spec = ready_spec(&state, "next", BusyPolicy::Wait).await;
+        let mut waiting = std::pin::pin!(admit_live_task_for_run(&state, &spec, None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        state
+            .interactions
+            .release_agent_message_before_write(&claim)
+            .await
+            .unwrap();
+        let second = waiting.await.unwrap();
+        assert_ne!(second.task_id, first.task_id);
+        drop(second);
+        let spec = ready_spec(&state, "last", BusyPolicy::Wait).await;
+        let third = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        assert_eq!(
+            state
+                .interactions
+                .claim_agent_task("receiver", 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .record
+                .id,
+            third.task_id
+        );
+        assert_eq!(host_visits().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_contention_rearms_only_the_original_pending_head() {
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = idle_receiver().await;
+        let spec = ready_spec(&state, "retry", BusyPolicy::Wait).await;
+        let task = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        let retry = || wait_for_live_retry(&state, "receiver", &task.task_id, &task.permit.0);
+        // The worker observes a transient miss before its caller even
+        // starts waiting for a retry. There is no subsequent status event.
+        let roster = state.agents.lock().await;
+        assert!(state
+            .interactions
+            .next_dispatchable_task_id("receiver", true)
+            .await
+            .unwrap()
+            .is_none());
+        drop(roster);
+        tokio::time::timeout(Duration::from_millis(100), retry())
+            .await
+            .unwrap()
+            .unwrap();
+        let roster = state.agents.lock().await;
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .is_none());
+        drop(roster);
+        tokio::time::timeout(Duration::from_millis(100), retry())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, task.task_id);
+        // Another Wait owns lifecycle briefly after dispatch dropped its
+        // guard. No second wake until the exact prewrite claim is returned.
+        let parked = state
+            .interactions
+            .automation_task_fence(&claim)
+            .await
+            .unwrap()
+            .unwrap()
+            .detached();
+        let competing = state.lock_agent_lifecycle("receiver").await;
+        assert!(matches!(
+            parked.acquire_write(None),
+            Err("automation_task_contended")
+        ));
+        drop(competing);
+        let mut wake = std::pin::pin!(retry());
+        assert!(futures_util::poll!(&mut wake).is_pending());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(futures_util::poll!(&mut wake).is_pending());
+        state
+            .interactions
+            .release_agent_message_before_write(&claim)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(100), wake)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.record.id, task.task_id);
+        assert_ne!(claim.token, second.token);
+        assert!(!parked.is_open());
+        let claim = second;
+        let renewed = state
+            .interactions
+            .automation_task_fence(&claim)
+            .await
+            .unwrap()
+            .unwrap()
+            .detached();
+        assert!(renewed.is_open());
+        // Even a delayed signal after handoff cannot cause another wake.
+        let roster = state.agents.lock().await;
+        assert!(!task.permit.0.is_open());
+        drop(roster);
+        state
+            .interactions
+            .finish_agent_task(&claim, "uncertain")
+            .await
+            .unwrap();
+        assert!(!renewed.is_open());
+        assert!(tokio::time::timeout(Duration::from_millis(300), retry())
+            .await
+            .is_err());
+        assert_eq!(host_visits().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_automation_rechecks_the_selected_policy_at_final_admission() {
+        use crate::control::test_support::next_pending_task_id;
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
         let state = crate::state::AppState::new();
         let agent = crate::control::tests::test_agent("receiver", "Receiver", "Test");
         let status = agent.current_status.clone();
         state.agents.lock().await.insert("receiver".into(), agent);
-        let spec = LiveAgentRunSpec {
-            run_id: "waiting-run".into(),
-            node: "work".into(),
-            session_id: "receiver".into(),
-            prompt: "wait for idle".into(),
-            timeout: Duration::from_secs(2),
-            admission: LiveAdmission::Wait,
-            inbox_agent: None,
-        };
-        let deadline = tokio::time::Instant::now() + spec.timeout;
-        let mut wait = std::pin::pin!(admit_live_task_for_run(&state, &spec, None, deadline));
-        assert!(futures_util::poll!(&mut wait).is_pending());
         let next = || next_pending_task_id("receiver").unwrap();
-        assert!(next().is_none());
-        let queued = LiveAgentRunSpec {
-            run_id: "queued-run".into(),
-            admission: LiveAdmission::Queue,
-            ..spec.clone()
-        };
-        let queued = admit_live_task_for_run(&state, &queued, None, deadline)
-            .await
-            .unwrap();
-        assert_eq!(next().as_deref(), Some(queued.task_id.as_str()));
-        assert!(state
-            .interactions
-            .expire_pending_host_task(&queued.task_id)
-            .await
-            .unwrap());
 
+        for (run, policy, becomes_busy) in [
+            ("ready", BusyPolicy::Skip, false),
+            ("waiting", BusyPolicy::Wait, true),
+            ("queued", BusyPolicy::Queue, true),
+            ("skipped", BusyPolicy::Skip, true),
+            ("failed", BusyPolicy::Fail, true),
+        ] {
+            *status.lock().unwrap() = "Idle".into();
+            let spec = ready_spec(&state, run, policy).await;
+            // The real lifecycle lock is the barrier between route selection
+            // and the final check. No wall-clock sleeps or provider are needed.
+            let gate = state.try_lock_agent_lifecycle("receiver").await.unwrap();
+            let mut admission = std::pin::pin!(admit_live_task_for_run(&state, &spec, None));
+            assert!(futures_util::poll!(&mut admission).is_pending());
+            drop(gate);
+            // Force a second interleaving after the lifecycle check saw
+            // Ready but before the mailbox has acquired write authority.
+            let mailbox = state.interactions.hold_mailbox_admission().await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(futures_util::poll!(&mut admission).is_pending());
+            assert!(state.try_lock_agent_lifecycle("receiver").await.is_none());
+            if becomes_busy {
+                *status.lock().unwrap() = "Processing".into();
+            }
+            drop(mailbox);
+            if policy == BusyPolicy::Wait {
+                tokio::time::advance(Duration::from_millis(50)).await;
+                assert!(futures_util::poll!(&mut admission).is_pending());
+                assert!(next().is_none());
+                *status.lock().unwrap() = "Idle".into();
+            }
+            if becomes_busy && matches!(policy, BusyPolicy::Skip | BusyPolicy::Fail) {
+                let err = admission.await.err().expect("no busy task");
+                assert_eq!(err.skipped_reason().is_some(), policy == BusyPolicy::Skip);
+                assert!(err.0.contains("target_processing"), "{err}");
+            } else {
+                let task = admission.await.unwrap();
+                assert_eq!(next().as_deref(), Some(task.task_id.as_str()));
+                assert!(state
+                    .interactions
+                    .expire_pending_host_task(&task.task_id)
+                    .await
+                    .unwrap());
+            }
+            assert!(next().is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_admission_cannot_outlive_its_original_run_or_conversation() {
+        use crate::control::test_support::next_pending_task_id;
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = crate::state::AppState::new();
+        let agent = || crate::control::tests::test_agent("receiver", "Receiver", "Test");
+        let first = agent();
+        let status = first.current_status.clone();
         *status.lock().unwrap() = "Idle".into();
-        let admitted = wait.await.unwrap();
-        assert_eq!(next().as_deref(), Some(admitted.task_id.as_str()));
-        assert!(state
-            .interactions
-            .expire_pending_host_task(&admitted.task_id)
-            .await
-            .unwrap());
+        state.agents.lock().await.insert("receiver".into(), first);
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("cancel.marker");
 
+        let spec = ready_spec(&state, "deadline", BusyPolicy::Wait).await;
         *status.lock().unwrap() = "Processing".into();
-        let mut reset = std::pin::pin!(admit_live_task_for_run(&state, &spec, None, deadline));
+        let mut wait = std::pin::pin!(admit_live_task_for_run(&state, &spec, None));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(spec.deadline - tokio::time::Instant::now()).await;
+        *status.lock().unwrap() = "Idle".into();
+        assert!(wait.await.err().unwrap().0.contains("timed out"));
+
+        let spec = ready_spec(&state, "cancel", BusyPolicy::Queue).await;
+        let gate = state.try_lock_agent_lifecycle("receiver").await.unwrap();
+        let mut pending = std::pin::pin!(admit_live_task_for_run(&state, &spec, Some(&marker)));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        std::fs::write(&marker, b"cancelled").unwrap();
+        drop(gate);
+        assert!(pending.await.err().unwrap().0.contains("cancelled"));
+
+        let spec = ready_spec(&state, "generation", BusyPolicy::Wait).await;
+        *status.lock().unwrap() = "Processing".into();
+        let mut reset = std::pin::pin!(admit_live_task_for_run(&state, &spec, None));
         assert!(futures_util::poll!(&mut reset).is_pending());
         state
             .interactions
@@ -1359,64 +2093,279 @@ mod tests {
             )
             .await;
         *status.lock().unwrap() = "Idle".into();
-        let error = reset.await.err().expect("conversation changed during Wait");
-        assert!(error.contains("conversation changed"));
-        assert!(next().is_none());
+        assert!(reset
+            .await
+            .err()
+            .unwrap()
+            .0
+            .contains("conversation changed"));
+
+        let spec = ready_spec(&state, "conversation", BusyPolicy::Queue).await;
+        let mailbox = state.interactions.hold_mailbox_admission().await;
+        let mut changed = std::pin::pin!(admit_live_task_for_run(&state, &spec, None));
+        assert!(futures_util::poll!(&mut changed).is_pending());
+        let config = state.agents.lock().await["receiver"].config.clone();
+        config.lock().unwrap().resume_session = Some("other".into());
+        drop(mailbox);
+        assert!(changed
+            .await
+            .err()
+            .unwrap()
+            .0
+            .contains("conversation changed"));
+
+        let spec = ready_spec(&state, "replacement", BusyPolicy::Skip).await;
+        let replacement = agent();
+        replacement.config.lock().unwrap().resume_session = Some("other".into());
+        *replacement.current_status.lock().unwrap() = "Idle".into();
+        state
+            .agents
+            .lock()
+            .await
+            .insert("receiver".into(), replacement);
+        let err = admit_live_task_for_run(&state, &spec, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.skipped_reason().is_none());
+        assert!(err.0.contains("conversation changed"));
+        assert!(next_pending_task_id("receiver").unwrap().is_none());
     }
 
-    #[tokio::test]
-    async fn canonical_automation_timeout_preserves_uncertainty_and_accepts_late_reply() {
+    #[tokio::test(start_paused = true)]
+    async fn pause_fences_pending_and_parked_live_visits_through_recovery() {
+        use wardian_core::agent_lifecycle_intent as intent;
         let _home = crate::control::test_support::TestWardianHome::new_async().await;
-        let state = crate::state::AppState::new();
-        let task = state
-            .interactions
-            .admit_host_automation_task("timeout-run", "node", "receiver", "work", || {})
+        let state = idle_receiver().await;
+        state
+            .agents
+            .lock()
             .await
-            .unwrap();
+            .get_mut("receiver")
+            .unwrap()
+            .runtime_generation = Some(42);
+        let spec = ready_spec(&state, "writer", BusyPolicy::Wait).await;
+        let task = admit_live_task_for_run(&state, &spec, None).await.unwrap();
         let claim = state
             .interactions
             .claim_agent_task("receiver", 0)
             .await
             .unwrap()
             .unwrap();
+        let parked = state
+            .interactions
+            .automation_task_fence(&claim)
+            .await
+            .unwrap()
+            .unwrap()
+            .detached();
+        assert!(parked.is_open());
+        let queued = ready_spec(&state, "queue", BusyPolicy::Queue).await;
+        let next = admit_live_task_for_run(&state, &queued, None)
+            .await
+            .unwrap();
+        let selected = ready_spec(&state, "selected", BusyPolicy::Queue).await;
+        let lifecycle = state.lock_agent_lifecycle("receiver").await;
+        assert!(!parked.is_open());
+        let pause = intent::record_agent_pause(
+            "receiver",
+            None,
+            intent::PauseTarget {
+                host_incarnation: [1; 16],
+                runtime_generation: Some(42),
+            },
+        )
+        .unwrap();
+        drop(lifecycle);
+        assert!(!parked.is_open());
+        assert!(admit_live_task_for_run(&state, &selected, None)
+            .await
+            .is_err());
+        // The exact old-host recovery CAS confirms the stop. Paused remains
+        // authoritative even while projection still reads Idle.
+        let exact = intent::inspect_unbound_pause("receiver").unwrap().unwrap();
+        intent::confirm_unbound_pause_recovery(
+            "receiver",
+            &exact,
+            uuid::Uuid::from_bytes([2; 16]),
+            chrono::Utc::now() + chrono::Duration::minutes(1),
+        )
+        .unwrap();
+        assert!(
+            intent::inspect_unbound_pause("receiver")
+                .unwrap()
+                .unwrap()
+                .stop_confirmed
+        );
+        assert!(!parked.is_open());
+        state
+            .interactions
+            .finish_agent_task(&claim, "failed_before_submit")
+            .await
+            .unwrap();
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .is_err());
+        intent::advance_agent_lifecycle_intent(
+            "receiver",
+            Some(pause.revision),
+            intent::AgentLifecycleIntent::Active,
+        )
+        .unwrap();
+        assert!(!parked.is_open());
+        assert!(state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .is_err());
+        assert!(state
+            .interactions
+            .expire_pending_host_task(&next.task_id)
+            .await
+            .unwrap());
+        assert!(!state
+            .interactions
+            .expire_pending_host_task(&task.task_id)
+            .await
+            .unwrap());
+        assert_eq!(host_visits().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_status_replacement_and_input_generation_revoke_parked_writes() {
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = idle_receiver().await;
+        state
+            .agents
+            .lock()
+            .await
+            .get_mut("receiver")
+            .unwrap()
+            .runtime_generation = Some(42);
+        for change in ["status", "runtime", "provider"] {
+            let spec = ready_spec(&state, change, BusyPolicy::Wait).await;
+            let task = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+            let claim = state
+                .interactions
+                .claim_agent_task("receiver", 0)
+                .await
+                .unwrap()
+                .unwrap();
+            let parked = state
+                .interactions
+                .automation_task_fence(&claim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(parked.is_open());
+            match change {
+                // Startup handoff can keep the generation and config while
+                // publishing a different status owner.
+                "status" => {
+                    state
+                        .agents
+                        .lock()
+                        .await
+                        .get_mut("receiver")
+                        .unwrap()
+                        .current_status = Arc::new(Mutex::new("Idle".into()))
+                }
+                "runtime" => {
+                    state
+                        .agents
+                        .lock()
+                        .await
+                        .get_mut("receiver")
+                        .unwrap()
+                        .runtime_generation = Some(43)
+                }
+                _ => {
+                    state
+                        .interactions
+                        .start_provider_input_generation(
+                            "receiver",
+                            wardian_core::control::ProviderInputReadiness::Ready,
+                            None,
+                        )
+                        .await;
+                }
+            }
+            assert!(!parked.is_open());
+            state
+                .interactions
+                .release_agent_message_before_write(&claim)
+                .await
+                .unwrap();
+            assert!(state
+                .interactions
+                .expire_pending_host_task(&task.task_id)
+                .await
+                .unwrap());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_automation_timeout_preserves_uncertainty_and_accepts_late_reply() {
+        let _home = crate::control::test_support::TestWardianHome::new_async().await;
+        let state = crate::state::AppState::new();
+        let agent = crate::control::tests::test_agent("receiver", "Receiver", "Test");
+        let status = agent.current_status.clone();
+        *status.lock().unwrap() = "Idle".into();
+        state.agents.lock().await.insert("receiver".into(), agent);
+        let spec = ready_spec(&state, "timeout-run", BusyPolicy::Queue).await;
+        *status.lock().unwrap() = "Processing".into();
+        let task = admit_live_task_for_run(&state, &spec, None).await.unwrap();
+        *status.lock().unwrap() = "Idle".into();
+        let claim = state
+            .interactions
+            .claim_agent_task("receiver", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, task.task_id);
         state
             .interactions
             .finish_agent_task(&claim, "uncertain")
             .await
             .unwrap();
-        let watch = Arc::new(Mutex::new(crate::state::AgentWatchState::new(
-            "receiver".into(),
-            16,
-            4096,
-        )));
-        let cursor = watch.lock().unwrap().latest_cursor();
-        let before = state
-            .interactions
-            .interaction(&task.record.id)
-            .await
-            .unwrap();
+        let watch = task.watch_state.clone();
+        let cursor = task.cursor.clone();
+        // Before expiry the original permit is still open. Uncertainty itself
+        // must exclude another claim, including a background wakeup.
+        for live in [true, false] {
+            assert!(state
+                .interactions
+                .next_dispatchable_task_id("receiver", live)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let before = state.interactions.interaction(&task.task_id).await.unwrap();
         let error = wait_for_live_agent_reply(
             &state,
             watch.clone(),
             cursor.clone(),
-            &task.record.id,
+            &task.task_id,
             None,
             Duration::ZERO,
         )
         .await
         .unwrap_err();
-        assert!(error.contains(&task.record.id));
+        assert!(error.contains(&task.task_id));
+        assert!(!state
+            .interactions
+            .expire_pending_host_task(&task.task_id)
+            .await
+            .unwrap());
         assert_eq!(
-            state
-                .interactions
-                .interaction(&task.record.id)
-                .await
-                .unwrap(),
+            state.interactions.interaction(&task.task_id).await.unwrap(),
             before
         );
         assert!(state
             .interactions
-            .structured_reply(&task.record.id)
+            .structured_reply(&task.task_id)
             .await
             .is_none());
         assert!(
@@ -1439,18 +2388,18 @@ mod tests {
             .interactions
             .reply_agent_message(
                 "receiver",
-                &task.record.id,
+                &task.task_id,
                 ReplyStatus::Done,
                 "late correlated result",
             )
             .await
             .unwrap();
         let reply =
-            wait_for_live_agent_reply(&state, watch, cursor, &task.record.id, None, Duration::ZERO)
+            wait_for_live_agent_reply(&state, watch, cursor, &task.task_id, None, Duration::ZERO)
                 .await
                 .unwrap();
         assert_eq!(
-            automation_reply_result("node", reply).unwrap(),
+            automation_reply_result(&spec.node, reply).unwrap(),
             "late correlated result"
         );
     }

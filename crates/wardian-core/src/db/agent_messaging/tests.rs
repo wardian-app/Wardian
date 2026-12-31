@@ -45,6 +45,164 @@ fn database() -> Connection {
 }
 
 #[test]
+fn host_vacancy_and_deadline_survive_a_second_writer_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailbox.db");
+    let first = Connection::open(&path).unwrap();
+    first.pragma_update(None, "journal_mode", "WAL").unwrap();
+    super::super::run_migrations(&first).unwrap();
+    let second = Connection::open(&path).unwrap();
+    let deadline_ms = chrono::Utc::now().timestamp_millis() + 600_000;
+    let admit = |conn: &Connection, run: &str, mode, deadline_ms| {
+        admit_host_task(
+            conn,
+            (run, "node"),
+            "receiver",
+            "work",
+            7,
+            HostAdmission {
+                mode,
+                deadline_ms,
+                revision: None,
+            },
+        )
+    };
+    let id = admit(&first, "one", HostTaskMode::IfVacant, deadline_ms)
+        .unwrap()
+        .record
+        .id;
+    assert_eq!(
+        admit(&second, "two", HostTaskMode::IfVacant, deadline_ms)
+            .err()
+            .unwrap()
+            .code,
+        HOST_TASK_BUSY
+    );
+    assert_eq!(
+        admit(&second, "expired", HostTaskMode::Queue, 0)
+            .err()
+            .unwrap()
+            .code,
+        "deadline_expired"
+    );
+    let queued = admit(&second, "two", HostTaskMode::Queue, deadline_ms)
+        .unwrap()
+        .record
+        .id;
+    let owner = claim_next_task(&second, "receiver", 7).unwrap().unwrap();
+    assert_eq!(owner.record.id, id);
+    assert!(claim_next_task(&first, "receiver", 7).unwrap().is_none());
+    finish_claim(&first, &owner, "uncertain").unwrap();
+    drop(first);
+    drop(second);
+    let reopened = Connection::open(&path).unwrap();
+    assert_eq!(
+        reopened
+            .query_row(
+                "SELECT host_deadline_ms FROM agent_message_delivery WHERE interaction_id=?1",
+                [&queued],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        deadline_ms
+    );
+    assert!(expire_pending_host_task(&reopened, &id).unwrap().is_none());
+    assert!(claim_next_task(&reopened, "receiver", 7).unwrap().is_none());
+    reply(&reopened, "receiver", &id, ReplyStatus::Done, "late").unwrap();
+    // Force the durable cutoff independently of the simulated live permit.
+    reopened
+        .execute(
+            "UPDATE agent_message_delivery SET host_deadline_ms=0 WHERE interaction_id=?1",
+            [&queued],
+        )
+        .unwrap();
+    assert_eq!(
+        claim_next_task(&reopened, "receiver", 7)
+            .err()
+            .unwrap()
+            .code,
+        "deadline_expired"
+    );
+    assert!(expire_pending_host_task(&reopened, &queued)
+        .unwrap()
+        .is_some());
+
+    // A transport without turn evidence can lose its final delivery update.
+    // Its explicit result still releases the task, including on restart.
+    admit(&reopened, "unbound", HostTaskMode::IfVacant, deadline_ms).unwrap();
+    let unbound = claim_next_task(&reopened, "receiver", 7).unwrap().unwrap();
+    reply(
+        &reopened,
+        "receiver",
+        &unbound.record.id,
+        ReplyStatus::Done,
+        "done",
+    )
+    .unwrap();
+    drop(reopened);
+    let reopened = Connection::open(&path).unwrap();
+    assert!(prepare_codex_task_root(&reopened, &unbound, "late").is_err());
+
+    // A completed task is not a closed turn. Reopen the real file with
+    // both a pending peer and a host contending for the same recipient.
+    admit(&reopened, "protected", HostTaskMode::IfVacant, deadline_ms).unwrap();
+    let host = claim_next_task(&reopened, "receiver", 7).unwrap().unwrap();
+    prepare_codex_task_root(&reopened, &host, "session").unwrap();
+    let binding = bind_task_turn(&reopened, &host, "codex", "session", "turn", "start").unwrap();
+    reply(
+        &reopened,
+        "receiver",
+        &host.record.id,
+        ReplyStatus::Done,
+        "early",
+    )
+    .unwrap();
+    let peer = super::admit(
+        &reopened,
+        Admission {
+            sender: "peer",
+            recipient: "receiver",
+            message: "ordinary",
+            idempotency_key: None,
+            task: true,
+            generation: 7,
+        },
+    )
+    .unwrap();
+    let writer = Connection::open(&path).unwrap();
+    assert!(
+        claim_exact_background_task(&writer, "receiver", 7, &peer.record.id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        admit(&writer, "other", HostTaskMode::IfVacant, deadline_ms)
+            .err()
+            .unwrap()
+            .code,
+        HOST_TASK_BUSY
+    );
+    drop(writer);
+    drop(reopened);
+    let restarted = Connection::open(&path).unwrap();
+    abandon_task_turn_observations(&restarted).unwrap();
+    assert!(!host_turn_settled(&restarted, &binding).unwrap());
+    assert!(
+        record_task_turn_outcome(&restarted, &binding, ReplyStatus::Done, "unverified").is_err()
+    );
+    assert_eq!(
+        admit(&restarted, "other", HostTaskMode::IfVacant, deadline_ms)
+            .err()
+            .unwrap()
+            .code,
+        HOST_TASK_BUSY
+    );
+    assert!(claim_next_task(&restarted, "receiver", 8)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn host_information_is_exact_idempotent_and_uses_existing_claims() {
     let conn = database();
     let body = "\u{feff}café 日本語\r\n' \" `$() & | ; {{run.id}}\r\nVerdict: revise\r\n";
@@ -272,6 +430,36 @@ fn startup_failure_rejects_stale_accepted_and_uncertain_claims() {
     assert!(reply_startup_failure(&conn, &old).is_err());
     assert!(owns_claim(&conn, &current).unwrap());
     reply_startup_failure(&conn, &current).unwrap();
+
+    admit(&conn, admission("early", true)).unwrap();
+    let early = claim_next_task(&conn, "receiver", 2).unwrap().unwrap();
+    prepare_codex_task_root(&conn, &early, "session").unwrap();
+    let original = reply(
+        &conn,
+        "receiver",
+        &early.record.id,
+        ReplyStatus::Done,
+        "original",
+    )
+    .unwrap();
+    assert_eq!(
+        reply_startup_failure(&conn, &early).err().unwrap().code,
+        "conflicting_reply"
+    );
+    assert!(!task_occupied(&conn, "receiver", TaskAdmission::VacantHost).unwrap());
+    assert_eq!(
+        reply(
+            &conn,
+            "receiver",
+            &early.record.id,
+            ReplyStatus::Done,
+            "original"
+        )
+        .unwrap()
+        .record
+        .id,
+        original.record.id
+    );
 }
 
 #[test]

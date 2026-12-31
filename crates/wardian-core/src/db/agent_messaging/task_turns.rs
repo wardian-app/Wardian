@@ -181,8 +181,25 @@ pub fn bind_task_turn(
             "Exact Codex session, turn, and admission mode are required.",
         ));
     }
+    let [target] = claim.record.target_session_ids.as_slice() else {
+        return Err(Error::new("invalid_task", "Expected one task recipient."));
+    };
+    let binding = TaskTurnBinding {
+        request_id: claim.record.id.clone(),
+        claim_token: claim.token.clone(),
+        recipient: target.clone(),
+        generation: claim.generation,
+        provider: provider.into(),
+        provider_session_id: session.into(),
+        provider_turn_id: turn.into(),
+        admission_mode: mode.into(),
+    };
     let tx = conn.unchecked_transaction()?;
     if !owns_claim(&tx, claim)? {
+        if claim.record.kind == InteractionKind::Task && detached_turns::bind(&tx, &binding)? {
+            tx.commit()?;
+            return Ok(binding);
+        }
         return Err(Error::new(
             "stale_claim",
             "Task is no longer dispatching under this claim.",
@@ -216,16 +233,6 @@ pub fn bind_task_turn(
             ));
         }
     }
-    let binding = TaskTurnBinding {
-        request_id: task.id,
-        claim_token: claim.token.clone(),
-        recipient,
-        generation: claim.generation,
-        provider: provider.into(),
-        provider_session_id: session.into(),
-        provider_turn_id: turn.into(),
-        admission_mode: mode.into(),
-    };
     tx.execute(
         "INSERT INTO agent_message_task_turns(request_id,claim_token,recipient,generation,provider,provider_session_id,provider_turn_id,admission_mode,settlement)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'bound')",
@@ -273,6 +280,18 @@ fn settlement(conn: &Connection, binding: &TaskTurnBinding) -> Result<String> {
         ));
     }
     Ok(state)
+}
+
+/// Whether an exact host turn has committed closure, even when publication
+/// produced no new reply or the outbox still needs recovery.
+pub fn host_turn_settled(conn: &Connection, binding: &TaskTurnBinding) -> Result<bool> {
+    Ok(
+        host_automation_provenance(conn, &binding.request_id)?.is_some()
+            && matches!(
+                settlement(conn, binding)?.as_str(),
+                "outcome_recorded" | "published"
+            ),
+    )
 }
 
 /// Commit known terminal output before attempting reply publication. No provider work occurs.
@@ -480,7 +499,13 @@ pub fn pending_task_turn_bindings(conn: &Connection) -> Result<Vec<TaskTurnBindi
 /// Process-start hydrate retires only observations without a recorded outcome.
 /// Live receive recovery must not retire a turn that the runtime still observes.
 pub fn abandon_task_turn_observations(conn: &Connection) -> Result<()> {
-    conn.execute("UPDATE agent_message_task_turns SET settlement='uncertain' WHERE settlement='bound' AND terminal_status IS NULL AND terminal_body IS NULL", [])?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE agent_message_detached_turns SET phase='uncertain' WHERE phase!='uncertain'",
+        [],
+    )?;
+    tx.execute("UPDATE agent_message_task_turns SET settlement='uncertain' WHERE settlement='bound' AND terminal_status IS NULL AND terminal_body IS NULL", [])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -488,6 +513,10 @@ pub fn abandon_task_turn_observations(conn: &Connection) -> Result<()> {
 /// or reconstructing it. Known outcomes must instead remain recoverable.
 pub fn mark_task_turn_uncertain(conn: &Connection, binding: &TaskTurnBinding) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    if detached_turns::transition(&tx, binding, false)? {
+        tx.commit()?;
+        return Ok(());
+    }
     match settlement(&tx, binding)?.as_str() {
         "bound" => {
             tx.execute(
@@ -573,6 +602,65 @@ mod tests {
             row.get(0)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn open_peer_turn_excludes_hosts_but_not_peer_steering() {
+        let conn = database();
+        let first = task(&conn, "peer");
+        prepare_codex_task_root(&conn, &first, "session").unwrap();
+        let binding = bind(&conn, &first);
+        reply(
+            &conn,
+            "receiver",
+            &first.record.id,
+            ReplyStatus::Done,
+            "early",
+        )
+        .unwrap();
+        let vacant = |recipient| {
+            admit_host_task(
+                &conn,
+                ("run", "step"),
+                recipient,
+                "work",
+                7,
+                HostAdmission {
+                    mode: HostTaskMode::IfVacant,
+                    deadline_ms: i64::MAX,
+                    revision: None,
+                },
+            )
+        };
+        assert_eq!(vacant("receiver").err().unwrap().code, HOST_TASK_BUSY);
+        vacant("another").unwrap();
+        let queued =
+            admit_host_automation_task(&conn, "queued", "step", "receiver", "work", 7).unwrap();
+        assert!(claim_next_task(&conn, "receiver", 7).unwrap().is_none());
+
+        // Ordinary peer work can still share a turn. Its own preparation
+        // fences the queued host even once the first provider turn closes.
+        let other = task(&conn, "another-peer");
+        assert_ne!(other.record.id, queued.record.id);
+        prepare_codex_task_root(&conn, &other, "session").unwrap();
+        record_task_turn_outcome(&conn, &binding, ReplyStatus::Done, "finished").unwrap();
+        assert!(!host_turn_settled(&conn, &binding).unwrap());
+        assert!(claim_next_task(&conn, "receiver", 7).unwrap().is_none());
+        finish_claim(&conn, &other, "failed_before_submit").unwrap();
+        let host = claim_next_task(&conn, "receiver", 7).unwrap().unwrap();
+        assert_eq!(host.record.id, queued.record.id);
+        // Lost ACK after a prepared write cannot be treated like refusal.
+        prepare_codex_task_root(&conn, &host, "session").unwrap();
+        reply(
+            &conn,
+            "receiver",
+            &host.record.id,
+            ReplyStatus::Done,
+            "early",
+        )
+        .unwrap();
+        finish_claim(&conn, &host, "uncertain").unwrap();
+        assert_eq!(vacant("receiver").err().unwrap().code, HOST_TASK_BUSY);
     }
 
     #[test]
@@ -1337,6 +1425,63 @@ mod tests {
                 .as_bytes(),
             body.as_bytes()
         );
+    }
+
+    #[test]
+    fn sender_removal_preserves_only_recipient_exclusion_across_ack_and_loss() {
+        let mut conn = database();
+        let held =
+            |conn: &Connection| task_occupied(conn, "receiver", TaskAdmission::VacantHost).unwrap();
+        let prepare = |conn: &mut Connection, sender: &str| {
+            let claim = task(conn, sender);
+            prepare_codex_task_root(conn, &claim, "session").unwrap();
+            crate::db::delete_agent_with_conn(conn, sender).unwrap();
+            assert!(load(conn, &claim.record.id).is_err());
+            assert!(held(conn));
+            claim
+        };
+        let unsent = prepare(&mut conn, "unsent");
+        release_before_write(&conn, &unsent).unwrap();
+        assert!(!held(&conn));
+
+        let rejected = prepare(&mut conn, "background");
+        assert_eq!(
+            reply_startup_failure(&conn, &rejected).err().unwrap().code,
+            "stale_claim"
+        );
+        assert!(!held(&conn));
+        assert_eq!(count(&conn, "interactions"), 0);
+        assert_eq!(count(&conn, "structured_replies"), 0);
+
+        let ack = prepare(&mut conn, "before-ack");
+        assert!(bind_task_turn(&conn, &ack, "codex", "wrong", "turn", "start").is_err());
+        let binding = bind_task_turn(&conn, &ack, "codex", "session", "turn", "start").unwrap();
+        assert!(release_before_write(&conn, &ack).is_err());
+        assert!(reply_startup_failure(&conn, &ack).is_err());
+        let mut other = binding.clone();
+        other.provider_turn_id = "other".into();
+        assert!(!close_detached_task_turn(&conn, &other).unwrap());
+        assert!(held(&conn));
+        assert!(close_detached_task_turn(&conn, &binding).unwrap());
+        assert!(!held(&conn));
+        assert_eq!(count(&conn, "agent_message_task_turns"), 0);
+        assert_eq!(count(&conn, "structured_replies"), 0);
+
+        let lost = bind(&conn, &task(&conn, "lost"));
+        reply(
+            &conn,
+            "receiver",
+            &lost.request_id,
+            ReplyStatus::Done,
+            "early",
+        )
+        .unwrap();
+        crate::db::delete_agent_with_conn(&mut conn, "lost").unwrap();
+        abandon_task_turn_observations(&conn).unwrap();
+        assert!(!close_detached_task_turn(&conn, &lost).unwrap());
+        assert!(held(&conn));
+        crate::db::delete_agent_with_conn(&mut conn, "receiver").unwrap();
+        assert!(!held(&conn));
     }
 
     #[test]

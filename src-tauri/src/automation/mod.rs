@@ -11,7 +11,6 @@ pub mod session_close;
 use crate::delivery::admission::AgentAdmission;
 use crate::state::resource_admission::{StartIdentity, WorkflowPhase};
 use resolve::{AgentBinding, PlannedAgentRoute};
-use runner::LiveAdmission;
 use runner::{
     AgentRunSpec, AgentRunner, InboxAgentDispatch, LiveAgentRunSpec, LiveAgentRunner,
     TauriHeadlessAgentRunner,
@@ -481,17 +480,28 @@ impl LiveStepExecutor {
         prompt: String,
     ) -> Result<String, StepError> {
         let node = site.node;
-        let admission = if let Some(app) = &self.notification_app {
-            crate::control::registered_agent_admission(&app.state(), &agent.session_id)
-                .await
-                .map_err(StepError::new)?
+        if conversation == wardian_core::models::AgentConversationMode::Current && site.interrupted
+        {
+            return Err(StepError::new(
+                "An interrupted Current visit cannot be submitted again",
+            ));
+        }
+        let timeout = std::time::Duration::from_secs(600);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline_ms = chrono::Utc::now().timestamp_millis() + timeout.as_millis() as i64;
+        let (admission, target) = if let Some(app) = &self.notification_app {
+            let (admission, target) =
+                crate::control::registered_agent_admission(&app.state(), &agent.session_id)
+                    .await
+                    .map_err(StepError::new)?;
+            (admission, Some(target))
         } else {
             let config = agent.config.as_ref().ok_or_else(|| {
                 StepError::new(format!(
                     "automation role {role} has no registration settings for agent {agent_id}"
                 ))
             })?;
-            if agent.is_input_ready {
+            let admission = if agent.is_input_ready {
                 AgentAdmission::Ready
             } else if agent.is_live {
                 AgentAdmission::Busy
@@ -499,7 +509,8 @@ impl LiveStepExecutor {
                 AgentAdmission::Dormant
             } else {
                 AgentAdmission::NotReady
-            }
+            };
+            (admission, None)
         };
         let route = resolve::choose_agent_route(conversation, busy_policy, admission);
         if self.controller.is_some() && !matches!(route, PlannedAgentRoute::BackgroundFresh) {
@@ -509,9 +520,7 @@ impl LiveStepExecutor {
         }
 
         match route {
-            PlannedAgentRoute::OpenSession
-            | PlannedAgentRoute::WaitForAgent
-            | PlannedAgentRoute::QueueForAgent => {
+            PlannedAgentRoute::OpenSession(busy_policy) => {
                 let live_runner = self.live_runner.as_ref().ok_or_else(|| {
                     StepError::new(format!(
                         "automation role {role} resolved to live agent {agent_id}, but live routing is unavailable"
@@ -526,12 +535,10 @@ impl LiveStepExecutor {
                         node: node.to_string(),
                         session_id: agent.session_id.clone(),
                         prompt,
-                        timeout: std::time::Duration::from_secs(600),
-                        admission: match route {
-                            PlannedAgentRoute::WaitForAgent => LiveAdmission::Wait,
-                            PlannedAgentRoute::QueueForAgent => LiveAdmission::Queue,
-                            _ => LiveAdmission::Ready,
-                        },
+                        deadline,
+                        deadline_ms,
+                        busy_policy,
+                        target,
                         inbox_agent: self.inbox_agent_dispatch(
                             &agent.session_id,
                             agent.config.as_ref(),
@@ -539,7 +546,6 @@ impl LiveStepExecutor {
                         ),
                     })
                     .await
-                    .map_err(StepError::new)
             }
             PlannedAgentRoute::BackgroundResume => {
                 crate::utils::logging::log_debug(&format!(
@@ -1442,6 +1448,19 @@ mod tests {
 
         assert_eq!(out.0["ok"], true);
         assert_eq!(headless.calls(), Vec::<String>::new());
+        let interrupted = exec
+            .run_agent_task(AgentTaskRequest {
+                node: "plan".into(),
+                loop_iteration: None,
+                interrupted_visit: true,
+                agent: "role:Coder".into(),
+                prompt: "return json".into(),
+                output_schema: None,
+            })
+            .await
+            .expect_err("an interrupted Current visit must not send again");
+        assert!(interrupted.to_string().contains("interrupted Current"));
+        assert!(headless.calls().is_empty());
         assert_eq!(live.calls(), vec!["agent-123".to_string()]);
     }
 

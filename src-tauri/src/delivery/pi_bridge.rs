@@ -765,17 +765,25 @@ async fn deliver_one(
     );
     frame.insert("delivery".to_string(), delivery);
     let encoded_frame = encode_frame(&frame).map_err(PiBridgeError::rejected)?;
-    let permit = match client_send_authority {
-        Some(authority) => Some(
+    let (automation_permit, remote_permit) = match client_send_authority {
+        Some(super::admission::ProviderWriteAuthority::Automation(fence)) => {
+            // Revocation before submission leaves the unrelated bridge intact.
+            (
+                fence.acquire_write(None).map_err(PiBridgeError::rejected)?,
+                None,
+            )
+        }
+        Some(authority) => (
+            None,
             authority
                 .acquire()
                 .await
                 .map_err(PiBridgeError::unavailable)?,
         ),
-        None => None,
+        None => (None, None),
     };
     let write_result = write_encoded_frame(stream, &encoded_frame).await;
-    drop(permit);
+    drop((automation_permit, remote_permit));
     write_result.map_err(|error| {
         PiBridgeError::uncertain(format!("Pi TUI bridge deliver write failed: {error}"))
     })?;
@@ -786,7 +794,15 @@ async fn deliver_one(
             .await
             .map_err(|_| PiBridgeError::uncertain("Pi TUI bridge observation timed out"))?
             .map_err(|error| {
-                if crossed {
+                // Once the complete command is on the socket, lost observation
+                // is not proof that the automation was rejected. Only a
+                // correlated pre-submit rejection may release this visit.
+                if crossed
+                    || matches!(
+                        client_send_authority,
+                        Some(super::admission::ProviderWriteAuthority::Automation(_))
+                    )
+                {
                     PiBridgeError::uncertain(format!("Pi TUI bridge observation failed: {error}"))
                 } else {
                     PiBridgeError::unavailable(format!(

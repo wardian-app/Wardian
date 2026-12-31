@@ -78,6 +78,7 @@ impl InteractionState {
         binding: &store::TaskTurnBinding,
         status: ReplyStatus,
         body: &str,
+        receipt: Option<&store::TaskDeliveryReceipt>,
     ) -> Result<Option<store::Replied>, AgentMessagingError> {
         let _mutation = self.mutation_lock.lock().await;
         if let Err(error) = self
@@ -87,7 +88,25 @@ impl InteractionState {
             let _ = store::with_db(|conn| store::mark_task_turn_uncertain(conn, binding));
             return Err(error);
         }
-        store::with_db(|conn| store::record_task_turn_outcome(conn, binding, status, body))?;
+        // Requester deletion removes all message content. The observed
+        // terminal turn can release its recipient but cannot publish a reply.
+        let recorded = store::with_db(|conn| {
+            if let Some(receipt) = receipt {
+                store::record_task_delivery_receipt(conn, binding, receipt)?;
+            }
+            store::record_task_turn_outcome(conn, binding, status, body)
+        });
+        if let Err(error) = recorded {
+            if error.code == "stale_binding"
+                && store::with_db(|conn| store::close_detached_task_turn(conn, binding))?
+            {
+                self.notify_agent_mailbox(&binding.recipient, false).await;
+            }
+            return Err(error);
+        }
+        // The previous reply, if any, remains the task result. Queue waiters
+        // need the terminal transition even when no reply will be published.
+        self.notify_agent_mailbox(&binding.recipient, false).await;
         let replied = store::with_db(|conn| store::publish_task_turn_outcome(conn, binding))?;
         if let Some(replied) = &replied {
             self.cache_agent_reply(replied).await;
@@ -113,19 +132,6 @@ impl InteractionState {
     ) -> Result<Vec<InteractionRecord>, AgentMessagingError> {
         let _mutation = self.mutation_lock.lock().await;
         store::with_db(|conn| store::task_turn_information(conn, binding))
-    }
-
-    /// Fence accepted-input evidence with the same runtime/deletion gate as the
-    /// outcome. A retired owner cannot lend its receipt to a replacement.
-    pub async fn record_agent_task_delivery_receipt(
-        &self,
-        binding: &store::TaskTurnBinding,
-        receipt: &store::TaskDeliveryReceipt,
-    ) -> Result<(), AgentMessagingError> {
-        let _mutation = self.mutation_lock.lock().await;
-        self.validate_task_turn_generation(&binding.recipient, binding.generation)
-            .await?;
-        store::with_db(|conn| store::record_task_delivery_receipt(conn, binding, receipt))
     }
 
     /// Observation loss cannot produce a terminal reply or authorize replay.

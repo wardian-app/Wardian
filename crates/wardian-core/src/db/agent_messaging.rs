@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Error>;
 mod caller_threads;
+mod detached_turns;
+pub use detached_turns::close_detached_task_turn;
 mod provider_claims;
 mod task_turns;
 pub use caller_threads::{
@@ -26,7 +28,7 @@ pub use provider_claims::{
     stale_wakeable_information,
 };
 pub use task_turns::{
-    abandon_task_turn_observations, bind_task_turn, mark_task_turn_uncertain,
+    abandon_task_turn_observations, bind_task_turn, host_turn_settled, mark_task_turn_uncertain,
     pending_task_turn_bindings, publish_task_turn_outcome, record_task_delivery_receipt,
     record_task_turn_outcome, recover_task_turn_outcomes, task_turn_information,
     TaskDeliveryReceipt, TaskReceiptSource, TaskTurnBinding,
@@ -65,6 +67,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     ensure_delivery_column(conn, "recipient_provider", "TEXT")?;
     ensure_delivery_column(conn, "recipient_conversation_id", "TEXT")?;
     ensure_delivery_column(conn, "recipient_generation", "INTEGER")?;
+    ensure_delivery_column(conn, "host_deadline_ms", "INTEGER")?;
+    ensure_delivery_column(conn, "host_revision", "INTEGER")?;
     conn.execute(
         "UPDATE agent_message_delivery
          SET continuation_state='blocked_legacy_uncertain'
@@ -76,6 +80,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                 ('pending','waiting_busy','waiting_paused','waiting_identity'))",
         [],
     )?;
+    detached_turns::migrate(conn)?;
     task_turns::migrate(conn)
 }
 
@@ -260,7 +265,7 @@ pub fn admit_with_wake_on_admission(
     if let Some(origin) = recipient_origin {
         validate_recipient_origin(origin)?;
     }
-    admit_with_metadata(conn, request, None, None, recipient_origin, true)
+    admit_with_metadata(conn, request, None, None, recipient_origin, true, None)
 }
 
 /// Admit a managed followup while atomically binding the requester's durable
@@ -282,15 +287,137 @@ pub fn admit_with_requester_origin(
     admit_with_host_and_origin(conn, request, None, origin)
 }
 
-/// Trusted application-only automation admission; never exposed by the wire request.
-/// Host provenance is separate from managed agent identity. Existing records are not converted.
-pub fn admit_host_automation_task(
+/// Legacy fixture shorthand. Production admission always supplies the
+/// original deadline and lifecycle revision with its chosen policy.
+#[cfg(test)]
+pub(crate) fn admit_host_automation_task(
     conn: &Connection,
     run_id: &str,
     node: &str,
     recipient: &str,
     message: &str,
     generation: u64,
+) -> Result<Admitted> {
+    admit_host_task(
+        conn,
+        (run_id, node),
+        recipient,
+        message,
+        generation,
+        HostAdmission {
+            mode: HostTaskMode::Queue,
+            deadline_ms: i64::MAX,
+            revision: None,
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostTaskMode {
+    /// Preserve each request in the mailbox until it can claim the conversation.
+    Queue,
+    /// The insertion itself must win the recipient's vacant slot.
+    IfVacant,
+}
+
+pub const HOST_TASK_BUSY: &str = "host_task_busy";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskAdmission {
+    VacantHost,
+    QueuedHost,
+    Peer,
+}
+
+/// Serialize host visits with competing task claims. Two ordinary peers
+/// retain the existing native steering policy. Pending host rows keep their
+/// place against new vacancy requests, without blocking their own claim.
+///
+/// A Codex root is prepared before the write, so even a reply before the
+/// acknowledgement cannot release it. The existing turn outbox is the sole
+/// positive closure witness. Lost observations and mismatched bindings hold.
+/// Transports without a turn binding keep their existing task-level result
+/// semantics. They never acquire a synthetic turn reservation.
+fn task_occupied(
+    conn: &Connection,
+    recipient: &str,
+    contender: TaskAdmission,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT (?2 AND EXISTS(SELECT 1 FROM agent_message_detached_turns WHERE recipient=?1))
+         OR EXISTS(
+            SELECT 1 FROM agent_message_availability a
+            JOIN agent_message_delivery d ON d.interaction_id=a.interaction_id
+            LEFT JOIN agent_message_host_tasks h ON h.interaction_id=d.interaction_id
+            LEFT JOIN agent_message_task_turns b ON b.request_id=d.interaction_id
+            WHERE a.recipient=?1 AND d.recipient=?1 AND d.operation='followup_task'
+              AND (?2 OR h.interaction_id IS NOT NULL)
+              AND CASE
+                WHEN b.request_id IS NOT NULL THEN NOT COALESCE(
+                    b.settlement IN ('outcome_recorded','published')
+                    AND d.owner='provider_accepted' AND b.claim_token=d.claim_token
+                    AND b.generation=d.generation AND b.recipient=d.recipient
+                    AND b.provider='codex' AND length(trim(b.provider_turn_id))>0
+                    AND length(trim(b.provider_session_id))>0
+                    AND ((d.recipient_provider IS NULL AND d.recipient_generation IS NULL
+                          AND d.recipient_conversation_id IS NULL) OR (
+                        d.recipient_provider=b.provider AND d.recipient_generation=b.generation
+                        AND d.recipient_conversation_id=b.provider_session_id)), 0)
+                WHEN d.owner IN ('failed','failed_before_submit','receiver_available') THEN 0
+                WHEN d.owner='pending' THEN ?3 AND h.interaction_id IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM structured_replies r WHERE r.request_id=d.interaction_id)
+                WHEN d.recipient_provider='codex' THEN 1
+                ELSE (d.owner='dispatching' OR (?2 AND h.interaction_id IS NOT NULL))
+                    AND NOT EXISTS (SELECT 1 FROM structured_replies r WHERE r.request_id=d.interaction_id)
+              END
+        )",
+        params![recipient,contender != TaskAdmission::Peer,contender == TaskAdmission::VacantHost],|row|row.get(0)
+    )
+}
+
+/// Limits fixed at live route selection. The deadline is UTC milliseconds.
+/// Only the original process holds the complementary monotonic permit.
+#[derive(Clone, Copy)]
+pub struct HostAdmission {
+    pub mode: HostTaskMode,
+    pub deadline_ms: i64,
+    pub revision: Option<i64>,
+}
+
+fn check_host_window(
+    conn: &Connection,
+    recipient: &str,
+    deadline_ms: i64,
+    revision: Option<i64>,
+) -> Result<()> {
+    if chrono::Utc::now().timestamp_millis() >= deadline_ms {
+        return Err(Error::new(
+            "deadline_expired",
+            "Live automation deadline expired.",
+        ));
+    }
+    let record = crate::agent_lifecycle_intent::read_intent(conn, recipient)
+        .map_err(|e| Error::new("storage_error", e.to_string()))?;
+    if record.is_some_and(|r| !r.permits_regular_activation())
+        || record.map(|r| r.revision) != revision
+    {
+        return Err(Error::new(
+            "stale_claim",
+            "Agent lifecycle changed before admission.",
+        ));
+    }
+    Ok(())
+}
+
+/// Check and reserve in the insertion transaction. Equal requests from
+/// separate workflow visits always receive independent interaction IDs.
+pub fn admit_host_task(
+    conn: &Connection,
+    (run_id, node): (&str, &str),
+    recipient: &str,
+    message: &str,
+    generation: u64,
+    window: HostAdmission,
 ) -> Result<Admitted> {
     if run_id.trim().is_empty() || node.trim().is_empty() {
         return Err(Error::new(
@@ -299,7 +426,7 @@ pub fn admit_host_automation_task(
         ));
     }
     let host = format!("host:automation:{run_id}");
-    admit_with_host_and_origin(
+    admit_with_metadata(
         conn,
         Admission {
             sender: &host,
@@ -311,6 +438,9 @@ pub fn admit_host_automation_task(
         },
         Some((run_id, node)),
         None,
+        None,
+        false,
+        Some(window),
     )
 }
 
@@ -438,7 +568,7 @@ fn admit_with_host_and_origin(
     host: Option<(&str, &str)>,
     requester_origin: Option<&RequesterOrigin>,
 ) -> Result<Admitted> {
-    admit_with_metadata(conn, request, host, requester_origin, None, false)
+    admit_with_metadata(conn, request, host, requester_origin, None, false, None)
 }
 
 fn admit_with_metadata(
@@ -448,6 +578,7 @@ fn admit_with_metadata(
     requester_origin: Option<&RequesterOrigin>,
     recipient_origin: Option<&RecipientOrigin>,
     wake_on_admission: bool,
+    window: Option<HostAdmission>,
 ) -> Result<Admitted> {
     validate_message(request.message)?;
     if request
@@ -492,7 +623,22 @@ fn admit_with_metadata(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(request.recipient, request.message)).unwrap())
     );
-    let tx = conn.unchecked_transaction()?;
+    let tx = if let Some(window) = window {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        check_host_window(&tx, request.recipient, window.deadline_ms, window.revision)?;
+        if window.mode == HostTaskMode::IfVacant
+            && task_occupied(&tx, request.recipient, TaskAdmission::VacantHost)?
+        {
+            return Err(Error::new(
+                HOST_TASK_BUSY,
+                "Another task already owns this recipient.",
+            ));
+        }
+        tx
+    } else {
+        conn.unchecked_transaction()?
+    };
     if let Some(key) = request.idempotency_key {
         let existing: Option<(String, String, String)> = tx.query_row(
             "SELECT interaction_id, fingerprint, owner FROM agent_message_delivery WHERE sender=?1 AND operation=?2 AND idempotency_key=?3",
@@ -592,6 +738,10 @@ fn admit_with_metadata(
             params![record.id, run_id, node],
         )?;
     }
+    if let Some(window) = window {
+        tx.execute("UPDATE agent_message_delivery SET host_deadline_ms=?2,host_revision=?3 WHERE interaction_id=?1",
+            params![record.id, window.deadline_ms, window.revision])?;
+    }
     make_available(&tx, request.recipient, &record.id)?;
     tx.commit()?;
     Ok(Admitted {
@@ -656,6 +806,32 @@ fn reply_with_claim(
 ) -> Result<Replied> {
     validate_message(message)?;
     let tx = conn.unchecked_transaction()?;
+    if let Some(claim) = claim {
+        // Definite pre-submit failure settles ownership even when deletion
+        // or an earlier result rules out publishing the failure notice.
+        if detached_turns::finish_prepared(&tx, claim, true)? {
+            tx.commit()?;
+            return Err(Error::new(
+                "stale_claim",
+                "The requester was removed before submission.",
+            ));
+        }
+        let replied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM structured_replies r
+             JOIN agent_message_delivery d ON d.interaction_id=r.request_id
+             WHERE r.request_id=?1 AND d.recipient=?2 AND d.operation='followup_task')",
+            params![request_id, sender],
+            |row| row.get(0),
+        )?;
+        if replied {
+            finish_claim(&tx, claim, "failed_before_submit")?;
+            tx.commit()?;
+            return Err(Error::new(
+                "conflicting_reply",
+                "The task already has a terminal reply.",
+            ));
+        }
+    }
     let replied = reply_in_transaction(&tx, sender, request_id, status, message, claim)?;
     tx.commit()?;
     Ok(replied)
@@ -824,6 +1000,7 @@ pub(super) fn delete_references(
     recipient: &str,
     interaction_ids: &[String],
 ) -> rusqlite::Result<()> {
+    detached_turns::detach(conn, recipient)?;
     // Delete by identities before delivery metadata disappears, including host tasks.
     conn.execute(
         "DELETE FROM agent_message_task_turns WHERE recipient=?1 OR request_id IN (
@@ -949,9 +1126,10 @@ pub fn receive(
         .unwrap_or(ack);
     // Select only available work. Scheduler-owned entries never reach model
     // receive; a successful receiver claim excludes any future scheduler claim.
-    let rows: Vec<(i64, String)> = {
+    let rows: Vec<(i64, String, bool)> = {
         let mut statement = tx.prepare(
-            "SELECT a.sequence,a.interaction_id FROM agent_message_availability a
+            "SELECT a.sequence,a.interaction_id,COALESCE(d.operation='followup_task' AND d.owner='pending',0)
+             FROM agent_message_availability a
             JOIN interactions i ON i.id=a.interaction_id
             LEFT JOIN agent_message_delivery d ON d.interaction_id=i.id
             WHERE a.recipient=?1 AND a.sequence>?2
@@ -961,7 +1139,7 @@ pub fn receive(
             ORDER BY a.sequence LIMIT ?3",
         )?;
         let rows = statement.query_map(params![recipient, after, limit + 1], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
@@ -971,7 +1149,14 @@ pub fn receive(
     let mut body_bytes = 0;
     // Reserve the fixed page/operation envelope and both opaque cursor tokens.
     let mut serialized_bytes = 1024;
-    for (seq, id) in rows.into_iter().take(limit as usize) {
+    let blocked = rows.iter().any(|(_, _, pending)| *pending)
+        && task_occupied(&tx, recipient, TaskAdmission::Peer)?;
+    for (seq, id, pending_task) in rows.into_iter().take(limit as usize) {
+        if blocked && pending_task {
+            // Never acknowledge past a task that the receiver cannot claim.
+            has_more = false;
+            break;
+        }
         let record = load(&tx, &id)?;
         let InteractionBodyRef::Inline { body } = record.body_ref else {
             return Err(Error::new(
@@ -1044,6 +1229,26 @@ pub struct TaskClaim {
     pub record: InteractionRecord,
     pub token: String,
     pub generation: u64,
+}
+
+/// A returned claim may be reissued under the same interaction ID. Only its
+/// current token may write, and an exact early reply ends that authority.
+pub fn host_write_current(
+    conn: &Connection,
+    id: &str,
+    token: &str,
+    generation: u64,
+    deadline_ms: i64,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+        SELECT 1 FROM agent_message_delivery d JOIN interactions i ON i.id=d.interaction_id
+        WHERE d.interaction_id=?1 AND d.claim_token=?2 AND d.generation=?3
+          AND d.host_deadline_ms=?4 AND d.owner='dispatching' AND i.status='awaiting_reply'
+    )",
+        params![id, token, generation, deadline_ms],
+        |row| row.get(0),
+    )?)
 }
 
 /// Recover only the Claude-mod attempt named by resolver-owned non-submission
@@ -1173,7 +1378,7 @@ fn claim_selected_task(
     expected_id: Option<&str>,
     host_eligible: impl Fn(&str, u64) -> bool,
 ) -> Result<Option<TaskClaim>> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let id = next_claimable_task_id(&tx, recipient, generation, host_eligible)?;
     let Some(id) = id else {
         return Ok(None);
@@ -1207,23 +1412,43 @@ pub fn next_claimable_task_id(
     generation: u64,
     host_eligible: impl Fn(&str, u64) -> bool,
 ) -> Result<Option<String>> {
-    let mut statement = conn.prepare("SELECT d.interaction_id,d.generation,h.interaction_id IS NOT NULL
+    let mut statement = conn.prepare("SELECT d.interaction_id,d.generation,h.interaction_id IS NOT NULL,d.host_deadline_ms,d.host_revision
         FROM agent_message_delivery d JOIN agent_message_availability a ON a.interaction_id=d.interaction_id JOIN interactions i ON i.id=d.interaction_id
         LEFT JOIN agent_message_host_tasks h ON h.interaction_id=i.id
         WHERE d.recipient=?1 AND d.operation='followup_task' AND d.owner='pending' AND i.status='awaiting_reply'
         ORDER BY a.sequence")?;
     let mut rows = statement.query([recipient])?;
-    let mut selected = None;
+    let mut host_seen = false;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let admitted: u64 = row.get(1)?;
         let host: bool = row.get(2)?;
-        if !host || (admitted == generation && host_eligible(&id, admitted)) {
-            selected = Some(id);
-            break;
+        if !host {
+            // A protected owner blocks all pending tasks, including the
+            // background route. Recheck in the same writer as the claim.
+            if task_occupied(conn, recipient, TaskAdmission::Peer)? {
+                return Ok(None);
+            }
+            return Ok(Some(id));
         }
+        // A contended host head cannot be overtaken by a later host visit.
+        // Ordinary mailbox tasks retain their own eligibility.
+        if host_seen {
+            continue;
+        }
+        host_seen = true;
+        if admitted != generation
+            || !host_eligible(&id, admitted)
+            || task_occupied(conn, recipient, TaskAdmission::QueuedHost)?
+        {
+            continue;
+        }
+        if let Some(deadline_ms) = row.get::<_, Option<i64>>(3)? {
+            check_host_window(conn, recipient, deadline_ms, row.get(4)?)?;
+        }
+        return Ok(Some(id));
     }
-    Ok(selected)
+    Ok(None)
 }
 
 /// Withdraw a live automation waiter's unclaimed task. A scheduler or receiver
@@ -1248,6 +1473,20 @@ pub fn expire_pending_host_task(conn: &Connection, id: &str) -> Result<Option<In
     };
     tx.commit()?;
     Ok(record)
+}
+
+/// Candidate withdrawals for one recipient. Only a subsequent conditional
+/// pending -> expired update can prove the worker never took ownership.
+pub fn pending_host_visits(conn: &Connection, recipient: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT h.interaction_id FROM agent_message_availability a
+         JOIN agent_message_host_tasks h ON h.interaction_id=a.interaction_id
+         JOIN agent_message_delivery d ON d.interaction_id=h.interaction_id
+         WHERE a.recipient=?1 AND d.recipient=?1 AND d.operation='followup_task'
+           AND d.owner='pending'",
+    )?;
+    let rows = statement.query_map([recipient], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// On application restart, discard only pending live prompts for an
@@ -1292,6 +1531,11 @@ pub fn finish_claim(conn: &Connection, claim: &TaskClaim, state: &str) -> Result
     };
     let changed = conn.execute("UPDATE agent_message_delivery SET owner=?4,continuation_state=CASE WHEN operation='reply' AND ?5!='dispatching' THEN ?5 ELSE continuation_state END WHERE interaction_id=?1 AND claim_token=?2 AND generation=?3 AND owner='dispatching'",params![claim.record.id,claim.token,claim.generation,state,continuation_state])?;
     if changed != 1 {
+        if matches!(state, "failed_before_submit" | "uncertain")
+            && detached_turns::finish_prepared(conn, claim, state == "failed_before_submit")?
+        {
+            return Ok(());
+        }
         return Err(Error::new(
             "stale_claim",
             "Scheduler claim no longer owns this task.",
