@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+use wardian_core::agent_spawn::RemovalError;
 use wardian_core::models::AgentConfig;
 
 #[path = "removal_processes.rs"]
@@ -127,6 +128,41 @@ pub(super) async fn remove_agent<R: tauri::Runtime>(
     tokio::spawn(operation)
         .await
         .map_err(|error| format!("Agent removal continuation failed: {error}"))?
+}
+
+/// Give up only when both are used up. The time counts from the first
+/// contention, so slow checks or a slow SQLite writer do not use it. The
+/// attempts keep a few lost races after such waits from ending a removal.
+const CONTENTION_LIMIT: Duration = Duration::from_secs(30);
+const CONTENTION_ATTEMPTS: u32 = 10;
+
+/// Repeat one removal transaction while other writers keep the lease store
+/// busy. `attempt` must contain every check that precedes the transaction. A
+/// contended attempt has already rolled back and released SQLite, so the other
+/// writer can finish during the pause. No other result is ever repeated, and
+/// file writes and process joins stay outside. This blocks its thread.
+fn repeat_contended<T>(attempt: impl FnMut() -> Result<T, RemovalError>) -> Result<T, String> {
+    repeat_contended_for(CONTENTION_LIMIT, attempt)
+}
+
+fn repeat_contended_for<T>(
+    limit: Duration,
+    mut attempt: impl FnMut() -> Result<T, RemovalError>,
+) -> Result<T, String> {
+    let mut first = None;
+    let mut contended = 0;
+    loop {
+        let result = attempt();
+        if !matches!(result, Err(RemovalError::Contended)) {
+            return result.map_err(|error| error.to_string());
+        }
+        contended += 1;
+        let since = *first.get_or_insert_with(std::time::Instant::now);
+        if contended >= CONTENTION_ATTEMPTS && since.elapsed() >= limit {
+            return result.map_err(|error| error.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 struct RemovalAuthority {
@@ -454,22 +490,32 @@ async fn finish_ordinary_after_json<R: tauri::Runtime>(
     let deletion = state
         .interactions
         .delete_agent_durable_state_fenced(session_id, move || {
-            tauri::async_runtime::block_on(validate_live_removal(&owner, &delete_app, &id, None))?;
-            if bound::roster(&owner.home)?
-                .iter()
-                .any(|config| config.session_id == id)
-            {
-                return Err("Removal roster no longer proves absence".into());
-            }
-            tauri::async_runtime::block_on(validate_live_removal(&owner, &delete_app, &id, None))?;
-            wardian_core::db::delete_agent_after_owned_removal_fenced(&id, true, || {
-                owner
-                    .admission
-                    .authority
-                    .lifecycle_heartbeat
-                    .ensure_active("delete durable agent state")
+            repeat_contended(|| {
+                let validate = || {
+                    tauri::async_runtime::block_on(validate_live_removal(
+                        &owner,
+                        &delete_app,
+                        &id,
+                        None,
+                    ))
+                };
+                validate()?;
+                if bound::roster(&owner.home)?
+                    .iter()
+                    .any(|config| config.session_id == id)
+                {
+                    return Err("Removal roster no longer proves absence".into());
+                }
+                validate()?;
+                wardian_core::db::delete_agent_after_owned_removal_fenced(&id, true, || {
+                    owner
+                        .admission
+                        .authority
+                        .lifecycle_heartbeat
+                        .hold_for_removal("delete durable agent state", &id)
+                })
+                .map_err(|error| error.context("Failed to delete agent state"))
             })
-            .map_err(|error| format!("Failed to delete agent state: {error}"))
         })
         .await;
     if let Err(error) = deletion {
@@ -522,23 +568,25 @@ async fn finish_bound_after_json<R: tauri::Runtime>(
     let seal_app = app.clone();
     let unsealed = ticket.clone();
     let sealed = tokio::task::spawn_blocking(move || {
-        bound::seal(
-            &unsealed,
-            &receipt,
-            &owner.home,
-            || {
-                tauri::async_runtime::block_on(validate_detached_removal(
-                    &owner, &seal_app, &unsealed,
-                ))
-            },
-            || {
-                owner
-                    .admission
-                    .authority
-                    .lifecycle_heartbeat
-                    .ensure_active("seal bound closure")
-            },
-        )
+        repeat_contended(|| {
+            bound::seal(
+                &unsealed,
+                &receipt,
+                &owner.home,
+                || {
+                    tauri::async_runtime::block_on(validate_detached_removal(
+                        &owner, &seal_app, &unsealed,
+                    ))
+                },
+                || {
+                    owner
+                        .admission
+                        .authority
+                        .lifecycle_heartbeat
+                        .hold_for_removal("seal bound closure", &unsealed.agent_id)
+                },
+            )
+        })
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -547,24 +595,26 @@ async fn finish_bound_after_json<R: tauri::Runtime>(
     state
         .interactions
         .delete_agent_durable_state_fenced(&ticket.agent_id, move || {
-            bound::complete(
-                &sealed,
-                &owner.home,
-                || {
-                    tauri::async_runtime::block_on(validate_detached_removal(
-                        &owner,
-                        &delete_app,
-                        &sealed,
-                    ))
-                },
-                || {
-                    owner
-                        .admission
-                        .authority
-                        .lifecycle_heartbeat
-                        .ensure_active("delete bound state")
-                },
-            )
+            repeat_contended(|| {
+                bound::complete(
+                    &sealed,
+                    &owner.home,
+                    || {
+                        tauri::async_runtime::block_on(validate_detached_removal(
+                            &owner,
+                            &delete_app,
+                            &sealed,
+                        ))
+                    },
+                    || {
+                        owner
+                            .admission
+                            .authority
+                            .lifecycle_heartbeat
+                            .hold_for_removal("delete bound state", &sealed.agent_id)
+                    },
+                )
+            })
         })
         .await?;
     Ok(agent)

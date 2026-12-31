@@ -271,21 +271,24 @@ async fn finish<R: tauri::Runtime>(owner: Ownership, app: AppHandle<R>) -> Resul
     let result = state
         .interactions
         .delete_agent_durable_state_fenced(&id, move || {
-            tauri::async_runtime::block_on(validate_absence(&delete_owner, &delete_app))?;
-            if bound::roster(&delete_owner.home)?
-                .iter()
-                .any(|config| config.session_id == delete_owner.row.session_id)
-            {
-                return Err("Persisted removal roster no longer proves absence".into());
-            }
-            db::delete_unloaded_agent_fenced(&delete_owner.row, || {
-                delete_owner
-                    .admission
-                    .authority
-                    .lifecycle_heartbeat
-                    .ensure_active("delete persisted agent state")
+            repeat_contended(|| {
+                let row = &delete_owner.row;
+                tauri::async_runtime::block_on(validate_absence(&delete_owner, &delete_app))?;
+                if bound::roster(&delete_owner.home)?
+                    .iter()
+                    .any(|config| config.session_id == row.session_id)
+                {
+                    return Err("Persisted removal roster no longer proves absence".into());
+                }
+                db::delete_unloaded_agent_fenced(row, || {
+                    delete_owner
+                        .admission
+                        .authority
+                        .lifecycle_heartbeat
+                        .hold_for_removal("delete persisted agent state", &row.session_id)
+                })
+                .map_err(|error| error.context("Failed to delete persisted agent state"))
             })
-            .map_err(|error| format!("Failed to delete persisted agent state: {error}"))
         })
         .await;
     if let Err(error) = result {

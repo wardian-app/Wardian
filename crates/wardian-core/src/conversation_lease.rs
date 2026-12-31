@@ -1,9 +1,11 @@
 use fs2::FileExt;
 mod hold_release;
+mod removal_hold;
 pub use hold_release::{
     release_previous_provider_hold_after_exit, release_previous_provider_hold_exact,
 };
 use once_cell::sync::Lazy;
+pub use removal_hold::{try_hold_lifecycle_lease, LifecycleLeaseHold, LifecycleLeaseHoldError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},

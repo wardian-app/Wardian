@@ -1,10 +1,12 @@
+use crate::agent_spawn::RemovalError;
+use crate::conversation_lease::LifecycleLeaseHold;
 use crate::paths::state_db_path;
 pub mod agent_messaging;
 pub mod automation_reservations;
 pub mod causality;
 pub mod registered_dispatch;
 use once_cell::sync::Lazy;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::sync::{Arc, Mutex};
 
 use crate::control::{
@@ -596,24 +598,25 @@ fn delete_agent_with_claims(
     transaction.commit()
 }
 
-/// Preserve outer lifecycle ownership across SQL lock waits. The callback must
-/// validate only the retained lease, without acquiring an outer agent-map lock.
+/// Preserve outer lifecycle ownership across SQL lock waits. The callback runs
+/// once this transaction owns the SQLite writer. It must not wait for any lock.
+/// The lease that it returns stays exclusive until the transaction has ended.
 pub fn delete_agent_after_owned_removal_fenced(
     session_id: &str,
     closure_proved: bool,
-    fence: impl FnOnce() -> Result<(), String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    fence: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<(), RemovalError> {
     delete_agent_fenced(session_id, closure_proved, None, fence)
 }
 
 /// Cascade an unloaded identity only while its exact database record remains
 /// unchanged and no unresolved spawn owns it. The app retains lifecycle and
 /// roster exclusion and proves runtime-owner absence before calling this API.
-/// The SQL-lock fence validates that retained lifecycle authority only.
+/// The fence follows the same rules as in the loaded deletion above.
 pub fn delete_unloaded_agent_fenced(
     expected: &AgentRow,
-    fence: impl FnOnce() -> Result<(), String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    fence: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<(), RemovalError> {
     delete_agent_fenced(&expected.session_id, true, Some(expected), fence)
 }
 
@@ -621,13 +624,16 @@ fn delete_agent_fenced(
     session_id: &str,
     closure_proved: bool,
     expected: Option<&AgentRow>,
-    fence: impl FnOnce() -> Result<(), String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    fence: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<(), RemovalError> {
     let mut guard = DB_CONN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let conn = guard.as_mut().ok_or("database not initialized")?;
-    let transaction = conn.transaction()?;
+    // Declared before the transaction, so that a rollback ends first.
+    let hold;
+    // Wait for the writer now. A later wait would follow the lease check.
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::agent_spawn::reject_bound_ordinary_delete(&transaction, session_id)?;
     if let Some(expected) = expected {
         if get_agent_by_session_id_with_conn(&transaction, session_id)?.as_ref() != Some(expected) {
@@ -637,11 +643,12 @@ fn delete_agent_fenced(
             return Err("Cannot remove an unloaded agent with unresolved spawn ownership".into());
         }
     }
-    fence()?;
+    hold = fence()?;
     if closure_proved {
         crate::agent_spawn::delete_removed_agent_claims(&transaction, session_id)?;
     }
     delete_agent_records(&transaction, session_id)?;
+    crate::agent_spawn::still_held(&hold)?;
     transaction.commit()?;
     Ok(())
 }

@@ -1,12 +1,80 @@
 //! Exact, monotonic deletion dispositions for pending legacy name attempts.
 
 use super::*;
+use crate::conversation_lease::{LifecycleLeaseHold, LifecycleLeaseHoldError};
 use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod tests;
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Why one removal transaction rolled back.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RemovalError {
+    /// Another writer had the lease store. Nothing was committed, the SQLite
+    /// writer is free again, and this removal still owns its lease. The caller
+    /// may repeat the whole transaction, including every check before it.
+    #[error("the conversation lease store is busy; this removal step was not committed")]
+    Contended,
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl RemovalError {
+    pub fn context(self, message: &str) -> Self {
+        match self {
+            Self::Contended => Self::Contended,
+            Self::Refused(error) => Self::Refused(format!("{message}: {error}")),
+        }
+    }
+}
+
+impl From<String> for RemovalError {
+    fn from(error: String) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<&str> for RemovalError {
+    fn from(error: &str) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+impl From<rusqlite::Error> for RemovalError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Refused(error.to_string())
+    }
+}
+
+impl From<LifecycleLeaseHoldError> for RemovalError {
+    fn from(error: LifecycleLeaseHoldError) -> Self {
+        match error {
+            LifecycleLeaseHoldError::Busy => Self::Contended,
+            error => Self::Refused(error.to_string()),
+        }
+    }
+}
+
+/// A store closure returns boxed errors. Contention keeps its meaning.
+impl From<Box<dyn std::error::Error>> for RemovalError {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
+        match error.downcast::<Self>() {
+            Ok(error) => *error,
+            Err(error) => Self::Refused(error.to_string()),
+        }
+    }
+}
+
+/// The last check before a removal commits. Only startup recovery, which owns
+/// the whole home, has no lease to check.
+pub(crate) fn still_held(hold: &Option<LifecycleLeaseHold>) -> Result<(), RemovalError> {
+    match hold {
+        Some(hold) => Ok(hold.still_exact()?),
+        None => Ok(()),
+    }
+}
 
 /// Non-secret identity of the actual separately saved roster incarnation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,14 +244,17 @@ fn reject_older_pending(conn: &Connection, agent: &str, sequence: i64) -> StoreR
 }
 
 /// Classify once before JSON publication. Storage failure never means ordinary.
-/// The fence runs after SQL admission and must not acquire outer app locks.
+/// The fence runs after SQL admission. It must not wait for any lock, and the
+/// lease that it returns stays exclusive until this transaction has ended.
 pub fn admit_bound_removal(
     identity: &RemovalAgentIdentity,
     generation: Option<u64>,
     profile: &RemovalProfileIdentity,
-    fence: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<BoundRemovalTicket>, String> {
+    fence: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<Option<BoundRemovalTicket>, RemovalError> {
     crate::db::get_db_conn(|conn| {
+        // Declared before the transaction, so that a rollback ends first.
+        let hold;
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let Some(attempt) = latest(&tx, &identity.agent_id)? else {
@@ -229,7 +300,7 @@ pub fn admit_bound_removal(
             claims,
             closure: None,
         };
-        fence()?;
+        hold = fence()?;
         let changed = tx.execute(
             "UPDATE legacy_name_attempts SET removal_state = 'intent', removal_binding_json = ?3
             WHERE attempt_id = ?1 AND sequence = ?2 AND removal_state IS NULL",
@@ -249,10 +320,11 @@ pub fn admit_bound_removal(
             state: "intent".into(),
             binding,
         };
+        still_held(&hold)?;
         tx.commit()?;
         Ok(Some(result))
     })
-    .map_err(|error| error.to_string())
+    .map_err(RemovalError::from)
 }
 
 /// Read-only classification under the caller's lifecycle and roster guards.
@@ -333,13 +405,13 @@ fn unchanged_store(conn: &Connection, binding: &Binding) -> StoreResult<()> {
 }
 
 /// Seal physical closure separately so a later DELETE abort cannot erase it.
-/// Recheck the retained lease after waiting for the SQL transaction.
+/// The fence follows the same rules as in `admit_bound_removal`.
 pub fn seal_bound_removal(
     expected: &BoundRemovalTicket,
     closure: &RemovalClosureReceipt,
     profile: &RemovalProfileIdentity,
-    fence: impl FnOnce() -> Result<(), String>,
-) -> Result<BoundRemovalTicket, String> {
+    fence: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<BoundRemovalTicket, RemovalError> {
     if !closure.broker_closed
         || !closure.all_process_handles_joined
         || closure.runtime_generation != expected.binding.runtime_generation
@@ -347,6 +419,7 @@ pub fn seal_bound_removal(
         return Err("Bound deletion has no exact owned closure proof".into());
     }
     crate::db::get_db_conn(|conn| {
+        let hold;
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let (mut current, _, _) = current_ticket(&tx, expected)?;
         if profile != &current.binding.profile { return Err("Deletion profile ownership changed".into()); }
@@ -356,27 +429,28 @@ pub fn seal_bound_removal(
             return Err("Deletion already has a different closure receipt".into());
         }
         current.binding.closure = Some(closure.clone());
-        fence()?;
+        hold = fence()?;
         let sealed = tx.execute("UPDATE legacy_name_attempts SET removal_state = 'closure_proved', removal_binding_json = ?3
             WHERE attempt_id = ?1 AND sequence = ?2 AND removal_state = 'intent'",
             params![current.attempt_id, current.sequence, serde_json::to_string(&current.binding)?])?;
         if sealed != 1 { return Err("Deletion lost its closure seal fence".into()); }
         current.state = "closure_proved".into();
+        still_held(&hold)?;
         tx.commit()?;
         Ok(current)
-    }).map_err(|error| error.to_string())
+    }).map_err(RemovalError::from)
 }
 
 /// Complete only metadata under fresh live or exclusive-home ownership. The
 /// caller supplies the actual JSON and current profile under the roster barrier.
-/// The final lease fence runs in the transaction immediately before deletion.
-/// Lifecycle and roster guards remain with the caller through this callback.
+/// The fence follows the same rules as in `admit_bound_removal`. Lifecycle and
+/// roster guards remain with the caller through this callback.
 pub fn complete_bound_removal(
     expected: &BoundRemovalTicket,
     roster: &[crate::models::AgentConfig],
     profile: &RemovalProfileIdentity,
-    fence: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    fence: impl FnOnce() -> Result<Option<LifecycleLeaseHold>, RemovalError>,
+) -> Result<(), RemovalError> {
     if roster
         .iter()
         .any(|config| config.session_id == expected.agent_id)
@@ -384,6 +458,7 @@ pub fn complete_bound_removal(
         return Err("Deletion roster contains a target incarnation".into());
     }
     crate::db::get_db_conn(|conn| {
+        let hold;
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let (current, purpose, phase) = current_ticket(&tx, expected)?;
         if current.state == "done" {
@@ -409,7 +484,7 @@ pub fn complete_bound_removal(
         if uncertain || !(phase == "completed" || (purpose == "rename" && matches!(phase.as_str(), "reserved" | "effects_possible"))) {
             return Err("Deletion cannot cover unresolved launch ownership".into());
         }
-        fence()?;
+        hold = fence()?;
         let had_qualified_row = crate::agent_roster_proof::qualified_removal(&tx, &current.binding.roster)?
             && crate::db::get_agent_by_session_id_with_conn(&tx, &current.agent_id)?.is_some();
         super::delete_removed_agent_claims(&tx, &current.agent_id)?;
@@ -420,9 +495,10 @@ pub fn complete_bound_removal(
         if had_qualified_row {
             crate::agent_roster_proof::retire(&tx, &current.agent_id)?;
         }
+        still_held(&hold)?;
         tx.commit()?;
         Ok(())
-    }).map_err(|error| error.to_string())
+    }).map_err(RemovalError::from)
 }
 
 /// Startup inspects dispositions without adopting names or recreating agents.
