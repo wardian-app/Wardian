@@ -413,7 +413,9 @@ export const AgentsOverviewView: React.FC<AgentsOverviewViewProps> = ({
   const gridStyle: React.CSSProperties = {
     display: 'grid',
     gridTemplateColumns,
-    gridAutoRows: isMaximized
+    // A lone card follows the pane in CSS. A measured height arrives after the
+    // resize debounce, and until then the pane can scroll past its content.
+    gridAutoRows: overviewLayout.presentationMode === "single"
       ? '100%'
       : mode === "grid"
         ? `${manualLayout.row_height}px`

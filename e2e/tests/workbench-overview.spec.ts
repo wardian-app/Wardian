@@ -158,6 +158,24 @@ test("derives Auto from the measured container and keeps explicit Grid/Single st
   await expect(visibleAgentCards(page)).toHaveCount(1);
 });
 
+test("never lets a lone Auto card scroll past the pane while the pane shrinks", async ({ page }) => {
+  await bootOverview(page, {
+    document: overviewDocument("auto"),
+    agents: [ALPHA_AGENT],
+    viewport: { width: 1280, height: 800 },
+  });
+  await expect(overviewMode(page)).toHaveAttribute("data-overview-mode", "single");
+
+  // Shrink and measure in one task, so that no resize observer or debounce can
+  // run in between: the card must already fit without a new measurement.
+  const pane = await page.getByTestId("agents-overview-container").evaluate((element) => {
+    const before = element.clientHeight;
+    element.style.height = `${before - 36}px`;
+    return { shrunk: before - element.clientHeight, overflow: element.scrollHeight - element.clientHeight };
+  });
+  expect(pane).toEqual({ shrunk: 36, overflow: 0 });
+});
+
 test("restores persisted Single independently of roster targets and falls back when focus disappears", async ({ page }) => {
   const controller = await bootOverview(page, {
     document: overviewDocument("single", BETA_AGENT.session_id),
