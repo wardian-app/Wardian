@@ -118,6 +118,26 @@ pub(super) async fn observe_codex_task(
     let result = client
         .wait_for_final_result(&binding.provider_turn_id, timeout)
         .await;
+    settle_codex_task(interactions, client, binding, result).await
+}
+
+// The background observer owns closure even after an explicit reply has
+// completed the task. Only loss of exact observation makes the turn uncertain.
+async fn observe_live_codex_task(
+    interactions: &InteractionState,
+    client: &CodexSharedClient,
+    binding: &store::TaskTurnBinding,
+) -> Result<(Option<store::Replied>, String), ControlError> {
+    let result = client.observe_turn(&binding.provider_turn_id).await;
+    settle_codex_task(interactions, client, binding, result).await
+}
+
+async fn settle_codex_task(
+    interactions: &InteractionState,
+    client: &CodexSharedClient,
+    binding: &store::TaskTurnBinding,
+    result: Result<(String, String), CodexSharedError>,
+) -> Result<(Option<store::Replied>, String), ControlError> {
     let (status, answer) = match result {
         Ok(result) => result,
         Err(error) => {
@@ -162,8 +182,7 @@ pub(super) fn spawn_codex_task_completion(
     binding: store::TaskTurnBinding,
 ) {
     tokio::spawn(async move {
-        let result =
-            observe_codex_task(&interactions, &client, &binding, Duration::from_secs(900)).await;
+        let result = observe_live_codex_task(&interactions, &client, &binding).await;
         // Idle and an explicit reply may both precede the terminal commit.
         // Restore a consumed peer opportunity only after exact host closure.
         if let Some(app) = app.as_ref() {

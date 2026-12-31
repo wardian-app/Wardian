@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
-use wardian_core::agent_messaging::{AgentMessagePage, TaskDeliveryOwner};
+use wardian_core::agent_messaging::{AgentMessagePage, AgentMessagingError, TaskDeliveryOwner};
 use wardian_core::control::{InteractionKind, InteractionStatus, ProviderInputReadiness};
 
 const REQUESTER: &str = "completion-requester";
@@ -204,6 +204,18 @@ impl Fixture {
             panic!("task admission response");
         };
         assert_eq!(delivery_owner, TaskDeliveryOwner::Unclaimed);
+        self.deliver(request_id, turn, early, receipted, reply_before_ack)
+            .await
+    }
+
+    async fn deliver(
+        &mut self,
+        request_id: String,
+        turn: &str,
+        early: bool,
+        receipted: bool,
+        reply_before_ack: bool,
+    ) -> store::TaskTurnBinding {
         let claim = self
             .state
             .interactions
@@ -306,6 +318,24 @@ impl Fixture {
         binding
     }
 
+    async fn replied_host(&mut self) -> store::TaskTurnBinding {
+        let task = self
+            .state
+            .interactions
+            .admit_host_automation_task("first", "node", RECIPIENT, "work", || {})
+            .await
+            .unwrap();
+        let binding = self
+            .deliver(task.record.id, "live", false, true, false)
+            .await;
+        self.state
+            .interactions
+            .reply_agent_message(RECIPIENT, &binding.request_id, ReplyStatus::Done, "early")
+            .await
+            .unwrap();
+        binding
+    }
+
     async fn assert_no_process_start(&mut self, expected_tasks: usize) {
         self.peer.barrier(&self.client).await;
         assert_eq!(
@@ -337,17 +367,30 @@ impl Fixture {
 async fn scenario(
     run: impl for<'a> FnOnce(&'a mut Fixture) -> Pin<Box<dyn Future<Output = ()> + 'a>>,
 ) {
-    let _home = TestWardianHome::new_async().await;
+    with_fixture(move |fixture| {
+        let work = run(fixture);
+        Box::pin(async move {
+            tokio::time::timeout(DEADLINE, work)
+                .await
+                .expect("integration scenario deadline");
+        })
+    })
+    .await;
+}
+
+async fn with_fixture(
+    run: impl for<'a> FnOnce(&'a mut Fixture) -> Pin<Box<dyn Future<Output = ()> + 'a>>,
+) {
+    // All participants, including deletion, use the same migrated connection.
+    // Persistence and second-writer tests use separate file-backed fixtures.
+    let _home = TestWardianHome::in_memory_async().await;
     let mut fixture = tokio::time::timeout(DEADLINE, Fixture::new())
         .await
         .expect("fixture deadline");
-    let outcome = AssertUnwindSafe(tokio::time::timeout(DEADLINE, run(&mut fixture)))
-        .catch_unwind()
-        .await;
+    let outcome = AssertUnwindSafe(run(&mut fixture)).catch_unwind().await;
     fixture.client.close().await;
-    match outcome {
-        Ok(result) => result.expect("integration scenario deadline"),
-        Err(panic) => std::panic::resume_unwind(panic),
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -833,6 +876,98 @@ async fn explicit_done_failed_and_blocked_win_over_later_automatic_final() {
     .await;
 }
 
+fn admit_host(generation: u64) -> Result<store::Admitted, AgentMessagingError> {
+    store::with_db(|conn| {
+        store::admit_host_task(
+            conn,
+            ("run", "node"),
+            RECIPIENT,
+            "work",
+            generation,
+            store::HostAdmission {
+                mode: store::HostTaskMode::IfVacant,
+                deadline_ms: i64::MAX,
+                revision: None,
+            },
+        )
+    })
+}
+
+#[tokio::test]
+async fn live_observer_outlasts_caller_and_releases_only_on_exact_completion() {
+    with_fixture(|fixture| {
+        Box::pin(async move {
+            // Keep the fixture's real I/O budget separate from the virtual jump.
+            let end = std::time::Instant::now() + DEADLINE;
+            let binding = tokio::time::timeout(DEADLINE, fixture.replied_host())
+                .await
+                .expect("host admission deadline");
+            let mailbox = &fixture.state.interactions;
+            tokio::time::pause();
+            let observer = observe_live_codex_task(mailbox, &fixture.client, &binding);
+            let caller = fixture.client.wait_for_final_result("live", WAIT);
+            tokio::pin!(observer, caller);
+            assert_pending(observer.as_mut()).await;
+            assert_pending(caller.as_mut()).await;
+            tokio::time::advance(Duration::from_secs(901)).await;
+            tokio::time::resume();
+            let remaining = end.saturating_duration_since(std::time::Instant::now());
+            tokio::time::timeout(remaining, async {
+                let timeout = caller.await.unwrap_err();
+                assert_eq!(timeout.code, "submitted_unconfirmed");
+                assert_pending(observer.as_mut()).await;
+                let pending = store::with_db(store::pending_task_turn_bindings).unwrap();
+                assert_eq!(pending.as_slice(), std::slice::from_ref(&binding));
+                assert_eq!(
+                    admit_host(binding.generation).err().unwrap().code,
+                    store::HOST_TASK_BUSY
+                );
+                fixture.peer.complete(THREAD, "other", "unrelated").await;
+                fixture.peer.barrier(&fixture.client).await;
+                assert_pending(observer.as_mut()).await;
+                fixture.peer.complete(THREAD, "live", FINAL).await;
+                let (published, answer) = observer.await.unwrap();
+                assert!(published.is_none());
+                assert_eq!(answer, FINAL);
+                let reply = mailbox.structured_reply(&binding.request_id).await.unwrap();
+                assert_eq!(reply.body, "early");
+                assert!(store::with_db(|conn| store::host_turn_settled(conn, &binding)).unwrap());
+                admit_host(binding.generation).unwrap();
+                fixture.peer.barrier(&fixture.client).await;
+                assert_eq!(fixture.peer.task_starts, 1);
+            })
+            .await
+            .expect("late completion deadline");
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_observer_disconnect_holds_replied_host() {
+    scenario(|fixture| {
+        Box::pin(async move {
+            let binding = fixture.replied_host().await;
+            let observer =
+                observe_live_codex_task(&fixture.state.interactions, &fixture.client, &binding);
+            tokio::pin!(observer);
+            assert_pending(observer.as_mut()).await;
+            fixture.peer.socket.close(None).await.unwrap();
+            let error = observer.await.err().expect("observation lost");
+            assert_eq!(error.code, "submitted_unconfirmed");
+            assert!(store::with_db(store::pending_task_turn_bindings)
+                .unwrap()
+                .is_empty());
+            assert!(!store::with_db(|conn| store::host_turn_settled(conn, &binding)).unwrap());
+            assert_eq!(
+                admit_host(binding.generation).err().unwrap().code,
+                store::HOST_TASK_BUSY
+            );
+        })
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn replacement_fences_late_final() {
     assert_invalidated_turn(None).await;
@@ -854,22 +989,6 @@ async fn assert_invalidated_turn(deleted: Option<&'static str>) {
     scenario(move |fixture| {
         Box::pin(async move {
             let binding = fixture.task("invalidated", false).await;
-            let admit_host = || {
-                store::with_db(|conn| {
-                    store::admit_host_task(
-                        conn,
-                        ("run", "node"),
-                        RECIPIENT,
-                        "work",
-                        binding.generation,
-                        store::HostAdmission {
-                            mode: store::HostTaskMode::IfVacant,
-                            deadline_ms: i64::MAX,
-                            revision: None,
-                        },
-                    )
-                })
-            };
             {
                 let observer = observe_codex_task(
                     &fixture.state.interactions,
@@ -889,7 +1008,10 @@ async fn assert_invalidated_turn(deleted: Option<&'static str>) {
                         .await
                         .unwrap();
                     if id == REQUESTER {
-                        assert_eq!(admit_host().err().unwrap().code, store::HOST_TASK_BUSY);
+                        assert_eq!(
+                            admit_host(binding.generation).err().unwrap().code,
+                            store::HOST_TASK_BUSY
+                        );
                         assert_eq!(wait.as_mut().await.unwrap_err().code, "unauthorized");
                     }
                     assert_eq!(
@@ -941,7 +1063,7 @@ async fn assert_invalidated_turn(deleted: Option<&'static str>) {
                     .err()
                     .expect("invalidated task must reject late final");
                 if deleted == Some(REQUESTER) {
-                    let host = admit_host().unwrap();
+                    let host = admit_host(binding.generation).unwrap();
                     assert!(store::with_db(|conn| store::expire_pending_host_task(
                         conn,
                         &host.record.id

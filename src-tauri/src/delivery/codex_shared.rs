@@ -1338,20 +1338,27 @@ impl CodexSharedClient {
         turn_id: &str,
         timeout: Duration,
     ) -> Result<(String, String), CodexSharedError> {
+        tokio::time::timeout(timeout, self.observe_turn(turn_id))
+            .await
+            .map_err(|_| CodexSharedError::uncertain("turn completion timed out; not replayed"))?
+    }
+
+    /// Keep one exact subscription until terminal evidence or observation loss.
+    /// The lifetime of a live turn is independent of any caller's wait budget.
+    pub(crate) async fn observe_turn(
+        &self,
+        turn_id: &str,
+    ) -> Result<(String, String), CodexSharedError> {
         let mut completed = self.observation.borrow().completions.subscribe(turn_id)?;
-        tokio::time::timeout(timeout, async {
-            loop {
-                if let Some(result) = completed.borrow_and_update().clone() {
-                    return result;
-                }
-                completed
-                    .changed()
-                    .await
-                    .map_err(|_| CodexSharedError::uncertain("completion observation ended"))?;
+        loop {
+            if let Some(result) = completed.borrow_and_update().clone() {
+                return result;
             }
-        })
-        .await
-        .map_err(|_| CodexSharedError::uncertain("turn completion timed out; not replayed"))?
+            completed
+                .changed()
+                .await
+                .map_err(|_| CodexSharedError::uncertain("completion observation ended"))?;
+        }
     }
 
     /// Return the exact turn's authoritative final item text and unchanged terminal status.
