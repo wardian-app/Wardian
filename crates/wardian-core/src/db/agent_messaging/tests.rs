@@ -1,5 +1,29 @@
 use super::*;
 
+/// Legacy fixture shorthand. Production admission always supplies the
+/// original deadline and lifecycle revision with its chosen policy.
+pub(crate) fn admit_host_automation_task(
+    conn: &Connection,
+    run_id: &str,
+    node: &str,
+    recipient: &str,
+    message: &str,
+    generation: u64,
+) -> Result<Admitted> {
+    admit_host_task(
+        conn,
+        (run_id, node),
+        recipient,
+        message,
+        generation,
+        HostAdmission {
+            mode: HostTaskMode::Queue,
+            deadline_ms: i64::MAX,
+            revision: None,
+        },
+    )
+}
+
 pub(crate) fn claim_next_task(
     conn: &Connection,
     recipient: &str,

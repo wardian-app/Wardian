@@ -287,31 +287,6 @@ pub fn admit_with_requester_origin(
     admit_with_host_and_origin(conn, request, None, origin)
 }
 
-/// Legacy fixture shorthand. Production admission always supplies the
-/// original deadline and lifecycle revision with its chosen policy.
-#[cfg(test)]
-pub(crate) fn admit_host_automation_task(
-    conn: &Connection,
-    run_id: &str,
-    node: &str,
-    recipient: &str,
-    message: &str,
-    generation: u64,
-) -> Result<Admitted> {
-    admit_host_task(
-        conn,
-        (run_id, node),
-        recipient,
-        message,
-        generation,
-        HostAdmission {
-            mode: HostTaskMode::Queue,
-            deadline_ms: i64::MAX,
-            revision: None,
-        },
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HostTaskMode {
     /// Preserve each request in the mailbox until it can claim the conversation.
@@ -1548,4 +1523,4 @@ pub fn finish_claim(conn: &Connection, claim: &TaskClaim, state: &str) -> Result
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::claim_next_task;
+pub(crate) use tests::{admit_host_automation_task, claim_next_task};
