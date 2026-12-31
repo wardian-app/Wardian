@@ -1298,7 +1298,6 @@ console.log(JSON.stringify({ response: 'headless completed' }));
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let temp = tempfile::tempdir().expect("isolated authority home");
             let _home = IsolatedWardianHome::set(temp.path()).await;
-            wardian_core::db::init_db().expect("initialize isolated state database");
             configure_send_authority_home(temp.path());
             let state = AppState::new();
 
