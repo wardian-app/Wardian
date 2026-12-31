@@ -83,6 +83,9 @@ const AUDITED_SECURITY_PIN_TRANSITIONS = [
   { path: ["overrides", "dompurify"], from: "3.4.16", to: "3.4.17" },
   // GHSA-37g9-w4hg-h9qr (unbounded automatic pong responses) affects ws below 8.23.0.
   { path: ["overrides", "ws"], from: "8.21.0", to: "8.23.1" },
+  // GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr, GHSA-8862-65x6-997w, and
+  // GHSA-25qv-j4h4-x525 are all fixed in ws 8.23.4.
+  { path: ["overrides", "ws"], from: "8.23.1", to: "8.23.4" },
   // GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j (SAFE_FOR_TEMPLATES bypasses)
   // are fixed in DOMPurify 3.5.0.
   { path: ["overrides", "dompurify"], from: "3.4.17", to: "3.5.1" },
