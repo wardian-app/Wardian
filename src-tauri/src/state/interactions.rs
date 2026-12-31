@@ -25,6 +25,7 @@ pub struct InteractionState {
     pub(crate) records: Mutex<HashMap<String, InteractionRecord>>,
     replies: Mutex<HashMap<String, StructuredReply>>,
     host_task_fences: Mutex<HashMap<String, crate::delivery::admission::AutomationTaskFence>>,
+    host_tasks_stopped: std::sync::atomic::AtomicBool,
     provider_generations: Mutex<HashMap<String, Arc<Mutex<Option<u64>>>>>,
     provider_status_observations: Mutex<HashMap<String, u64>>,
     provider_inputs: Mutex<HashMap<String, ProviderInputState>>,
@@ -899,7 +900,7 @@ impl InteractionState {
         self.provider_inputs.lock().await.remove(session_id);
     }
 
-    async fn provider_generation_cell(
+    pub(crate) async fn provider_generation_cell(
         &self,
         session_id: &str,
         create: bool,

@@ -108,6 +108,65 @@ fn assert_failed(fixture: &Fixture, reason: &str) {
     assert!(!fixture.plan.owner.is_ready());
 }
 
+#[tokio::test]
+async fn live_automation_lost_pi_ack_keeps_the_original_claim_uncertain() {
+    use crate::delivery::admission::{AutomationTaskFence, ProviderWriteAuthority};
+    let fixture = Fixture::new().await;
+    fixture.plan.register_process(42);
+    let mut stream = fixture.connect().await;
+    fixture.hello(&mut stream).await;
+    fixture.ready(&mut stream).await;
+    let envelope = NativeMessageEnvelope {
+        interaction_id: "ask_synthetic".into(),
+        message_id: "ask_synthetic".into(),
+        target_agent_id: "agent-startup".into(),
+        sender_agent_id: Some("host".into()),
+        parent_interaction_id: None,
+        caller_idempotency_key: None,
+        generation: 7,
+        operation: NativeMessageOperation::StartTurn,
+        deadline_at: None,
+        body: "synthetic".into(),
+    };
+    let fence = AutomationTaskFence::new(
+        7,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        None,
+    );
+    let authority = ProviderWriteAuthority::Automation(fence.clone());
+    fence.close();
+    let rejected = fixture
+        .plan
+        .owner
+        .deliver_with_authority(envelope.clone(), Some(&authority))
+        .await
+        .unwrap_err();
+    assert!(!rejected.provider_boundary_crossed);
+    assert!(fixture.plan.owner.is_ready());
+    let next = ProviderWriteAuthority::Automation(AutomationTaskFence::new(
+        7,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        None,
+    ));
+    let sent = fixture
+        .plan
+        .owner
+        .deliver_with_authority(envelope, Some(&next));
+    let lose_ack = async move {
+        let command = read_frame(&mut stream).await.unwrap();
+        assert_eq!(command["delivery"]["message_id"], "ask_synthetic");
+        drop(stream);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(sent, lose_ack)
+    })
+    .await
+    .unwrap();
+    let lost = result.unwrap_err();
+    assert!(lost.provider_boundary_crossed);
+    assert_eq!(lost.code, "submitted_unconfirmed");
+}
+
 #[tokio::test(start_paused = true)]
 async fn preparation_has_no_timer_until_actual_process_registration() {
     let fixture = Fixture::new().await;

@@ -1049,10 +1049,7 @@ impl NativeDeliveryBroker {
                 dispatching.envelope.generation,
                 registration.runtime_generation,
                 &prompt,
-                client_send_authority
-                    .cloned()
-                    .map(super::admission::ProviderWriteAuthority::Remote)
-                    .as_ref(),
+                client_send_authority.map(super::admission::HttpWriteAuthority::Remote),
             )
             .await
         {
@@ -1820,6 +1817,10 @@ impl NativeDeliveryBroker {
                 false,
             )
         })?;
+        let authority = authority
+            .map(super::admission::HttpWriteAuthority::prepare)
+            .transpose()
+            .map_err(|code| error(NativeDeliveryErrorCode::CapabilityUnavailable, code, false))?;
         let dispatching = self
             .advance(
                 interaction_id,

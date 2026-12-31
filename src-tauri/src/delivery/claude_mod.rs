@@ -222,7 +222,19 @@ pub(crate) async fn try_deliver(
             updated_at: now,
         }
     };
-    let remote_permit = if let Some(authority) = authority {
+    // The mod already holds this exact input generation through publication.
+    // Re-locking its cell in the general write authority would reject every task.
+    let automation = match authority {
+        Some(super::admission::ProviderWriteAuthority::Automation(fence)) => Some(fence),
+        _ => None,
+    };
+    let remote_permit = if let Some(fence) = automation {
+        if !fence.write_allowed(Some(input_generation)) {
+            let _ = lease.release();
+            return Ok(Err(before_submit("automation_task_closed")));
+        }
+        None
+    } else if let Some(authority) = authority {
         match authority.acquire().await {
             Ok(permit) => Some(permit),
             Err(code) => {
@@ -266,6 +278,10 @@ pub(crate) async fn try_deliver(
     } else {
         &request.prompt
     };
+    if automation.is_some_and(|fence| !fence.write_allowed(Some(input_generation))) {
+        let _ = lease.release();
+        return Ok(Err(before_submit("automation_task_closed")));
+    }
     let publication = resolver.publish(seq, interaction_id, text, as_user);
     drop(remote_permit);
     let _ = lease.release();

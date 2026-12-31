@@ -473,7 +473,9 @@ pub(super) async fn dispatch_attached_task_with_request(
         .automation_task_fence(&claim)
         .await
         .map_err(control_error)?
-        .map(crate::delivery::admission::ProviderWriteAuthority::Automation);
+        .map(|fence| {
+            crate::delivery::admission::ProviderWriteAuthority::Automation(fence.detached())
+        });
     drop(lifecycle);
     // The actor revalidates this generation before writing. No lifecycle lock
     // is held while waiting for native protocol acknowledgement.

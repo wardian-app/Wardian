@@ -31,9 +31,9 @@ pub(super) async fn submit_codex_task(
         .automation_task_fence(claim)
         .await
         .map_err(|error| CodexSharedError::unsupported(error.to_string()))?;
-    if let Some(fence) = fence.as_ref() {
+    if let Some(fence) = fence {
         client
-            .followup_with_automation_fence(&claim.record.id, context, fence)
+            .followup_with_automation_fence(&claim.record.id, context, &fence.detached())
             .await
     } else {
         client.followup(&claim.record.id, context).await
@@ -118,6 +118,26 @@ pub(super) async fn observe_codex_task(
     let result = client
         .wait_for_final_result(&binding.provider_turn_id, timeout)
         .await;
+    settle_codex_task(interactions, client, binding, result).await
+}
+
+// The background observer owns closure even after an explicit reply has
+// completed the task. Only loss of exact observation makes the turn uncertain.
+async fn observe_live_codex_task(
+    interactions: &InteractionState,
+    client: &CodexSharedClient,
+    binding: &store::TaskTurnBinding,
+) -> Result<(Option<store::Replied>, String), ControlError> {
+    let result = client.observe_turn(&binding.provider_turn_id).await;
+    settle_codex_task(interactions, client, binding, result).await
+}
+
+async fn settle_codex_task(
+    interactions: &InteractionState,
+    client: &CodexSharedClient,
+    binding: &store::TaskTurnBinding,
+    result: Result<(String, String), CodexSharedError>,
+) -> Result<(Option<store::Replied>, String), ControlError> {
     let (status, answer) = match result {
         Ok(result) => result,
         Err(error) => {
@@ -138,16 +158,9 @@ pub(super) async fn observe_codex_task(
             "Codex did not report a recognized terminal task outcome.",
         ));
     };
-    if let Some(receipt) =
-        client.task_delivery_receipt(&binding.request_id, &binding.provider_turn_id)
-    {
-        interactions
-            .record_agent_task_delivery_receipt(binding, &receipt)
-            .await
-            .map_err(control_error)?;
-    }
+    let receipt = client.task_delivery_receipt(&binding.request_id, &binding.provider_turn_id);
     let reply = interactions
-        .complete_agent_task_turn(binding, status, &body)
+        .complete_agent_task_turn(binding, status, &body, receipt.as_ref())
         .await
         .map_err(control_error)?;
     Ok((reply, answer))
@@ -169,7 +182,19 @@ pub(super) fn spawn_codex_task_completion(
     binding: store::TaskTurnBinding,
 ) {
     tokio::spawn(async move {
-        match observe_codex_task(&interactions, &client, &binding, Duration::from_secs(900)).await {
+        let result = observe_live_codex_task(&interactions, &client, &binding).await;
+        // Idle and an explicit reply may both precede the terminal commit.
+        // Restore a consumed peer opportunity only after exact host closure.
+        if let Some(app) = app.as_ref() {
+            match store::with_db(|conn| store::host_turn_settled(conn, &binding)) {
+                Ok(true) => super::super::spawn_pending_tasks(app, &binding.recipient),
+                Ok(false) => {}
+                Err(error) => {
+                    manager::log_debug(&format!("[WARDIAN] host turn settlement: {error}"))
+                }
+            }
+        }
+        match result {
             Ok((Some(reply), _)) => publish_completion(app.as_ref(), &reply),
             Ok((None, _)) => {
                 if let Some(app) = app.as_ref() {

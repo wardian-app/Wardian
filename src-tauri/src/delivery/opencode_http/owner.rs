@@ -461,7 +461,7 @@ impl OpenCodeHttpOwner {
         expected_generation: u64,
         expected_runtime_generation: u64,
         prompt: &OpenCodePrompt,
-        client_send_authority: Option<&crate::delivery::admission::ProviderWriteAuthority>,
+        client_send_authority: Option<crate::delivery::admission::HttpWriteAuthority<'_>>,
     ) -> Result<OpenCodeHttpReceipt, OpenCodeHttpError> {
         self.ensure_open()?;
         self.ensure_generation(expected_generation, expected_runtime_generation)?;
@@ -500,19 +500,29 @@ impl OpenCodeHttpOwner {
             .request(Method::POST, self.session_url("prompt_async")?)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
-        let permit = match client_send_authority {
-            Some(authority) => Some(authority.acquire().await.map_err(|code| {
-                OpenCodeHttpError::new(
-                    OpenCodeHttpErrorCode::TransportUnavailable,
-                    false,
-                    None,
-                    code,
-                )
-            })?),
-            None => None,
+        use crate::delivery::admission::HttpWriteAuthority;
+        let refused = |code| {
+            OpenCodeHttpError::new(
+                OpenCodeHttpErrorCode::TransportUnavailable,
+                false,
+                None,
+                code,
+            )
+        };
+        let (remote, automation) = match client_send_authority {
+            Some(HttpWriteAuthority::Remote(client)) => {
+                (Some(client.acquire().await.map_err(refused)?), None)
+            }
+            Some(HttpWriteAuthority::Automation(fence, permit)) => {
+                if !fence.still_owned() {
+                    return Err(refused("automation_task_closed"));
+                }
+                (None, permit)
+            }
+            None => (None, None),
         };
         let response_result = request.send().await;
-        drop(permit);
+        drop((remote, automation));
         let response = response_result.map_err(|_| {
             OpenCodeHttpError::new(
                 OpenCodeHttpErrorCode::SubmittedUnconfirmed,

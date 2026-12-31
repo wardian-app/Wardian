@@ -49,7 +49,8 @@ fn validate_thread_id(thread: &str) -> Result<()> {
 
 /// Record the live native root on the exact scheduler claim before the input
 /// can reach Codex. This authorizes explicit root replies during admission
-/// without granting automatic completion before the turn receipt.
+/// without granting automatic completion before the turn receipt. An explicit
+/// result before preparation releases the task and precludes a later write.
 pub fn prepare_codex_task_root(conn: &Connection, claim: &TaskClaim, root: &str) -> Result<()> {
     validate_thread_id(root)?;
     if claim.generation == 0 || claim.record.kind != InteractionKind::Task {
@@ -63,6 +64,7 @@ pub fn prepare_codex_task_root(conn: &Connection, claim: &TaskClaim, root: &str)
          recipient_conversation_id=?4, recipient_generation=?3
          WHERE interaction_id=?1 AND operation='followup_task'
            AND claim_token=?2 AND generation=?3 AND owner='dispatching'
+           AND NOT EXISTS (SELECT 1 FROM structured_replies WHERE request_id=?1)
            AND (recipient_conversation_id IS NULL OR
                (recipient_provider='codex' AND recipient_conversation_id=?4 AND recipient_generation=?3))",
         params![claim.record.id, claim.token, claim.generation, root],

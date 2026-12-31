@@ -1089,13 +1089,6 @@ impl CodexSharedClient {
                 _ => None,
             };
             let _background_input = self.background_input_permit(method).await?;
-            if matches!(authority, Some(RequestAuthority::Automation(fence)) if !fence.is_open()) {
-                return Err(CodexSharedError {
-                    code: "automation_task_closed".into(),
-                    message: "Automation task permit closed before the Codex write".into(),
-                    provider_boundary_crossed: false,
-                });
-            }
             if let Some(RequestAuthority::NativeInput {
                 deadline_at: Some(deadline),
                 ..
@@ -1112,6 +1105,14 @@ impl CodexSharedClient {
                 }
             }
             self.validate_registered_write()?;
+            let _automation_permit = match authority {
+                Some(RequestAuthority::Automation(fence)) => fence.acquire_write(None).map_err(|code| CodexSharedError {
+                    code: code.into(),
+                    message: "Live task could not acquire the Codex writer".into(),
+                    provider_boundary_crossed:false,
+                })?,
+                _ => None,
+            };
             self.observation.send_modify(|state| {
                 state.task_receipts.issue(&id, method, &payload["params"]);
             });
@@ -1120,6 +1121,15 @@ impl CodexSharedClient {
                 return self
                     .send_recovery_effect(&mut writer, lease, native_id, message)
                     .await;
+            }
+            // Issuing the receipt may have waited on an observer. Keep both
+            // guards until send finishes, and release before awaiting the RPC.
+            if matches!(authority, Some(RequestAuthority::Automation(fence)) if !fence.still_owned()) {
+                return Err(CodexSharedError {
+                    code:"automation_task_closed".into(),
+                    message:"Automation task closed before socket submission".into(),
+                    provider_boundary_crossed:false,
+                });
             }
             writer
                 .as_mut()
@@ -1328,20 +1338,27 @@ impl CodexSharedClient {
         turn_id: &str,
         timeout: Duration,
     ) -> Result<(String, String), CodexSharedError> {
+        tokio::time::timeout(timeout, self.observe_turn(turn_id))
+            .await
+            .map_err(|_| CodexSharedError::uncertain("turn completion timed out; not replayed"))?
+    }
+
+    /// Keep one exact subscription until terminal evidence or observation loss.
+    /// The lifetime of a live turn is independent of any caller's wait budget.
+    pub(crate) async fn observe_turn(
+        &self,
+        turn_id: &str,
+    ) -> Result<(String, String), CodexSharedError> {
         let mut completed = self.observation.borrow().completions.subscribe(turn_id)?;
-        tokio::time::timeout(timeout, async {
-            loop {
-                if let Some(result) = completed.borrow_and_update().clone() {
-                    return result;
-                }
-                completed
-                    .changed()
-                    .await
-                    .map_err(|_| CodexSharedError::uncertain("completion observation ended"))?;
+        loop {
+            if let Some(result) = completed.borrow_and_update().clone() {
+                return result;
             }
-        })
-        .await
-        .map_err(|_| CodexSharedError::uncertain("turn completion timed out; not replayed"))?
+            completed
+                .changed()
+                .await
+                .map_err(|_| CodexSharedError::uncertain("completion observation ended"))?;
+        }
     }
 
     /// Return the exact turn's authoritative final item text and unchanged terminal status.
@@ -1511,6 +1528,104 @@ mod tests {
         ));
         assert!(futures_util::poll!(&mut pending).is_pending());
         std::fs::write(marker, "cancelled").unwrap();
+        drop(writer);
+        let refused = pending.await.unwrap_err();
+        assert_eq!(refused.code, "automation_task_closed");
+        assert!(!refused.provider_boundary_crossed);
+        assert!(futures_util::poll!(peer.next()).is_pending());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_automation_pause_while_parked_at_codex_writer_sends_no_bytes() {
+        use wardian_core::agent_lifecycle_intent::{record_agent_pause, PauseTarget};
+        let _home = crate::control::test_support::TestWardianHome::in_memory_async().await;
+        let state = crate::state::AppState::new();
+        let id = "automation-agent";
+        let mut agent = crate::control::tests::test_agent(id, "Synthetic", "Test");
+        agent.runtime_generation = Some(7);
+        *agent.current_status.lock().unwrap() = "Idle".into();
+        agent.config.lock().unwrap().provider = "codex".into();
+        state.agents.lock().await.insert(id.into(), agent);
+        state
+            .interactions
+            .start_provider_input_generation(
+                id,
+                wardian_core::control::ProviderInputReadiness::Ready,
+                None,
+            )
+            .await;
+        let (_, target) = crate::control::registered_agent_admission(&state, id)
+            .await
+            .unwrap();
+        let fence = crate::delivery::admission::AutomationTaskFence::new(
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            None,
+        )
+        .bind(target, chrono::Utc::now().timestamp_millis() + 2000)
+        .detached();
+        assert!(fence.is_open());
+        let (client, peer) = CodexSharedClient::unbound_input_test_client(id, 1).await;
+        let mut peer = WebSocketStream::from_raw_socket(
+            peer,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        // The duplex buffer holds 4096 bytes. Backpressure proves both
+        // guards live through socket submission, but not the RPC reply.
+        let generation = state
+            .interactions
+            .provider_generation_cell(id, false)
+            .await
+            .unwrap();
+        let mut sending = std::pin::pin!(client.request_with_fences_and_authority(
+            "turn/start",
+            json!({"threadId":"synthetic-conversation","input":"x".repeat(16384)}),
+            Some(Duration::from_secs(2)),
+            None,
+            None,
+            Some(RequestAuthority::Automation(&fence)),
+        ));
+        assert!(futures_util::poll!(&mut sending).is_pending());
+        assert!(state.try_lock_agent_lifecycle(id).await.is_none());
+        assert!(generation.try_lock().is_err());
+        let frame = tokio::select! {
+            result=&mut sending => panic!("unexpected response before receipt: {result:?}"),
+            frame=peer.next() => frame.unwrap().unwrap(),
+        };
+        assert!(futures_util::poll!(&mut sending).is_pending());
+        assert!(state.try_lock_agent_lifecycle(id).await.is_some());
+        assert!(generation.try_lock().is_ok());
+        let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        peer.send(Message::Text(
+            json!({"id":request["id"],"result":{}}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        sending.await.unwrap();
+
+        let writer = client.writer.lock().await;
+        let mut pending = std::pin::pin!(client.request_with_fences_and_authority(
+            "turn/start",
+            json!({"threadId":"synthetic-conversation"}),
+            None,
+            None,
+            None,
+            Some(RequestAuthority::Automation(&fence)),
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let guard = state.lock_agent_lifecycle(id).await;
+        record_agent_pause(
+            id,
+            None,
+            PauseTarget {
+                host_incarnation: [1; 16],
+                runtime_generation: Some(7),
+            },
+        )
+        .unwrap();
+        drop(guard);
         drop(writer);
         let refused = pending.await.unwrap_err();
         assert_eq!(refused.code, "automation_task_closed");

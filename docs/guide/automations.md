@@ -97,14 +97,34 @@ and conversation. If the registration is missing or the provider has failed,
 the workflow reports the problem. An explicitly configured temporary provider
 gets its own conversation.
 
-For a busy live agent, **Wait** waits for ready input before admitting the
-task. **Queue** records the task immediately and lets the agent's delivery
-worker claim it at a safe turn. Both follow the node deadline and require a
-reply correlated to that task to complete the node. A queued task stays tied
-to the conversation and runtime selected by the run. Resetting the agent's
-conversation cancels that opportunity to submit. If the run ends first,
-Wardian withdraws a task that still has no claim. If a provider may already
-have received it, Wardian preserves the claim for inspection and late replies.
+For a live **Current** assignment, Wardian checks the busy policy again
+when it admits the task. Another automation can already own the conversation
+even if the agent still shows Idle. **Wait** waits for ready input and a free
+slot before creating a task. **Queue** records a separate task immediately
+and waits for its turn. **Fail** fails the step on contention. **Skip** marks
+the step skipped without creating a task.
+
+For native Codex tasks, an explicit reply can finish the workflow step while
+the provider turn is still open. Wardian keeps the recipient reserved against
+competing automation and peer tasks until it records the exact turn outcome
+or proves no submission occurred. An unknown turn after restart stays held.
+Removing the requester deletes the messages and keeps only the recipient’s
+unresolved claim and turn identifiers. A late result can release that hold
+without recreating the deleted task or publishing a reply.
+
+Ordinary peer tasks can still share a turn with each other. These rules govern
+Wardian task admission. Codex can merge a start into a foreground turn.
+
+Transports without an exact turn binding retain task-level reply handling.
+They do not reserve a provider turn or guarantee that the provider is idle.
+
+The ten-minute deadline starts at route selection and includes waiting for
+the reply. Only a reply to that task completes the step. Pause, a new session
+or a replacement runtime revokes permission to submit. Confirming a stopped
+runtime does not revive that permission. When a run ends, Wardian withdraws
+unclaimed tasks. If the provider may already have received a task, Wardian
+keeps its claim for inspection and late replies. Resuming an interrupted
+Current step cannot send the prompt again.
 
 ## Monitoring Automation Activity
 

@@ -34,11 +34,9 @@ pub struct ResolvedAgent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlannedAgentRoute {
-    OpenSession,
+    OpenSession(BusyPolicy),
     BackgroundResume,
     BackgroundFresh,
-    WaitForAgent,
-    QueueForAgent,
     SkippedBusy,
     FailedBusy,
     Rejected(AgentAdmission),
@@ -56,11 +54,10 @@ pub(crate) fn choose_agent_route(
             PlannedAgentRoute::BackgroundFresh
         }
         (AgentConversationMode::FreshBackground, _) => PlannedAgentRoute::Rejected(admission),
-        (AgentConversationMode::Current, Ready) => PlannedAgentRoute::OpenSession,
+        (AgentConversationMode::Current, Ready) => PlannedAgentRoute::OpenSession(busy_policy),
         (AgentConversationMode::Current, Dormant) => PlannedAgentRoute::BackgroundResume,
         (AgentConversationMode::Current, _) => match busy_policy {
-            BusyPolicy::Wait => PlannedAgentRoute::WaitForAgent,
-            BusyPolicy::Queue => PlannedAgentRoute::QueueForAgent,
+            BusyPolicy::Wait | BusyPolicy::Queue => PlannedAgentRoute::OpenSession(busy_policy),
             BusyPolicy::Skip => PlannedAgentRoute::SkippedBusy,
             BusyPolicy::Fail => PlannedAgentRoute::FailedBusy,
         },
@@ -311,12 +308,22 @@ mod tests {
 
     #[test]
     fn busy_live_current_conversation_does_not_use_background_resume() {
-        let route = choose_agent_route(
-            AgentConversationMode::Current,
-            BusyPolicy::Skip,
-            AgentAdmission::Busy,
-        );
-        assert_eq!(route, PlannedAgentRoute::SkippedBusy);
+        for (policy, expected) in [
+            (
+                BusyPolicy::Wait,
+                PlannedAgentRoute::OpenSession(BusyPolicy::Wait),
+            ),
+            (
+                BusyPolicy::Queue,
+                PlannedAgentRoute::OpenSession(BusyPolicy::Queue),
+            ),
+            (BusyPolicy::Skip, PlannedAgentRoute::SkippedBusy),
+            (BusyPolicy::Fail, PlannedAgentRoute::FailedBusy),
+        ] {
+            let route =
+                choose_agent_route(AgentConversationMode::Current, policy, AgentAdmission::Busy);
+            assert_eq!(route, expected);
+        }
     }
 
     #[test]

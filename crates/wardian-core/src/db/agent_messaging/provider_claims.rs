@@ -58,6 +58,10 @@ pub fn stale_wakeable_information(conn: &Connection, id: &str) -> Result<bool> {
 /// tasks and already captured outcomes retain their normal delivery contracts.
 pub fn fence_conversation_deliveries(conn: &Connection, recipient: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE agent_message_detached_turns SET phase='uncertain' WHERE recipient=?1",
+        [recipient],
+    )?;
     tx.execute("UPDATE agent_message_delivery SET owner='blocked_stale_origin',
         continuation_state=CASE WHEN operation='reply' THEN 'blocked_stale_origin' ELSE continuation_state END
         WHERE recipient=?1 AND owner='stored' AND operation IN ('send_message','reply')", [recipient])?;
@@ -211,6 +215,9 @@ pub fn claim_wakeable_information(
 pub fn release_before_write(conn: &Connection, claim: &TaskClaim) -> Result<()> {
     let changed = conn.execute("UPDATE agent_message_delivery SET owner=CASE WHEN operation='followup_task' THEN 'pending' ELSE 'stored' END,claim_token=NULL,continuation_state=CASE WHEN operation='reply' THEN 'pending' ELSE continuation_state END WHERE interaction_id=?1 AND claim_token=?2 AND generation=?3 AND owner='dispatching'", params![claim.record.id, claim.token, claim.generation])?;
     if changed != 1 {
+        if detached_turns::finish_prepared(conn, claim, true)? {
+            return Ok(());
+        }
         // The resolver may have committed proof-bearing recovery while this
         // live caller waited. Acknowledge only that exact cleared scheduler
         // generation; never mutate an intervening claim or trust a generic

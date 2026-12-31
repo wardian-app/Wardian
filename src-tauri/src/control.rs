@@ -5,6 +5,8 @@ mod archive_vacancy;
 pub(crate) mod automation_reservation;
 mod connection;
 mod hold_release;
+mod live_admission;
+pub(crate) use live_admission::{registered_agent_admission, LiveConversation, LiveWritePermit};
 mod operator;
 pub(crate) mod owner_roster_proof;
 mod pause_recovery;
@@ -1970,21 +1972,6 @@ async fn provider_input_has_known_not_ready_state(state: &AppState, session_id: 
         .is_some_and(|input_state| input_state != ProviderInputReadiness::Ready)
 }
 
-/// Observe the same admission inputs used by direct delivery. Execution
-/// callers revalidate under the relevant lifecycle or conversation owner.
-pub(crate) async fn registered_agent_admission(
-    state: &AppState,
-    session_id: &str,
-) -> Result<crate::delivery::admission::AgentAdmission, String> {
-    let info = delivery_target_info(state, session_id)
-        .await
-        .map_err(|error| error.message)?;
-    Ok(delivery_target_admission(
-        &info,
-        provider_input_has_known_not_ready_state(state, session_id).await,
-    ))
-}
-
 fn delivery_target_admission(
     info: &DeliveryTargetInfo,
     input_blocked: bool,
@@ -2809,6 +2796,8 @@ struct DeliveryTargetInfo {
     /// late headless completion cannot write into the successor agent.
     config_identity: Arc<Mutex<wardian_core::models::AgentConfig>>,
     lifecycle_revision: Result<Option<i64>, String>,
+    runtime_generation: Option<u64>,
+    status_identity: Arc<Mutex<String>>,
     status: String,
 }
 
@@ -2862,6 +2851,8 @@ async fn delivery_target_info(
         config: config.clone(),
         config_identity: agent.config.clone(),
         lifecycle_revision,
+        runtime_generation: agent.runtime_generation,
+        status_identity: agent.current_status.clone(),
         // Provider log activity can outlive a leased background owner. Off is
         // authoritative for routing even when the observed status says Idle;
         // callers still enforce lease ownership before starting background work.
