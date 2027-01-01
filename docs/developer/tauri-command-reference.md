@@ -60,7 +60,9 @@ live-surface delivery service used by CLI sends, command panel sends, remote
 prompt sends, automation live routing, and mailbox drain. It must not be replaced
 with raw `send_input_to_agent` calls for prompt injection. Fixed sleeps before
 injection are not a correctness mechanism; delivery should wait for readiness
-evidence or queue the interaction.
+evidence or queue the interaction. The command boxes the delivery future when
+the async executor polls it, so the WebView thread can dispatch the command
+within its normal stack reserve.
 
 Desktop Chat passes `chatComposer: true` to keep submission feedback in the
 composer and let the transcript wait for the provider projection. The Remote

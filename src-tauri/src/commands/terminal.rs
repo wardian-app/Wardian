@@ -321,7 +321,9 @@ pub async fn submit_prompt_to_agent(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<wardian_core::models::chat::ChatPromptDeliveryDetail, String> {
-    let detail = crate::control::deliver_prompt_to_agent_with_chat_receipt(
+    // Tauri moves this command future through the WebView thread before
+    // polling it. Box the large delivery future on the async executor.
+    let detail = Box::pin(crate::control::deliver_prompt_to_agent_with_chat_receipt(
         Some(&app),
         &state,
         &session_id,
@@ -329,7 +331,7 @@ pub async fn submit_prompt_to_agent(
         input_mode.unwrap_or(wardian_core::control::MessageInputMode::Message),
         chat_composer.unwrap_or_default(),
         terminal_attachments.unwrap_or_default(),
-    )
+    ))
     .await
     .map_err(|error| error.to_string())?;
 
@@ -782,6 +784,30 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use wardian_core::conversations::{ConversationLoggingSetting, ConversationRecordKind};
     use wardian_core::models::AgentConfig;
+
+    #[test]
+    fn submit_prompt_command_future_fits_desktop_dispatch() {
+        fn future_size<F: std::future::Future>(
+            _: impl FnOnce(tauri::State<'static, AppState>, tauri::AppHandle) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        let bytes = future_size(|state, app| {
+            super::submit_prompt_to_agent(
+                String::new(),
+                String::new(),
+                None,
+                Some(true),
+                None,
+                state,
+                app,
+            )
+        });
+
+        // The IPC and task dispatch layers can each make by-value copies.
+        assert!(bytes <= 16 * 1024, "submit command future is {bytes} bytes");
+    }
 
     #[test]
     fn user_terminal_cwd_validation_rejects_missing_directory() {
