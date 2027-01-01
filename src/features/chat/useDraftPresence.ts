@@ -198,11 +198,13 @@ export function useDraftPresence(
     let unlock: (() => Promise<unknown>) | null = null;
     let acceptedGeneration: number | null = null;
     let closedClean = false;
-    const releaseLock = () => {
+    const releaseLock = (notify = true) => {
       if (!unlock) return;
       const released = unlock();
       unlock = null;
-      void released.finally(() => window.dispatchEvent(new CustomEvent(changedEvent, { detail: claimKey }))).catch(() => {});
+      void released.finally(() => {
+        if (notify) window.dispatchEvent(new CustomEvent(changedEvent, { detail: claimKey }));
+      }).catch(() => {});
     };
     const detach = () => {
       if (acceptedGeneration == null || !closedClean || attempt.session !== session?.()) {
@@ -239,7 +241,17 @@ export function useDraftPresence(
         if (!disposed) setReceipt({ scope, attached: false });
       }
     })();
+    // A closing document may never unmount React. Surrender just its browser
+    // lock and leave the durable receipt for recovery. Cached pages can resume.
+    const pageClosed = (event: PageTransitionEvent) => {
+      if (event.persisted) return;
+      disposed = true;
+      releaseLock(false);
+    };
+    window.addEventListener("pagehide", pageClosed);
     return () => {
+      window.removeEventListener("pagehide", pageClosed);
+      if (disposed) return;
       disposed = true;
       closedClean = lastDraft.current.agentId === agentId && !lastDraft.current.dirty;
       detach();

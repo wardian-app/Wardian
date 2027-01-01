@@ -49,10 +49,18 @@ describe("remote attachment composer", () => {
     await act(async () => acknowledge({ runtime_generation: 17 }));
     expect(editor).toBeEnabled();
     fireEvent.change(editor, { target: { value: "draft to preserve" } });
+    const closedId = presence.mock.calls[0][1];
+    const ownsEditor = async () => (await navigator.locks.query()).held?.some(
+      (lock) => lock.name?.endsWith(`:${closedId}:editor-owner`),
+    );
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })); });
+    expect(await ownsEditor()).toBe(true);
+    // A tab can close without React ever unmounting the component.
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false })); });
+    expect(await ownsEditor()).toBe(false);
     view.unmount();
     await act(async () => {});
     expect(presence).toHaveBeenCalledTimes(1);
-    const closedId = presence.mock.calls[0][1];
     const reopenedView = render(<RemoteAttachmentComposer agent={{ ...agent, draft_presence: true }}
       disabledReason={null} sendText={sendText} onAccepted={onAccepted} />);
     const reopened = screen.getByRole("textbox", { name: "Prompt Coder" });
