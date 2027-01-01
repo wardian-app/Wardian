@@ -514,6 +514,11 @@ not expose ownership labels or a separate control step on the phone. Swipe or
 use the mouse wheel to review terminal history, including alternate-screen
 terminal interfaces. Chat remains one tap away.
 
+If the connection drops while Terminal is open, Wardian retries the attachment
+in that view. Terminal input is disabled during the interruption. Type a new
+command after the connection returns. If another view took control during the
+drop, the reconnected view follows its output. Reopen Terminal to request
+interactive control again.
 HTTP(S) links in remote chat and raw remote-terminal output open through the
 browser, normally in a new tab with a current-tab fallback when a popup is
 blocked. Remote terminal linkification is HTTP-only; host file paths and

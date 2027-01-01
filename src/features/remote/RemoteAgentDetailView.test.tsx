@@ -554,6 +554,178 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     });
   });
 
+  it("reattaches the mounted Terminal after transport closes without replaying input", async () => {
+    vi.useFakeTimers();
+    const sockets = [new DetailSocket(), new DetailSocket()];
+    const handlers: Parameters<typeof remoteClient.openTerminalStream>[3][] = [];
+    const open = vi.spyOn(remoteClient, "openTerminalStream").mockImplementation(async (_id, _cols, _rows, options) => {
+      const socket = sockets[handlers.length] as unknown as WebSocket;
+      handlers.push(options);
+      options.onSocket?.(socket);
+      return socket;
+    });
+
+    render(<RemoteAgentDetailView agent={agent} />);
+    await act(async () => handlers[0].onMessage(registered({ owner: true })));
+    const before = vi.mocked(Terminal).mock.results.slice(-1)[0].value as Terminal;
+    vi.mocked(before.onData).mock.calls[0][0]("before loss");
+    expect(sockets[0].sent.map((payload) => JSON.parse(payload))).toContainEqual(
+      expect.objectContaining({ type: "input", data: "before loss" }),
+    );
+
+    await act(async () => {
+      handlers[0].onError?.("terminal_stream_error");
+      handlers[0].onClose?.();
+    });
+    expect(before.options.disableStdin).toBe(true);
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(open).toHaveBeenCalledTimes(2);
+    const after = vi.mocked(Terminal).mock.results.slice(-1)[0].value as Terminal;
+    expect(after.options.disableStdin).toBe(true);
+
+    const reg = registered();
+    const presentation = { ...reg.presentation, presentation_id: "remote:reconnected" };
+    const snapshot = { ...reg.initial_snapshot, runtime_generation: 2 };
+    const broker = { ...reg.broker_state, runtime_generation: 2, lease_epoch: 5, owner_presentation_id: null };
+    await act(async () => {
+      handlers[0].onClose?.();
+      handlers[0].onSessionExpired?.();
+      handlers[1].onMessage({ ...reg, presentation, initial_snapshot: snapshot, broker_state: broker });
+    });
+    expect(after.options.disableStdin).toBe(true);
+    expect(sockets[1].sent.map((payload) => JSON.parse(payload))).toContainEqual({
+      type: "begin_activation", runtime_generation: 2, observed_lease_epoch: 5,
+    });
+
+    const decision = {
+      status: "accepted" as const, reason: null, runtime_generation: 2, lease_epoch: 6, owner_presentation_id: null,
+    };
+    await act(async () => {
+      handlers[1].onMessage({ type: "activation_begin",
+        result: { decision, activation_id: "reconnect-activation", snapshot, sequence_barrier: 4 },
+      });
+    });
+    const owner = { ...decision, owner_presentation_id: presentation.presentation_id };
+    await act(async () => {
+      handlers[1].onMessage({ type: "activation_ack",
+        result: { decision: owner, broker_state: { ...broker, lease_epoch: 6, owner_presentation_id: presentation.presentation_id }, snapshot: null },
+      });
+    });
+    expect(after.options.disableStdin).toBe(false);
+    expect(sockets[1].sent.map((payload) => JSON.parse(payload)).filter((message) => message.type === "input")).toEqual([]);
+    vi.mocked(after.onData).mock.calls[0][0]("after recovery");
+    expect(sockets[1].sent.map((payload) => JSON.parse(payload))).toContainEqual(
+      expect.objectContaining({ type: "input", runtime_generation: 2, lease_epoch: 6, data: "after recovery" }),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+  it("backs off during a terminal outage and leaves a new owner in control", async () => {
+    vi.useFakeTimers();
+    const first = new DetailSocket();
+    const next = new DetailSocket();
+    const handlers: Parameters<typeof remoteClient.openTerminalStream>[3][] = [];
+    const open = vi.spyOn(remoteClient, "openTerminalStream").mockImplementation(async (_id, _cols, _rows, options) => {
+      const attempt = handlers.push(options);
+      if (attempt === 2) throw new TypeError("Network unavailable");
+      const socket = (attempt === 1 ? first : next) as unknown as WebSocket;
+      options.onSocket?.(socket);
+      return socket;
+    });
+
+    render(<RemoteAgentDetailView agent={agent} />);
+    await act(async () => handlers[0].onMessage(registered({ owner: true })));
+    act(() => handlers[0].onClose?.());
+    await act(async () => vi.advanceTimersByTimeAsync(250));
+    expect(open).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(499));
+    expect(open).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(open).toHaveBeenCalledTimes(3);
+
+    await act(async () => handlers[2].onMessage(registered()));
+    const mirror = vi.mocked(Terminal).mock.results.slice(-1)[0].value as Terminal;
+    expect(mirror.options.disableStdin).toBe(true);
+    await act(async () => handlers[2].onMessage({ type: "events", batch: {
+      status: "events",
+      runtime_generation: 1,
+      events: [{ type: "ownership", sequence: 5, runtime_generation: 1,
+        owner_presentation_id: null, lease_epoch: 4, activation_id: "other-activation" }],
+      next_sequence: 5, available_from_sequence: 5, latest_sequence: 5, recovery_snapshot: null,
+    } }));
+    expect(mirror.options.disableStdin).toBe(true);
+    expect(next.sent.map((payload) => JSON.parse(payload))).not.toContainEqual(
+      expect.objectContaining({ type: "begin_activation" }),
+    );
+
+    act(() => handlers[2].onSessionExpired?.());
+    act(() => handlers[2].onClose?.());
+    expect(screen.getByText("Remote session expired.")).toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(open).toHaveBeenCalledTimes(3);
+  });
+
+  it("bounds a parked terminal ticket and waits for an unregistered socket to close before retrying", async () => {
+    vi.useFakeTimers();
+    const first = new DetailSocket();
+    const expired = new DetailSocket();
+    const unregistered = new DetailSocket();
+    const recovered = new DetailSocket();
+    const parked = deferred<WebSocket>();
+    const handlers: Parameters<typeof remoteClient.openTerminalStream>[3][] = [];
+    const open = vi.spyOn(remoteClient, "openTerminalStream").mockImplementation(async (_id, _cols, _rows, options) => {
+      const attempt = handlers.push(options);
+      if (attempt === 2) return parked.promise;
+      const socket = (attempt === 1 ? first : attempt === 3 ? unregistered : recovered) as unknown as WebSocket;
+      options.onSocket?.(socket);
+      return socket;
+    });
+
+    render(<RemoteAgentDetailView agent={agent} />);
+    await act(async () => handlers[0].onMessage(registered({ owner: true })));
+    act(() => handlers[0].onClose?.());
+    await act(async () => vi.advanceTimersByTimeAsync(250));
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(handlers[1].signal?.aborted).toBe(false);
+
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(handlers[1].signal?.aborted).toBe(true);
+    expect(open).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      const lateSocket = expired as unknown as WebSocket;
+      handlers[1].onSocket?.(lateSocket);
+      parked.resolve(lateSocket);
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(expired.close).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledTimes(3);
+
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(handlers[2].signal?.aborted).toBe(true);
+    expect(unregistered.close).toHaveBeenCalledOnce();
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(open).toHaveBeenCalledTimes(3);
+    act(() => handlers[2].onClose?.());
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(open).toHaveBeenCalledTimes(4);
+  });
+  it("cancels a pending terminal reconnect when the user switches to Chat", async () => {
+    vi.useFakeTimers();
+    const socket = new DetailSocket();
+    let handlers: Parameters<typeof remoteClient.openTerminalStream>[3] | undefined;
+    const open = vi.spyOn(remoteClient, "openTerminalStream").mockImplementation(async (_id, _cols, _rows, options) => {
+      handlers = options;
+      options.onSocket?.(socket as unknown as WebSocket);
+      return socket as unknown as WebSocket;
+    });
+
+    render(<RemoteAgentDetailView agent={agent} />);
+    await act(async () => handlers?.onMessage(registered({ owner: true })));
+    act(() => handlers?.onClose?.());
+    act(() => useRemoteStore.setState({ activeAgentViewMode: "chat" }));
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(open).toHaveBeenCalledOnce();
+  });
   it("detaches and closes a socket that races unmount cleanup", async () => {
     const socket = new DetailSocket();
     vi.spyOn(remoteClient, "openTerminalStream").mockImplementation(async (_session, _cols, _rows, handlers) => {

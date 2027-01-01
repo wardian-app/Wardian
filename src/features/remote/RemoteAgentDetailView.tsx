@@ -37,7 +37,7 @@ import { RemoteAgentActions } from "./RemoteAgentActions";
 import { remoteStatusClassFor } from "./remoteAgentStatus";
 import { useRemoteStore } from "./useRemoteStore";
 import { isUserFacingProviderName, providerDisplayName } from "../agents/providerOptions";
-import { remoteClient } from "./remoteClient";
+import { remoteClient, RemoteRequestError } from "./remoteClient";
 import { RemoteTerminalSessionClient } from "./remoteTerminalSessionClient";
 import {
   CANONICAL_BROWSER_TERMINAL_CURSOR_OPTIONS,
@@ -463,6 +463,7 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
   const closeAgent = useRemoteStore((state) => state.closeAgent);
   const setActiveAgentViewMode = useRemoteStore((state) => state.setActiveAgentViewMode);
   const refreshActiveAgentTerminal = useRemoteStore((state) => state.refreshActiveAgentTerminal);
+  const terminalAuthEpoch = useRemoteStore((state) => state.composerSession);
   const refreshActiveAgentChat = useRemoteStore((state) => state.refreshActiveAgentChat);
   const loadOlderActiveAgentChat = useRemoteStore((state) => state.loadOlderActiveAgentChat);
   const sendPromptToActiveAgent = useRemoteStore((state) => state.sendPromptToActiveAgent);
@@ -579,20 +580,33 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
           progress={chatProgress}
         />
       ) : (
-        <TerminalPane agent={agent} loading={terminalLoading} error={terminalError} endRef={contentEndRef} />
+        <TerminalPane
+          key={`${agent.session_id}:${terminalAuthEpoch}`}
+          agent={agent}
+          authEpoch={terminalAuthEpoch}
+          loading={terminalLoading}
+          error={terminalError}
+          endRef={contentEndRef}
+        />
       )}
 
     </main>
   );
 };
 
+const TERMINAL_RECONNECT_BASE_MS = 250;
+const TERMINAL_RECONNECT_MAX_MS = 5_000;
+const TERMINAL_ATTACH_TIMEOUT_MS = 15_000;
+
 function TerminalPane({
   agent,
+  authEpoch,
   loading,
   error,
   endRef,
 }: {
   agent: RemoteAgentSummary;
+  authEpoch: number;
   loading: boolean;
   error: string;
   endRef: React.RefObject<HTMLDivElement | null>;
@@ -600,7 +614,8 @@ function TerminalPane({
   const terminalHostRef = useRef<HTMLDivElement | null>(null);
   const terminalScrollSurfaceRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
+  const reconnectDelay = useRef(TERMINAL_RECONNECT_BASE_MS);
   const [streamError, setStreamError] = useState("");
   const [connected, setConnected] = useState(false);
   const remoteTerminalFontSize = useRemoteStore((state) => state.remoteTerminalFontSize);
@@ -661,8 +676,53 @@ function TerminalPane({
     terminalTextarea?.addEventListener("compositionstart", onCompositionStart);
     terminalTextarea?.addEventListener("compositionend", onCompositionEnd);
     let disposed = false;
+    let connectionRetired = false;
+    let reconnectTimer: number | undefined;
+    let retryAfterSocketClose = false;
+    const attach = new AbortController();
+    let socket: WebSocket | null = null;
     let terminalSession: RemoteTerminalSessionClient | null = null;
-    let requestedInitialActivation = false;
+
+    const inScope = () => {
+      const state = useRemoteStore.getState();
+      return !disposed && state.composerSession === authEpoch
+        && state.activeAgentId === agent.session_id && state.activeAgentViewMode === "terminal"
+        && state.status !== "session_expired";
+    };
+    const isCurrent = () => !connectionRetired && inScope();
+    const retireConnection = () => {
+      connectionRetired = true;
+      window.clearTimeout(attachTimer);
+      attach.abort();
+      setTerminalStdinEnabled(terminal, false);
+      terminalSession?.detach();
+      terminalSession = null;
+      socket?.close();
+      socket = null;
+    };
+    const scheduleReconnect = (retryAfterMs = 0) => {
+      if (!inScope()) return;
+      setConnected(false);
+      setStreamError("");
+      const delay = reconnectDelay.current;
+      reconnectDelay.current = Math.min(delay * 2, TERMINAL_RECONNECT_MAX_MS);
+      // Give every new broker presentation its own renderer and input state.
+      reconnectTimer = window.setTimeout(() => {
+        if (inScope()) setConnectionAttempt((attempt) => attempt + 1);
+      }, Math.max(delay, retryAfterMs));
+    };
+    const reconnect = (retryAfterMs = 0) => {
+      if (!isCurrent()) return;
+      retireConnection();
+      scheduleReconnect(retryAfterMs);
+    };
+    const stopWithError = (message: string) => {
+      if (!isCurrent()) return;
+      retireConnection();
+      setConnected(false);
+      setStreamError(message);
+    };
+    let handledRegistration = false;
     const reportViewport = (runtimeGeneration: number, cols: number, rows: number) => {
       if (
         lastViewport.runtimeGeneration === runtimeGeneration
@@ -708,12 +768,14 @@ function TerminalPane({
     };
 
     terminal.onData?.((data) => {
+      if (!isCurrent()) return;
       const strippedInput = filterProviderTerminalInput(agent.provider ?? undefined, data);
       const input = normalizeRemoteTerminalCompositionInput(strippedInput, compositionInputState);
       if (input.length === 0) return;
       terminalSession?.sendText(input);
     });
     terminal.onBinary?.((data) => {
+      if (!isCurrent()) return;
       const input = filterProviderTerminalInput(agent.provider ?? undefined, data, { binary: true });
       if (input.length === 0) return;
       terminalSession?.sendBinary(binaryStringToBase64(input));
@@ -777,6 +839,7 @@ function TerminalPane({
       return { context, output: plan.normalizedOutput };
     };
     const writeTerminalSnapshot = async (snapshot: TerminalSnapshot) => {
+      if (!isCurrent()) return;
       terminalOutputFilter.reset();
       liveDecoder = new TextDecoder();
       terminal.reset?.();
@@ -794,6 +857,7 @@ function TerminalPane({
     };
     const writeTerminalEvents = async (events: readonly RemoteTerminalBrokerEvent[]) => {
       for (const event of events) {
+        if (!isCurrent()) return;
         if (event.type !== "output") continue;
         const output = liveDecoder.decode(base64ToTerminalBytes(event.bytes_base64), { stream: true });
         if (!output) continue;
@@ -808,42 +872,63 @@ function TerminalPane({
         );
       }
     };
+    const attachTimer = window.setTimeout(() => {
+      if (!isCurrent()) return;
+      if (socket && socket.readyState !== WebSocket.CLOSED) {
+        retryAfterSocketClose = true;
+        retireConnection();
+      } else {
+        reconnect();
+      }
+    }, TERMINAL_ATTACH_TIMEOUT_MS);
     void remoteClient
       .openTerminalStream(agent.session_id, terminal.cols || 80, terminal.rows || 24, {
+        signal: attach.signal,
         onMessage: (message) => {
-          if (disposed || !terminalSession) return;
+          if (!isCurrent() || !terminalSession) return;
           void terminalSession.handleMessage(message).catch((messageError: unknown) => {
-            if (!disposed) {
-              setStreamError(messageError instanceof Error ? messageError.message : String(messageError));
-            }
+            stopWithError(messageError instanceof Error ? messageError.message : String(messageError));
           });
         },
-        onSessionExpired: () => setStreamError("Remote session expired."),
+        onSessionExpired: () => stopWithError("Remote session expired."),
         onError: (message) => {
-          setTerminalStdinEnabled(terminal, false);
-          setStreamError(message);
+          if (!isCurrent()) return;
+          if (message === "terminal_stream_error") {
+            // A browser socket error is followed by close. Wait for it before opening another socket.
+            setTerminalStdinEnabled(terminal, false);
+          } else {
+            stopWithError(message);
+          }
         },
-        onSocket: (socket) => {
-          if (disposed) {
-            socket.close();
+        onSocket: (openedSocket) => {
+          if (!isCurrent()) {
+            openedSocket.close();
             return;
           }
-          socketRef.current = socket;
-          terminalSession = new RemoteTerminalSessionClient(socket, {
+          socket = openedSocket;
+          terminalSession = new RemoteTerminalSessionClient(openedSocket, {
             applySnapshot: writeTerminalSnapshot,
             applyEvents: writeTerminalEvents,
             onState: (state) => {
-              if (disposed) return;
+              if (!isCurrent()) return;
               const mode = state.mode;
               setConnected(Boolean(state.presentation));
+              if (state.presentation) {
+                window.clearTimeout(attachTimer);
+                reconnectDelay.current = TERMINAL_RECONNECT_BASE_MS;
+              }
               setTerminalStdinEnabled(
                 terminal,
                 mode === "owner" && !state.presentation?.requires_resync,
               );
               if (state.presentation) updateTerminalLayout();
-              if (mode === "mirror" && !requestedInitialActivation) {
-                requestedInitialActivation = true;
-                terminalSession?.activate();
+              if (!handledRegistration && state.presentation) {
+                handledRegistration = true;
+                // Ownership events can omit a pending activation. Only the registration
+                // carries the full broker state needed for automatic activation on reconnect.
+                const canActivate = connectionAttempt === 0
+                  || (state.broker_state?.owner_presentation_id === null && state.broker_state.pending_activation === null);
+                if (mode === "mirror" && canActivate) terminalSession?.activate();
               }
               if (mode === "owner" && !state.presentation?.requires_resync) {
                 flushCapabilityResponses();
@@ -863,35 +948,32 @@ function TerminalPane({
                 requestedResyncKey = "";
               }
             },
-            onFatalError: (code) => {
-              if (!disposed) setStreamError(code);
-            },
+            onFatalError: stopWithError,
           });
         },
         onClose: () => {
-          socketRef.current = null;
-          setTerminalStdinEnabled(terminal, false);
-          if (!disposed) setConnected(false);
+          if (retryAfterSocketClose) {
+            retryAfterSocketClose = false;
+            scheduleReconnect();
+          } else {
+            reconnect();
+          }
         },
       })
-      .then((socket) => {
-        if (disposed) {
-          socket.close();
-          return;
-        }
-        socketRef.current = socket;
-      })
       .catch((nextError: unknown) => {
-        if (!disposed) setStreamError(nextError instanceof Error ? nextError.message : String(nextError));
+        if (nextError instanceof TypeError) {
+          reconnect();
+        } else if (nextError instanceof RemoteRequestError && (nextError.status === 429 || nextError.status >= 500)) {
+          reconnect(nextError.retryAfterMs);
+        } else {
+          stopWithError(nextError instanceof Error ? nextError.message : String(nextError));
+        }
       });
 
     return () => {
       disposed = true;
-      setTerminalStdinEnabled(terminal, false);
-      terminalSession?.detach();
-      terminalSession = null;
-      socketRef.current?.close();
-      socketRef.current = null;
+      window.clearTimeout(reconnectTimer);
+      retireConnection();
       terminalRef.current = null;
       removeTerminalScrollBridge();
       themeObserver?.disconnect();
@@ -904,7 +986,7 @@ function TerminalPane({
       terminal.dispose?.();
       host.replaceChildren();
     };
-  }, [agent.provider, agent.session_id, remoteTerminalFontSize]);
+  }, [agent.provider, agent.session_id, authEpoch, connectionAttempt, remoteTerminalFontSize]);
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-3" aria-label={`${agent.session_name} terminal`}>

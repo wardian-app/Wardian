@@ -24,6 +24,30 @@ describe("remoteClient error propagation", () => {
     expect(queries.slice(2).every((query) => !query.has("preview_backing_ids"))).toBe(true);
   });
 
+  it("cancels the terminal ticket fetch and discards a response that arrives after its signal aborts", async () => {
+    const controller = new AbortController();
+    let finish!: (response: Response) => void;
+    let fetchSignal: AbortSignal | null | undefined;
+    const socket = vi.fn();
+    vi.stubGlobal("WebSocket", socket);
+    vi.stubGlobal("fetch", vi.fn((_path: string, init?: RequestInit) =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+        fetchSignal = init?.signal;
+      }),
+    ));
+
+    const opening = remoteClient.openTerminalStream("agent-1", 80, 24, {
+      signal: controller.signal,
+      onMessage: vi.fn(),
+    });
+    expect(fetchSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(fetchSignal?.aborted).toBe(true);
+    finish(new Response(JSON.stringify({ ticket: "retired-fixture-ticket" })));
+    await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+    expect(socket).not.toHaveBeenCalled();
+  });
   it("classifies fetch rejection at the transport boundary", async () => {
     const cause = new TypeError("Failed to fetch");
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(cause));

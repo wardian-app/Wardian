@@ -384,12 +384,13 @@ export const remoteClient = {
   async createStatusStreamTicket() {
     return this.createWebSocketTicket("agent_status");
   },
-  async createTerminalStreamTicket() {
-    return this.createWebSocketTicket("terminal_attach");
+  async createTerminalStreamTicket(signal?: AbortSignal) {
+    return this.createWebSocketTicket("terminal_attach", signal);
   },
-  async createWebSocketTicket(stream: "agent_status" | "terminal_attach") {
+  async createWebSocketTicket(stream: "agent_status" | "terminal_attach", signal?: AbortSignal) {
     return remoteJson<RemoteWebSocketTicketResponse>("/remote/api/ws-ticket", {
       method: "POST",
+      signal,
       body: JSON.stringify({ stream }),
     });
   },
@@ -449,9 +450,11 @@ export const remoteClient = {
       onClose?: () => void;
       onOpen?: () => void;
       onSocket?: (socket: WebSocket) => void;
+      signal?: AbortSignal;
     },
   ) {
-    const ticket = await this.createTerminalStreamTicket();
+    const ticket = await this.createTerminalStreamTicket(handlers.signal);
+    handlers.signal?.throwIfAborted();
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(
       `${protocol}//${window.location.host}/remote/api/agents/${encodeURIComponent(sessionId)}/terminal-stream`,
