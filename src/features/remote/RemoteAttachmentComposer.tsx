@@ -58,8 +58,15 @@ export function RemoteAttachmentComposer({ agent, disabledReason: lifecycleReaso
     remoteClient.discardDraftPresenceAttempt(agent.session_id, presentationId), [agent.session_id]);
   const dirty = prompt.length > 0 || attachments.chips.length > 0 || busy || uncertain !== null;
   const needsDraftPresence = agent.draft_presence && ((!inactive && !lifecycleReason) || dirty);
-  const draftPresence = useDraftPresence(agent.session_id, "remote", needsDraftPresence ? agent.session_id : null, dirty, attachDraft, releaseDraft, { lookup: lookupDraft, discardAttempt });
+  const draftPresence = useDraftPresence(agent.session_id, "remote", needsDraftPresence ? agent.session_id : null, dirty, attachDraft, releaseDraft, {
+    active: Boolean(agent.draft_presence && !inactive), inspectEditors: menu,
+    lookup: lookupDraft, discardAttempt, session: remoteClient.getDraftSession,
+  });
   const disabledReason = lifecycleReason ?? draftPresence.reason;
+  const recoverEditor = draftPresence.canRecoverEditor && <button type="button" className={control}
+    disabled={draftPresence.discarding} onClick={() => void draftPresence.discard()}>
+    Release previous editor
+  </button>;
   useLayoutEffect(() => { onDraftChange?.(dirty); }, [dirty, onDraftChange]);
   const followUp = useChatFollowUp<FrozenSubmission>(
     { session_id: agent.session_id, activation, conversation_id: conversationId, source_epoch: sourceEpoch },
@@ -183,12 +190,15 @@ export function RemoteAttachmentComposer({ agent, disabledReason: lifecycleReaso
         </div>)}
       </div>}
       <ClosedDraftAction presence={draftPresence} />
+      {draftPresence.registrationFailed && recoverEditor}
+      {recoverEditor && draftPresence.discardError && <p role="status">{draftPresence.discardError}</p>}
       <div className="flex items-end gap-1">
         <div className="relative">
           <button type="button" aria-label="Attach file" aria-expanded={menu} disabled={Boolean(disabledReason || uncertain)} className={`${composerControl} text-muted hover:bg-wardian-card-bg-muted disabled:opacity-50`} onClick={() => setMenu(!menu)}><Plus aria-hidden="true" className="h-5 w-5" /></button>
           {menu && <div aria-label="Attachment sources" className="absolute bottom-full left-0 mb-1 rounded-md border border-wardian-border bg-wardian-card p-1" onKeyDown={(event) => { if (event.key === "Escape") setMenu(false); }}>
             <button type="button" className={control} disabled={Boolean(disabledReason || uncertain)} onClick={() => { setMenu(false); files.current?.click(); }}>Files</button>
             <button type="button" className={control} disabled={Boolean(disabledReason || uncertain)} onClick={() => { setMenu(false); camera.current?.click(); }}>Camera</button>
+            {!disabledReason && recoverEditor}
           </div>}
         </div>
         <input ref={files} hidden type="file" disabled={Boolean(disabledReason || uncertain)} multiple accept={REMOTE_ATTACHMENT_ACCEPT} aria-label="Choose files" onChange={(event) => { attachments.add(Array.from(event.target.files ?? [])); event.target.value = ""; }} />

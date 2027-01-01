@@ -66,6 +66,8 @@ export class RemoteRequestError extends Error {
 }
 
 let csrfNonce: string | null = null;
+// Local correlation only. Never persist a credential with a draft receipt.
+let draftSession: string | null = null;
 
 const normalizeHeaders = (headers?: HeadersInit): Record<string, string> => {
   if (!headers) return {};
@@ -161,8 +163,11 @@ const attachmentPath = (sessionId: string, uploadId: string) =>
 
 export const remoteClient = {
   setCsrfNonce(nextNonce: string | null) {
-    csrfNonce = nextNonce?.trim() || null;
+    const next = nextNonce?.trim() || null;
+    if (next !== csrfNonce) draftSession = next ? crypto.randomUUID() : null;
+    csrfNonce = next;
   },
+  getDraftSession: () => draftSession,
   getCsrfNonce() {
     return csrfNonce;
   },
@@ -267,7 +272,8 @@ export const remoteClient = {
   findDraftPresence(sessionId: string, presentationId: string) {
     return remoteJson<{ runtime_generation: number | null }>(
       `/remote/api/agents/${encodeURIComponent(sessionId)}/draft-presence`,
-      { method: "POST", body: JSON.stringify({ presentation_id: presentationId, lookup: true }) },
+      { method: "POST", body: JSON.stringify({ presentation_id: presentationId, lookup: true }),
+        signal: AbortSignal.timeout(REMOTE_REQUEST_TIMEOUT_MS) },
     );
   },
   discardDraftPresenceAttempt(sessionId: string, presentationId: string) {
