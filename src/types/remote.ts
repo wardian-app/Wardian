@@ -203,6 +203,7 @@ export type RemoteTerminalResizeResultMessage = {
 export type RemoteTerminalBrokerSnapshotMessage = {
   type: "snapshot";
   snapshot: TerminalSnapshot;
+  broker_state?: TerminalBrokerState;
 };
 
 export type RemoteTerminalEventsMessage = {
@@ -246,7 +247,7 @@ export type RemoteTerminalV2ClientMessage =
       cols?: number;
       rows?: number;
     }
-  | { type: "begin_activation"; runtime_generation: number; observed_lease_epoch: number }
+  | { type: "begin_activation" | "begin_activation_if_vacant"; runtime_generation: number; observed_lease_epoch: number }
   | {
       type: "ack_activation";
       runtime_generation: number;

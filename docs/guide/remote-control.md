@@ -509,11 +509,17 @@ single-agent prompts from the phone, and use the desktop app for multi-agent
 broadcast automations.
 
 When you tap an agent, Wardian opens its terminal and claims the interactive
-terminal presentation automatically. You can type immediately; Wardian does
-not expose ownership labels or a separate control step on the phone. Swipe or
-use the mouse wheel to review terminal history, including alternate-screen
-terminal interfaces. Chat remains one tap away.
+terminal presentation automatically. You can type once control is confirmed.
+Swipe or use the mouse wheel to review terminal history, including
+alternate-screen terminal interfaces. Chat remains one tap away.
 
+If the connection drops while Terminal is open, Wardian retries the attachment
+in that view. Once the view is visible and the terminal is vacant, Wardian
+requests interactive control. Input is available after control is confirmed.
+Commands typed while disconnected are discarded. If another view still has or
+is acquiring control, the reconnected view follows its output. When another
+view has control, choose **Take control** in Terminal to request it from the
+same view.
 HTTP(S) links in remote chat and raw remote-terminal output open through the
 browser, normally in a new tab with a current-tab fallback when a popup is
 blocked. Remote terminal linkification is HTTP-only; host file paths and

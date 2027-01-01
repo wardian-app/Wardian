@@ -1303,9 +1303,29 @@ impl TerminalSessionBroker {
         &self,
         request: TerminalActivationBeginRequest,
     ) -> Result<TerminalActivationBeginResult, TerminalBrokerError> {
+        self.request_activation(request, false).await
+    }
+
+    /// A reconnect may try to acquire a vacant terminal without preempting another presentation.
+    pub(crate) async fn begin_activation_if_vacant(
+        &self,
+        request: TerminalActivationBeginRequest,
+    ) -> Result<TerminalActivationBeginResult, TerminalBrokerError> {
+        self.request_activation(request, true).await
+    }
+
+    async fn request_activation(
+        &self,
+        request: TerminalActivationBeginRequest,
+        require_vacancy: bool,
+    ) -> Result<TerminalActivationBeginResult, TerminalBrokerError> {
         let session_id = request.session_id.clone();
         self.request(&session_id, move |reply| {
-            TerminalSessionMessage::BeginActivation { request, reply }
+            TerminalSessionMessage::BeginActivation {
+                request,
+                require_vacancy,
+                reply,
+            }
         })
         .await
     }
@@ -1606,6 +1626,15 @@ impl TerminalSessionBroker {
         session_id: &str,
     ) -> Result<TerminalSnapshot, TerminalBrokerError> {
         self.request(session_id, TerminalSessionMessage::Snapshot)
+            .await
+    }
+
+    /// Captures the renderer barrier and interactive state in one actor turn.
+    pub(crate) async fn recovery_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<(TerminalSnapshot, TerminalBrokerState), TerminalBrokerError> {
+        self.request(session_id, TerminalSessionMessage::RecoverySnapshot)
             .await
     }
 
@@ -2141,6 +2170,7 @@ enum TerminalSessionMessage {
     },
     BeginActivation {
         request: TerminalActivationBeginRequest,
+        require_vacancy: bool,
         reply: BrokerReply<TerminalActivationBeginResult>,
     },
     AckActivation {
@@ -2208,6 +2238,7 @@ enum TerminalSessionMessage {
     BrokerState(BrokerReply<TerminalBrokerState>),
     NativeWriteReceiptsEnabled(BrokerReply<bool>),
     Snapshot(BrokerReply<TerminalSnapshot>),
+    RecoverySnapshot(BrokerReply<(TerminalSnapshot, TerminalBrokerState)>),
     ReadinessObservation(BrokerReply<TerminalReadinessObservation>),
     DormancyObservation(BrokerReply<TerminalDormancyObservation>),
     DraftPresence {
@@ -2509,8 +2540,12 @@ impl TerminalSessionActor {
                 let result = self.report_viewport(request);
                 let _ = reply.send(result);
             }
-            TerminalSessionMessage::BeginActivation { request, reply } => {
-                let result = self.begin_activation(request);
+            TerminalSessionMessage::BeginActivation {
+                request,
+                require_vacancy,
+                reply,
+            } => {
+                let result = self.begin_activation(request, require_vacancy);
                 let _ = reply.send(result);
             }
             TerminalSessionMessage::AckActivation {
@@ -2638,6 +2673,17 @@ impl TerminalSessionActor {
             TerminalSessionMessage::Snapshot(reply) => {
                 let snapshot = self.snapshot();
                 let _ = reply.send(Ok(snapshot));
+            }
+            TerminalSessionMessage::RecoverySnapshot(reply) => {
+                // Ownership can advance the replay barrier without changing the cached screen.
+                if self
+                    .cached_snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.sequence_barrier != self.stream_sequence)
+                {
+                    self.cached_snapshot = None;
+                }
+                let _ = reply.send(Ok((self.snapshot(), self.broker_state())));
             }
             TerminalSessionMessage::ReadinessObservation(reply) => {
                 let observation = self.readiness_observation();
@@ -3022,6 +3068,7 @@ impl TerminalSessionActor {
     fn begin_activation(
         &mut self,
         request: TerminalActivationBeginRequest,
+        require_vacancy: bool,
     ) -> Result<TerminalActivationBeginResult, TerminalBrokerError> {
         self.ensure_session(&request.session_id)?;
         if request.runtime_generation != self.runtime_generation {
@@ -3046,6 +3093,14 @@ impl TerminalSessionActor {
         }
         if request.observed_lease_epoch != self.lease_epoch {
             return Ok(self.rejected_begin(TerminalLeaseRejectionReason::LeaseEpochChanged));
+        }
+        if require_vacancy {
+            if self.pending_activation.is_some() {
+                return Ok(self.rejected_begin(TerminalLeaseRejectionReason::PendingActivation));
+            }
+            if self.owner_presentation_id.is_some() {
+                return Ok(self.rejected_begin(TerminalLeaseRejectionReason::NotOwner));
+            }
         }
 
         let previous_pending = self.pending_activation.take();

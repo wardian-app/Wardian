@@ -67,6 +67,10 @@ enum TerminalClientMessage {
         runtime_generation: u64,
         observed_lease_epoch: u64,
     },
+    BeginActivationIfVacant {
+        runtime_generation: u64,
+        observed_lease_epoch: u64,
+    },
     AckActivation {
         runtime_generation: u64,
         lease_epoch: u64,
@@ -618,17 +622,29 @@ async fn handle_client_message(
         TerminalClientMessage::BeginActivation {
             runtime_generation,
             observed_lease_epoch,
+        }
+        | TerminalClientMessage::BeginActivationIfVacant {
+            runtime_generation,
+            observed_lease_epoch,
         } => {
-            match state
-                .terminal_sessions
-                .begin_activation(TerminalActivationBeginRequest {
-                    session_id: binding.session_id.clone(),
-                    presentation_id: binding.presentation_id.clone(),
-                    runtime_generation,
-                    observed_lease_epoch,
-                })
-                .await
-            {
+            let request = TerminalActivationBeginRequest {
+                session_id: binding.session_id.clone(),
+                presentation_id: binding.presentation_id.clone(),
+                runtime_generation,
+                observed_lease_epoch,
+            };
+            let result = if matches!(
+                parsed,
+                TerminalClientMessage::BeginActivationIfVacant { .. }
+            ) {
+                state
+                    .terminal_sessions
+                    .begin_activation_if_vacant(request)
+                    .await
+            } else {
+                state.terminal_sessions.begin_activation(request).await
+            };
+            match result {
                 Ok(result) => {
                     send_json(
                         socket,
@@ -1056,6 +1072,16 @@ async fn drain_event_slice_inner(
                 return DrainSliceOutcome::complete(send_broker_error(socket, error).await);
             }
         };
+        if binding.protocol == TerminalProtocol::V2
+            && matches!(
+                batch.status,
+                TerminalEventBatchStatus::Gap | TerminalEventBatchStatus::GenerationChanged
+            )
+        {
+            return DrainSliceOutcome::complete(
+                send_v2_recovery_snapshot(state, socket, binding).await,
+            );
+        }
         binding.runtime_generation = batch.runtime_generation;
         match batch.status {
             TerminalEventBatchStatus::Events if batch.events.is_empty() => {
@@ -1107,10 +1133,8 @@ async fn drain_event_slice_inner(
                     binding.owner_presentation_id = broker_state.owner_presentation_id;
                     binding.broker_geometry = broker_state.geometry;
                 }
-                let action = send_snapshot(socket, binding, snapshot).await;
-                if binding.protocol == TerminalProtocol::V1
-                    && action == ClientMessageAction::Continue
-                {
+                let action = send_v1_snapshot(socket, binding, snapshot).await;
+                if action == ClientMessageAction::Continue {
                     let _ = state
                         .terminal_sessions
                         .ack_events(TerminalEventAckRequest {
@@ -1150,6 +1174,9 @@ async fn send_current_snapshot(
     socket: &mut WebSocket,
     binding: &mut TerminalSocketBinding,
 ) -> ClientMessageAction {
+    if binding.protocol == TerminalProtocol::V2 {
+        return send_v2_recovery_snapshot(state, socket, binding).await;
+    }
     match (
         state.terminal_sessions.snapshot(&binding.session_id).await,
         state
@@ -1163,7 +1190,7 @@ async fn send_current_snapshot(
             binding.lease_epoch = broker_state.lease_epoch;
             binding.owner_presentation_id = broker_state.owner_presentation_id;
             binding.broker_geometry = broker_state.geometry;
-            send_snapshot(socket, binding, &snapshot).await
+            send_v1_snapshot(socket, binding, &snapshot).await
         }
         (Err(error), _) | (_, Err(error)) => send_broker_error(socket, error).await,
     }
@@ -1188,20 +1215,42 @@ async fn send_registered(
     send_socket_message(socket, Message::Text(payload.to_string().into())).await
 }
 
-async fn send_snapshot(
+async fn send_v2_recovery_snapshot(
+    state: &crate::state::AppState,
     socket: &mut WebSocket,
-    binding: &TerminalSocketBinding,
-    snapshot: &TerminalSnapshot,
+    binding: &mut TerminalSocketBinding,
 ) -> ClientMessageAction {
-    if binding.protocol == TerminalProtocol::V2 {
-        send_json(
-            socket,
-            serde_json::json!({"type":"snapshot","snapshot":snapshot}),
-        )
+    let (snapshot, broker_state) = match state
+        .terminal_sessions
+        .recovery_snapshot(&binding.session_id)
         .await
-    } else {
-        send_v1_snapshot(socket, binding, snapshot).await
+    {
+        Ok(recovery) => recovery,
+        Err(error) => return send_broker_error(socket, error).await,
+    };
+    if broker_state.runtime_generation != binding.runtime_generation {
+        let registration = match register_binding(state, binding).await {
+            Ok(registration) => registration,
+            Err(error) => return send_broker_error(socket, error).await,
+        };
+        return if send_registered(socket, binding, &registration)
+            .await
+            .is_ok()
+        {
+            ClientMessageAction::Continue
+        } else {
+            ClientMessageAction::Close
+        };
     }
+    binding.cursor = snapshot.sequence_barrier;
+    binding.lease_epoch = broker_state.lease_epoch;
+    binding.owner_presentation_id = broker_state.owner_presentation_id.clone();
+    binding.broker_geometry = broker_state.geometry;
+    send_json(
+        socket,
+        serde_json::json!({"type":"snapshot","snapshot":snapshot,"broker_state":broker_state}),
+    )
+    .await
 }
 
 async fn send_v2_batch(socket: &mut WebSocket, batch: &TerminalEventBatch) -> ClientMessageAction {

@@ -12,6 +12,7 @@ export type RemoteTerminalSessionCallbacks = {
   applySnapshot: (snapshot: TerminalSnapshot) => void | Promise<void>;
   applyEvents: (events: readonly RemoteTerminalBrokerEvent[]) => void | Promise<void>;
   onState: (state: RemoteTerminalV2State) => void;
+  onVacancy?: (runtimeGeneration: number, leaseEpoch: number) => void;
   onLeaseDecision?: (decision: TerminalLeaseDecision) => void;
   onNonfatalError?: (code: string, decision?: TerminalLeaseDecision) => void;
   onFatalError?: (code: string) => void;
@@ -137,6 +138,19 @@ export class RemoteTerminalSessionClient {
     });
   }
 
+  activateIfVacant(runtimeGeneration: number, leaseEpoch: number) {
+    const { broker_state: broker, presentation, mode } = this.#state;
+    if (mode !== "mirror" || presentation?.interaction_capability !== "interactive"
+      || presentation.visibility !== "visible" || presentation.render_state !== "mounted"
+      || !broker || broker.runtime_state !== "live" || broker.owner_presentation_id !== null
+      || broker.runtime_generation !== runtimeGeneration || broker.lease_epoch !== leaseEpoch) return false;
+    return this.#send({
+      type: "begin_activation_if_vacant",
+      runtime_generation: runtimeGeneration,
+      observed_lease_epoch: leaseEpoch,
+    });
+  }
+
   beginOwnerResync() {
     const brokerState = this.#state.broker_state;
     if (!brokerState || this.#state.mode !== "owner") return false;
@@ -210,6 +224,9 @@ export class RemoteTerminalSessionClient {
       this.#geometrySequence = 0;
       await this.#applySnapshot(message.initial_snapshot);
       this.#publishState();
+      if (message.broker_state.pending_activation === null) {
+        this.#reportVacancy(message.broker_state.runtime_generation, message.broker_state.lease_epoch);
+      }
       this.#requestEventsIfNeeded();
       return;
     }
@@ -295,8 +312,26 @@ export class RemoteTerminalSessionClient {
     }
 
     if (message.type === "snapshot" && "snapshot" in message) {
-      await this.#applySnapshot(message.snapshot);
+      const { snapshot, broker_state: broker } = message;
+      const current = this.#state.broker_state;
+      if (broker && (
+        !current || broker.session_id !== current.session_id || broker.session_id !== snapshot.session_id
+        || broker.runtime_generation !== current.runtime_generation
+        || broker.runtime_generation !== snapshot.runtime_generation
+        || broker.stream_sequence !== snapshot.sequence_barrier
+        || snapshot.sequence_barrier < this.#state.applied_sequence
+      )) {
+        this.#callbacks.onFatalError?.("terminal_recovery_snapshot_scope_mismatch");
+        return;
+      }
+      await this.#applySnapshot(snapshot);
       this.#awaitingRecoverySnapshot = false;
+      if (broker) {
+        this.#replaceBrokerState(broker);
+        if (broker.pending_activation === null) {
+          this.#reportVacancy(broker.runtime_generation, broker.lease_epoch);
+        }
+      }
       this.#requestEventsIfNeeded();
       return;
     }
@@ -374,10 +409,12 @@ export class RemoteTerminalSessionClient {
   #applyBrokerEventState(events: readonly RemoteTerminalBrokerEvent[]) {
     let brokerState = this.#state.broker_state;
     if (!brokerState) return;
+    let ownership: Extract<RemoteTerminalBrokerEvent, { type: "ownership" }> | undefined;
     for (const event of events) {
       if (event.type === "geometry") {
         brokerState = { ...brokerState, geometry: event.geometry };
       } else if (event.type === "ownership") {
+        ownership = event;
         brokerState = {
           ...brokerState,
           owner_presentation_id: event.owner_presentation_id,
@@ -400,6 +437,17 @@ export class RemoteTerminalSessionClient {
       };
     }
     this.#replaceBrokerState(brokerState);
+    if (ownership?.owner_presentation_id === null && ownership.activation_id === null) {
+      this.#reportVacancy(ownership.runtime_generation, ownership.lease_epoch);
+    }
+  }
+
+  #reportVacancy(runtimeGeneration: number, leaseEpoch: number) {
+    const broker = this.#state.broker_state;
+    if (!this.#detached && broker?.runtime_state === "live" && broker.owner_presentation_id === null
+      && broker.runtime_generation === runtimeGeneration && broker.lease_epoch === leaseEpoch) {
+      this.#callbacks.onVacancy?.(runtimeGeneration, leaseEpoch);
+    }
   }
 
   #replaceBrokerState(brokerState: TerminalBrokerState) {

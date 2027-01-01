@@ -461,6 +461,7 @@ describe("RemoteTerminalSessionClient", () => {
     const applySnapshot = vi.fn(async (nextSnapshot: TerminalSnapshot) => {
       if (nextSnapshot.sequence_barrier === 30) await recoverySnapshotBlocked;
     });
+    const onVacancy = vi.fn();
     const client = new RemoteTerminalSessionClient(socket as unknown as WebSocket, {
       applySnapshot,
       applyEvents: async (events) => {
@@ -471,6 +472,7 @@ describe("RemoteTerminalSessionClient", () => {
         }
       },
       onState: vi.fn(),
+      onVacancy,
     });
     await client.handleMessage(registered());
     socket.sent = [];
@@ -499,7 +501,20 @@ describe("RemoteTerminalSessionClient", () => {
     expect(appliedSequences).toEqual([[13]]);
     expect(parsed(socket).filter((message) => message.type === "request_snapshot")).toHaveLength(1);
 
-    const recovery = client.handleMessage({ type: "snapshot", snapshot: snapshot({ sequence_barrier: 30 }) });
+    const pendingActivation = {
+      presentation_id: "another-view",
+      previous_owner_presentation_id: null,
+      runtime_generation: 4,
+      lease_epoch: 8,
+      activation_id: "pending-after-gap",
+    };
+    const recovery = client.handleMessage({
+      type: "snapshot", snapshot: snapshot({ sequence_barrier: 30 }),
+      broker_state: brokerState({
+        stream_sequence: 30, lease_epoch: 8, owner_presentation_id: null,
+        pending_activation: pendingActivation,
+      }),
+    });
     await Promise.resolve();
     const droppedDuringRecovery = client.handleMessage(eventMessage(31));
     expect(parsed(socket)).not.toContainEqual(expect.objectContaining({
@@ -510,6 +525,8 @@ describe("RemoteTerminalSessionClient", () => {
     expect(parsed(socket)).toContainEqual({
       type: "request_events", runtime_generation: 4, after_sequence: 30,
     });
+    expect(client.state.broker_state?.pending_activation).toEqual(pendingActivation);
+    expect(onVacancy).not.toHaveBeenCalled();
 
     // The server replays from the acknowledged snapshot barrier; only that
     // replay is rendered, not the incremental that arrived during recovery.
