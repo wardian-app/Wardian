@@ -598,6 +598,13 @@ export const RemoteAgentDetailView: React.FC<{ agent: RemoteAgentSummary }> = ({
 const TERMINAL_RECONNECT_BASE_MS = 250;
 const TERMINAL_RECONNECT_MAX_MS = 5_000;
 const TERMINAL_ATTACH_TIMEOUT_MS = 15_000;
+const WAITING_FOR_TERMINAL_CONTROL = "Waiting for terminal control…";
+const TERMINAL_INPUT_NOTICES = {
+  initialWait: WAITING_FOR_TERMINAL_CONTROL,
+  waiting: WAITING_FOR_TERMINAL_CONTROL,
+  restoring: "Restoring terminal input…",
+  readOnly: "Read-only terminal",
+} as const;
 
 function terminalControlOffer(state: RemoteTerminalV2State): string | null {
   const { broker_state: broker, presentation, mode } = state;
@@ -628,7 +635,7 @@ function TerminalPane({
   const reconnectDelay = useRef(TERMINAL_RECONNECT_BASE_MS);
   const [streamError, setStreamError] = useState("");
   const [connected, setConnected] = useState(false);
-  const [inputNotice, setInputNotice] = useState<string | null>(null);
+  const [inputNotice, setInputNotice] = useState<keyof typeof TERMINAL_INPUT_NOTICES | null>(null);
   const [controlOffer, setControlOffer] = useState<string | null>(null);
   const remoteTerminalFontSize = useRemoteStore((state) => state.remoteTerminalFontSize);
 
@@ -737,13 +744,15 @@ function TerminalPane({
     };
     let handledRegistration = false;
     let requestedControl = false;
+    let initialActivationPending = false;
     requestControlRef.current = (offer) => {
       if (!isCurrent() || requestedControl || document.visibilityState !== "visible"
         || !terminalSession || terminalControlOffer(terminalSession.state) !== offer) return;
       if (terminalSession.activate()) {
         requestedControl = true;
+        initialActivationPending = false;
         setControlOffer(null);
-        setInputNotice("Waiting for terminal control…");
+        setInputNotice("waiting");
       }
     };
     let vacancy: { runtimeGeneration: number; leaseEpoch: number } | undefined;
@@ -948,7 +957,10 @@ function TerminalPane({
               activateOnVacancy();
             },
             onLeaseDecision: (decision) => {
-              if (decision.status === "rejected") requestedControl = false;
+              if (decision.status === "rejected") {
+                requestedControl = false;
+                initialActivationPending = false;
+              }
             },
             onState: (state) => {
               if (!isCurrent()) return;
@@ -970,18 +982,21 @@ function TerminalPane({
                 handledRegistration = true;
                 if (mode === "mirror" && connectionAttempt === 0) {
                   requestedControl = terminalSession?.activate() ?? false;
+                  initialActivationPending = requestedControl;
                 }
               }
-              setControlOffer(requestedControl ? null : terminalControlOffer(state));
+              const offer = requestedControl ? null : terminalControlOffer(state);
+              if (mode === "owner" || offer) initialActivationPending = false;
+              setControlOffer(offer);
               if (ready) {
                 setInputNotice(null);
               } else if (mode === "owner" && broker?.runtime_state === "live") {
-                setInputNotice("Restoring terminal input…");
+                setInputNotice("restoring");
               } else if (requestedControl || (state.presentation?.interaction_capability === "interactive"
                 && broker?.runtime_state === "live" && broker.owner_presentation_id === null)) {
-                setInputNotice("Waiting for terminal control…");
+                setInputNotice(initialActivationPending ? "initialWait" : "waiting");
               } else {
-                setInputNotice("Read-only terminal");
+                setInputNotice("readOnly");
               }
               if (ready) {
                 flushCapabilityResponses();
@@ -1042,8 +1057,11 @@ function TerminalPane({
     };
   }, [agent.provider, agent.session_id, authEpoch, connectionAttempt, remoteTerminalFontSize]);
 
+  // Removing the initial wait notice on activation must not resize the terminal ahead of input.
+  const overlayInitialWait = inputNotice === "initialWait";
+
   return (
-    <section className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-3" aria-label={`${agent.session_name} terminal`}>
+    <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-3" aria-label={`${agent.session_name} terminal`}>
       {(error || streamError) && <div className="mb-2 shrink-0 rounded-md border border-wardian-error px-3 py-2 text-xs text-wardian-error">{error || streamError}</div>}
       {(loading || !connected) && !streamError && (
         <div className="inline-flex shrink-0 items-center gap-2 text-sm text-muted-neutral">
@@ -1052,8 +1070,10 @@ function TerminalPane({
         </div>
       )}
       {connected && !loading && !streamError && inputNotice && (
-        <div className="mb-2 flex shrink-0 items-center justify-between gap-2 text-sm text-muted-neutral">
-          <span role="status">{inputNotice}</span>
+        <div className={overlayInitialWait
+          ? "pointer-events-none absolute left-3 top-3 z-10 rounded-md border border-wardian-border bg-wardian-card px-3 py-2 text-sm text-muted-neutral"
+          : "mb-2 flex shrink-0 items-center justify-between gap-2 text-sm text-muted-neutral"}>
+          <span role="status">{TERMINAL_INPUT_NOTICES[inputNotice]}</span>
           {controlOffer && (
             <button
               type="button"

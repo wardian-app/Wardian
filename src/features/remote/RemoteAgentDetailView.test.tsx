@@ -513,6 +513,7 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     const fitResults = vi.mocked(FitAddon).mock.results;
     const fit = (fitResults[fitResults.length - 1]?.value as { fit: ReturnType<typeof vi.fn> }).fit;
     const fitCallsBeforeActivation = fit.mock.calls.length;
+    expect(screen.getByText("Waiting for terminal control…").parentElement).toHaveClass("absolute");
     expect(terminalInstance.write).toHaveBeenCalledWith("ready", expect.any(Function));
     expect(terminalInstance.options.disableStdin).toBe(true);
     expect(screen.queryByText("Mirror")).not.toBeInTheDocument();
@@ -548,10 +549,54 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
         },
       });
     });
+    expect(screen.queryByText("Waiting for terminal control…")).not.toBeInTheDocument();
     expect(fit.mock.calls.length).toBeGreaterThan(fitCallsBeforeActivation);
     expect(socket.sent.map((payload) => JSON.parse(payload))).toContainEqual({
       type: "resize", runtime_generation: 1, lease_epoch: 4, geometry_sequence: 1, cols: 80, rows: 24,
     });
+
+    await act(async () => handlers?.onMessage({ type: "events", batch: {
+      status: "events", runtime_generation: 1,
+      events: [{
+        type: "ownership", sequence: 5, runtime_generation: 1,
+        owner_presentation_id: "desktop:presentation-1", lease_epoch: 5, activation_id: null,
+      }],
+      next_sequence: 5, available_from_sequence: 5, latest_sequence: 5, recovery_snapshot: null,
+    } }));
+    expect(terminalInstance.options.disableStdin).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    const laterWait = screen.getByText("Waiting for terminal control…");
+    expect(laterWait).toBeVisible();
+    expect(laterWait.parentElement).not.toHaveClass("absolute");
+    expect(socket.sent.map((payload) => JSON.parse(payload)).filter((message) => message.type === "begin_activation"))
+      .toEqual([
+        { type: "begin_activation", runtime_generation: 1, observed_lease_epoch: 3 },
+        { type: "begin_activation", runtime_generation: 1, observed_lease_epoch: 5 },
+      ]);
+
+    const reacquisition = {
+      status: "accepted" as const, reason: null, runtime_generation: 1, lease_epoch: 6,
+      owner_presentation_id: "desktop:presentation-1",
+    };
+    await act(async () => {
+      await handlers?.onMessage({
+        type: "activation_begin",
+        result: {
+          decision: reacquisition, activation_id: "activation-2",
+          snapshot: { ...registered().initial_snapshot, sequence_barrier: 6 }, sequence_barrier: 6,
+        },
+      });
+      await handlers?.onMessage({
+        type: "activation_ack",
+        result: {
+          decision: { ...reacquisition, owner_presentation_id: "remote:presentation-1" },
+          broker_state: { ...registered({ owner: true }).broker_state, lease_epoch: 6 },
+          snapshot: null,
+        },
+      });
+    });
+    expect(terminalInstance.options.disableStdin).toBe(false);
+    expect(screen.queryByText("Waiting for terminal control…")).not.toBeInTheDocument();
   });
 
   it.each(["vacant at registration", "vacant after detach", "vacant after snapshot"])(
@@ -704,7 +749,9 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
       next_sequence: 6, available_from_sequence: 5, latest_sequence: 6, recovery_snapshot: null,
     } }));
     fireEvent.click(screen.getByRole("button", { name: "Take control" }));
-    expect(screen.getByText("Waiting for terminal control…")).toBeVisible();
+    const waitingNotice = screen.getByText("Waiting for terminal control…");
+    expect(waitingNotice).toBeVisible();
+    expect(waitingNotice.parentElement).not.toHaveClass("absolute");
     expect(next.sent.map((payload) => JSON.parse(payload))
       .filter((message) => message.type.startsWith("begin_activation"))).toEqual([
       { type: "begin_activation", runtime_generation: 1, observed_lease_epoch: 4 },
