@@ -654,7 +654,7 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     await act(async () => vi.advanceTimersByTimeAsync(5_000));
     expect(open).toHaveBeenCalledTimes(2);
   }
-  it("backs off during a terminal outage and leaves a new owner in control", async () => {
+  it("backs off and keeps another owner until an explicit control request on the mounted Terminal", async () => {
     vi.useFakeTimers();
     const first = new DetailSocket();
     const next = new DetailSocket();
@@ -668,6 +668,7 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     });
 
     render(<RemoteAgentDetailView agent={agent} />);
+    const host = screen.getByTestId("remote-terminal-attach");
     await act(async () => handlers[0].onMessage(registered({ owner: true })));
     act(() => handlers[0].onClose?.());
     await act(async () => vi.advanceTimersByTimeAsync(250));
@@ -677,9 +678,13 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(open).toHaveBeenCalledTimes(3);
 
-    await act(async () => handlers[2].onMessage(registered()));
+    const registration = registered();
+    const presentation = { ...registration.presentation, presentation_id: "remote:replacement" };
+    await act(async () => handlers[2].onMessage({ ...registration, presentation }));
     const mirror = vi.mocked(Terminal).mock.results.slice(-1)[0].value as Terminal;
     expect(mirror.options.disableStdin).toBe(true);
+    expect(screen.getByText("Read-only terminal")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Take control" })).toBeVisible();
     await act(async () => handlers[2].onMessage({ type: "events", batch: {
       status: "events",
       runtime_generation: 1,
@@ -688,8 +693,46 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
       next_sequence: 5, available_from_sequence: 5, latest_sequence: 5, recovery_snapshot: null,
     } }));
     expect(mirror.options.disableStdin).toBe(true);
+    expect(screen.queryByRole("button", { name: "Take control" })).not.toBeInTheDocument();
     expect(next.sent.map((payload) => JSON.parse(payload))
       .filter((message) => message.type.startsWith("begin_activation"))).toEqual([]);
+
+    await act(async () => handlers[2].onMessage({ type: "events", batch: {
+      status: "events", runtime_generation: 1,
+      events: [{ type: "ownership", sequence: 6, runtime_generation: 1,
+        owner_presentation_id: "another-view", lease_epoch: 4, activation_id: "other-activation" }],
+      next_sequence: 6, available_from_sequence: 5, latest_sequence: 6, recovery_snapshot: null,
+    } }));
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    expect(screen.getByText("Waiting for terminal control…")).toBeVisible();
+    expect(next.sent.map((payload) => JSON.parse(payload))
+      .filter((message) => message.type.startsWith("begin_activation"))).toEqual([
+      { type: "begin_activation", runtime_generation: 1, observed_lease_epoch: 4 },
+    ]);
+    const decision = {
+      status: "accepted" as const, reason: null, runtime_generation: 1, lease_epoch: 5, owner_presentation_id: null,
+    };
+    await act(async () => handlers[2].onMessage({ type: "activation_begin",
+      result: { decision, activation_id: "manual-recovery",
+        snapshot: { ...registration.initial_snapshot, sequence_barrier: 7 }, sequence_barrier: 7 },
+    }));
+    expect(mirror.options.disableStdin).toBe(true);
+    vi.mocked(mirror.onData).mock.calls[0][0]("early input");
+    expect(next.sent.map((payload) => JSON.parse(payload)).filter((message) => message.type === "input")).toEqual([]);
+    await act(async () => handlers[2].onMessage({ type: "activation_ack",
+      result: {
+        decision: { ...decision, owner_presentation_id: presentation.presentation_id },
+        broker_state: { ...registration.broker_state, stream_sequence: 8, lease_epoch: 5,
+          owner_presentation_id: presentation.presentation_id },
+        snapshot: null,
+      },
+    }));
+    expect(mirror.options.disableStdin).toBe(false);
+    expect(screen.getByTestId("remote-terminal-attach")).toBe(host);
+    vi.mocked(mirror.onData).mock.calls[0][0]("fresh input");
+    expect(next.sent.map((payload) => JSON.parse(payload)).filter((message) => message.type === "input")).toEqual([
+      { type: "input", runtime_generation: 1, lease_epoch: 5, data: "fresh input" },
+    ]);
 
     act(() => handlers[2].onSessionExpired?.());
     act(() => handlers[2].onClose?.());

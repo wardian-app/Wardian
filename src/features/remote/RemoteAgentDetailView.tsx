@@ -12,6 +12,7 @@ import type {
   ChatStepDetail,
   RemoteAgentSummary,
   RemoteTerminalBrokerEvent,
+  RemoteTerminalV2State,
   TerminalSnapshot,
 } from "../../types";
 import { formatAgentStatusLabel } from "../../utils/statusUtils";
@@ -598,6 +599,14 @@ const TERMINAL_RECONNECT_BASE_MS = 250;
 const TERMINAL_RECONNECT_MAX_MS = 5_000;
 const TERMINAL_ATTACH_TIMEOUT_MS = 15_000;
 
+function terminalControlOffer(state: RemoteTerminalV2State): string | null {
+  const { broker_state: broker, presentation, mode } = state;
+  if (mode !== "mirror" || presentation?.interaction_capability !== "interactive"
+    || presentation.visibility !== "visible" || presentation.render_state !== "mounted"
+    || broker?.runtime_state !== "live" || broker.owner_presentation_id === null) return null;
+  return `${broker.runtime_generation}:${broker.lease_epoch}:${broker.owner_presentation_id}`;
+}
+
 function TerminalPane({
   agent,
   authEpoch,
@@ -614,10 +623,13 @@ function TerminalPane({
   const terminalHostRef = useRef<HTMLDivElement | null>(null);
   const terminalScrollSurfaceRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
+  const requestControlRef = useRef<((offer: string) => void) | null>(null);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
   const reconnectDelay = useRef(TERMINAL_RECONNECT_BASE_MS);
   const [streamError, setStreamError] = useState("");
   const [connected, setConnected] = useState(false);
+  const [inputNotice, setInputNotice] = useState<string | null>(null);
+  const [controlOffer, setControlOffer] = useState<string | null>(null);
   const remoteTerminalFontSize = useRemoteStore((state) => state.remoteTerminalFontSize);
 
   useEffect(() => {
@@ -692,6 +704,7 @@ function TerminalPane({
     const isCurrent = () => !connectionRetired && inScope();
     const retireConnection = () => {
       connectionRetired = true;
+      requestControlRef.current = null;
       window.clearTimeout(attachTimer);
       attach.abort();
       setTerminalStdinEnabled(terminal, false);
@@ -723,6 +736,16 @@ function TerminalPane({
       setStreamError(message);
     };
     let handledRegistration = false;
+    let requestedControl = false;
+    requestControlRef.current = (offer) => {
+      if (!isCurrent() || requestedControl || document.visibilityState !== "visible"
+        || !terminalSession || terminalControlOffer(terminalSession.state) !== offer) return;
+      if (terminalSession.activate()) {
+        requestedControl = true;
+        setControlOffer(null);
+        setInputNotice("Waiting for terminal control…");
+      }
+    };
     let vacancy: { runtimeGeneration: number; leaseEpoch: number } | undefined;
     let attemptedVacancy = "";
     const activateOnVacancy = () => {
@@ -924,24 +947,43 @@ function TerminalPane({
               vacancy = { runtimeGeneration, leaseEpoch };
               activateOnVacancy();
             },
+            onLeaseDecision: (decision) => {
+              if (decision.status === "rejected") requestedControl = false;
+            },
             onState: (state) => {
               if (!isCurrent()) return;
               const mode = state.mode;
+              const broker = state.broker_state;
               setConnected(Boolean(state.presentation));
               if (state.presentation) {
                 window.clearTimeout(attachTimer);
                 reconnectDelay.current = TERMINAL_RECONNECT_BASE_MS;
               }
-              setTerminalStdinEnabled(
-                terminal,
-                mode === "owner" && !state.presentation?.requires_resync,
-              );
+              const ready = broker?.runtime_state === "live" && mode === "owner"
+                && !state.presentation?.requires_resync;
+              setTerminalStdinEnabled(terminal, ready);
               if (state.presentation) updateTerminalLayout();
+              if (mode === "owner" || broker?.owner_presentation_id === null) {
+                requestedControl = false;
+              }
               if (!handledRegistration && state.presentation) {
                 handledRegistration = true;
-                if (mode === "mirror" && connectionAttempt === 0) terminalSession?.activate();
+                if (mode === "mirror" && connectionAttempt === 0) {
+                  requestedControl = terminalSession?.activate() ?? false;
+                }
               }
-              if (mode === "owner" && !state.presentation?.requires_resync) {
+              setControlOffer(requestedControl ? null : terminalControlOffer(state));
+              if (ready) {
+                setInputNotice(null);
+              } else if (mode === "owner" && broker?.runtime_state === "live") {
+                setInputNotice("Restoring terminal input…");
+              } else if (requestedControl || (state.presentation?.interaction_capability === "interactive"
+                && broker?.runtime_state === "live" && broker.owner_presentation_id === null)) {
+                setInputNotice("Waiting for terminal control…");
+              } else {
+                setInputNotice("Read-only terminal");
+              }
+              if (ready) {
                 flushCapabilityResponses();
               }
               const resyncKey = state.broker_state
@@ -1007,6 +1049,20 @@ function TerminalPane({
         <div className="inline-flex shrink-0 items-center gap-2 text-sm text-muted-neutral">
           <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
           Attaching terminal...
+        </div>
+      )}
+      {connected && !loading && !streamError && inputNotice && (
+        <div className="mb-2 flex shrink-0 items-center justify-between gap-2 text-sm text-muted-neutral">
+          <span role="status">{inputNotice}</span>
+          {controlOffer && (
+            <button
+              type="button"
+              className="min-h-11 rounded-md border border-wardian-border px-3 text-primary hover:bg-wardian-card"
+              onClick={() => requestControlRef.current?.(controlOffer)}
+            >
+              Take control
+            </button>
+          )}
         </div>
       )}
       <div
