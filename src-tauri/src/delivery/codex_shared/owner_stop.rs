@@ -1,11 +1,14 @@
 //! Writer evidence comes from the captured private owner, never terminal exit alone.
-use super::{attachment, CodexSharedOwner};
-use crate::delivery::codex_shared::{json, CodexSharedError};
+use super::CodexSharedOwner;
+use crate::delivery::codex_shared::{json, CodexSharedClient, CodexSharedError};
 use std::sync::Arc;
 use std::time::Duration;
 use wardian_core::conversation_lease::ConversationLease;
 
-/// Receipt issued only after supported unload evidence and a verified owner-tree join.
+const UNLOAD_GRACE: Duration = Duration::from_secs(1);
+
+/// Receipt issued only after the captured owner accounted for the thread's writer
+/// and its whole process tree was joined.
 /// Its identity cannot be supplied by a caller claiming that a terminal exited.
 ///
 /// ```compile_fail
@@ -70,7 +73,7 @@ impl CodexSharedOwner {
                     == thread_id
         });
         // Only Windows has retained whole-tree containment for this owner.
-        let (unloaded, reason) = if !cfg!(windows) {
+        let (writer_accounted, reason) = if !cfg!(windows) {
             (
                 false,
                 "owner-tree exit verification is unavailable on this platform",
@@ -79,10 +82,10 @@ impl CodexSharedOwner {
             (false, "contained terminal-tree exit was not verified")
         } else if let Some(identity) = &identity {
             (
-                require_unloaded(&self.client, &identity.provider_session_id)
+                require_contained_writer(&self.client, &identity.provider_session_id)
                     .await
                     .is_ok(),
-                "the captured owner's supported API did not prove thread unload",
+                "the captured owner's supported API did not account for the thread writer",
             )
         } else {
             (
@@ -91,8 +94,8 @@ impl CodexSharedOwner {
             )
         };
         self.shutdown().await?;
-        if unloaded {
-            let identity = identity.expect("unload evidence requires an exact bound owner");
+        if writer_accounted {
+            let identity = identity.expect("writer evidence requires an exact bound owner");
             Ok(Some(Arc::new(CodexThreadExit {
                 agent_id: identity.wardian_agent_id,
                 generation: identity.generation,
@@ -107,43 +110,69 @@ impl CodexSharedOwner {
     }
 }
 
-async fn require_unloaded(
-    client: &crate::delivery::codex_shared::CodexSharedClient,
+/// Prove that joining this owner's tree also ends the thread's writer.
+///
+/// The thread qualifies when this exact private owner still hosts it, because
+/// that writer belongs to the tree the caller joins next, or when the owner
+/// reports nothing loaded. Codex never unloads a thread while a turn runs and
+/// may keep an idle one for a minute, so unload itself is not required.
+/// A missing answer or only other threads leaves the writer unknown.
+async fn require_contained_writer(
+    client: &CodexSharedClient,
     thread_id: &str,
 ) -> Result<(), CodexSharedError> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        // An empty cache is authoritative only on the exact captured private
-        // owner. Do not discover or query a machine-wide daemon in its place.
-        if attachment::observed_loaded_thread(client, Some(thread_id))
-            .await?
-            .is_none()
-        {
-            return Ok(());
-        }
-        let response = client
+    // Do not discover or query a machine-wide daemon in this owner's place.
+    if !hosts_thread(client, thread_id).await? {
+        return Ok(());
+    }
+    // Give an idle thread a short chance to close its history before the join.
+    // The outcome is not evidence: the writer is already accounted for.
+    let _ = tokio::time::timeout(UNLOAD_GRACE, async {
+        client
             .request_with_timeout(
                 "thread/unsubscribe",
                 json!({"threadId": thread_id}),
-                Duration::from_secs(5),
+                UNLOAD_GRACE,
             )
             .await?;
-        if response["status"] != "unsubscribed" {
-            return Err(CodexSharedError::unsupported(
-                "thread unload was not acknowledged",
-            ));
-        }
-        loop {
-            if attachment::observed_loaded_thread(client, Some(thread_id))
-                .await?
-                .is_none()
-            {
-                return Ok(());
-            }
+        while hosts_thread(client, thread_id).await? {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        Ok::<_, CodexSharedError>(())
     })
-    .await
-    .map_err(|_| CodexSharedError::uncertain("thread unload evidence timed out"))?
+    .await;
+    Ok(())
+}
+
+/// Whether the owner hosts the thread, or `false` when it hosts none at all.
+/// Other threads may accompany it, such as the ones Codex subagents use.
+async fn hosts_thread(
+    client: &CodexSharedClient,
+    thread_id: &str,
+) -> Result<bool, CodexSharedError> {
+    let response = client
+        .request_with_timeout("thread/loaded/list", json!({}), Duration::from_secs(5))
+        .await?;
+    let cursor = &response["nextCursor"];
+    // One odd element makes the whole answer unusable, even beside the thread.
+    let loaded = response["data"]
+        .as_array()
+        .and_then(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().filter(|id| !id.is_empty()))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|_| cursor.is_null() || cursor.is_string())
+        .ok_or_else(|| CodexSharedError::unsupported("loaded thread list is malformed"))?;
+    if loaded.contains(&thread_id) {
+        return Ok(true);
+    }
+    if loaded.is_empty() && cursor.is_null() {
+        return Ok(false);
+    }
+    Err(CodexSharedError::unsupported(
+        "the private owner hosts only other threads",
+    ))
 }
 
 #[cfg(all(test, windows))]

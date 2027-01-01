@@ -221,10 +221,20 @@ async fn daemon_hosted_thread_retains_hold_after_contained_tui_and_owner_exit() 
 
 #[cfg(windows)]
 #[tokio::test]
-async fn missing_supported_unload_evidence_retains_hold_but_allows_fresh_rotation() {
+async fn lost_owner_connection_retains_hold_but_allows_fresh_rotation() {
     real_tree_release(
         false,
-        crate::delivery::codex_shared::test_support::WriterCase::MissingUnload,
+        crate::delivery::codex_shared::test_support::WriterCase::Disconnected,
+    )
+    .await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn running_turn_on_the_joined_owner_releases_only_bound_acquisition() {
+    real_tree_release(
+        false,
+        crate::delivery::codex_shared::test_support::WriterCase::RunningTurn,
     )
     .await;
 }
@@ -415,7 +425,7 @@ async fn real_tree_release(
         .unwrap();
     assert_eq!(
         load_leases_checked().unwrap(),
-        if case == WriterCase::Owned {
+        if matches!(case, WriterCase::Owned | WriterCase::RunningTurn) {
             vec![later]
         } else {
             vec![hold, later]
@@ -435,7 +445,10 @@ async fn real_tree_release(
             .iter()
             .filter(|request| request["method"] == "thread/unsubscribe")
             .count(),
-        usize::from(case != WriterCase::DaemonHosted)
+        usize::from(!matches!(
+            case,
+            WriterCase::DaemonHosted | WriterCase::Disconnected
+        ))
     );
     assert_eq!(
         unsafe { winapi::um::synchapi::WaitForSingleObject(descendant.as_raw_handle() as _, 0) },
