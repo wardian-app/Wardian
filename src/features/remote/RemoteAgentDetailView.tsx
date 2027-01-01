@@ -723,6 +723,17 @@ function TerminalPane({
       setStreamError(message);
     };
     let handledRegistration = false;
+    let vacancy: { runtimeGeneration: number; leaseEpoch: number } | undefined;
+    let attemptedVacancy = "";
+    const activateOnVacancy = () => {
+      if (connectionAttempt === 0 || !isCurrent() || !vacancy || document.visibilityState !== "visible") return;
+      const { runtimeGeneration, leaseEpoch } = vacancy;
+      const identity = `${runtimeGeneration}:${leaseEpoch}`;
+      if (attemptedVacancy !== identity && terminalSession?.activateIfVacant(runtimeGeneration, leaseEpoch)) {
+        attemptedVacancy = identity;
+      }
+    };
+    document.addEventListener("visibilitychange", activateOnVacancy);
     const reportViewport = (runtimeGeneration: number, cols: number, rows: number) => {
       if (
         lastViewport.runtimeGeneration === runtimeGeneration
@@ -909,6 +920,10 @@ function TerminalPane({
           terminalSession = new RemoteTerminalSessionClient(openedSocket, {
             applySnapshot: writeTerminalSnapshot,
             applyEvents: writeTerminalEvents,
+            onVacancy: (runtimeGeneration, leaseEpoch) => {
+              vacancy = { runtimeGeneration, leaseEpoch };
+              activateOnVacancy();
+            },
             onState: (state) => {
               if (!isCurrent()) return;
               const mode = state.mode;
@@ -924,11 +939,7 @@ function TerminalPane({
               if (state.presentation) updateTerminalLayout();
               if (!handledRegistration && state.presentation) {
                 handledRegistration = true;
-                // Ownership events can omit a pending activation. Only the registration
-                // carries the full broker state needed for automatic activation on reconnect.
-                const canActivate = connectionAttempt === 0
-                  || (state.broker_state?.owner_presentation_id === null && state.broker_state.pending_activation === null);
-                if (mode === "mirror" && canActivate) terminalSession?.activate();
+                if (mode === "mirror" && connectionAttempt === 0) terminalSession?.activate();
               }
               if (mode === "owner" && !state.presentation?.requires_resync) {
                 flushCapabilityResponses();
@@ -980,6 +991,7 @@ function TerminalPane({
       resizeObserver?.disconnect();
       terminalTextarea?.removeEventListener("compositionstart", onCompositionStart);
       terminalTextarea?.removeEventListener("compositionend", onCompositionEnd);
+      document.removeEventListener("visibilitychange", activateOnVacancy);
       window.removeEventListener("resize", updateTerminalLayout);
       terminalLinkProvider.dispose();
       cursorRegistration.dispose();

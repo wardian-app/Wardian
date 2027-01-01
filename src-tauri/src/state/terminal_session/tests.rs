@@ -497,23 +497,33 @@ async fn activation_is_two_phase_idempotent_and_superseding() {
         observed_lease_epoch: 0,
     };
     let first = broker
-        .begin_activation(request.clone())
+        .begin_activation_if_vacant(request.clone())
         .await
-        .expect("first begin");
+        .expect("vacant begin");
     let duplicate = broker
-        .begin_activation(request)
+        .begin_activation_if_vacant(request.clone())
         .await
         .expect("duplicate begin");
+    assert_eq!(first.decision.status, TerminalLeaseDecisionStatus::Accepted);
     assert_eq!(first.activation_id, duplicate.activation_id);
     assert_eq!(first.decision.lease_epoch, duplicate.decision.lease_epoch);
 
+    let compete = TerminalActivationBeginRequest {
+        presentation_id: "two".to_string(),
+        observed_lease_epoch: first.decision.lease_epoch,
+        ..request.clone()
+    };
+    let refused = broker
+        .begin_activation_if_vacant(compete.clone())
+        .await
+        .expect("refuse a pending takeover at its current epoch");
+    assert_eq!(
+        refused.decision.reason,
+        Some(TerminalLeaseRejectionReason::PendingActivation)
+    );
+    assert_eq!(refused.decision.lease_epoch, first.decision.lease_epoch);
     let newer = broker
-        .begin_activation(TerminalActivationBeginRequest {
-            session_id: "session-1".to_string(),
-            presentation_id: "two".to_string(),
-            runtime_generation: generation,
-            observed_lease_epoch: first.decision.lease_epoch,
-        })
+        .begin_activation(compete)
         .await
         .expect("superseding begin");
     assert_ne!(first.activation_id, newer.activation_id);
@@ -552,6 +562,22 @@ async fn activation_is_two_phase_idempotent_and_superseding() {
     assert_eq!(committed, duplicate_ack);
     assert_eq!(
         committed.broker_state.owner_presentation_id.as_deref(),
+        Some("two")
+    );
+    let refused = broker
+        .begin_activation_if_vacant(TerminalActivationBeginRequest {
+            observed_lease_epoch: committed.decision.lease_epoch,
+            ..request
+        })
+        .await
+        .expect("refuse a live owner at its current epoch");
+    assert_eq!(
+        refused.decision.reason,
+        Some(TerminalLeaseRejectionReason::NotOwner)
+    );
+    assert_eq!(refused.decision.lease_epoch, committed.decision.lease_epoch);
+    assert_eq!(
+        refused.decision.owner_presentation_id.as_deref(),
         Some("two")
     );
 }
@@ -1106,6 +1132,7 @@ async fn never_activated_remote_is_not_fallback_promoted_when_owner_detaches() {
         .await
         .expect("register passive remote");
 
+    let before_detach = broker.snapshot("session-1").await.expect("cached screen");
     let state = broker
         .unregister_presentation("session-1", "desktop-owner", generation)
         .await
@@ -1115,6 +1142,15 @@ async fn never_activated_remote_is_not_fallback_promoted_when_owner_detaches() {
         Some("desktop-owner")
     );
     assert_eq!(state.owner_presentation_id, None);
+    let (recovery, recovered_state) = broker
+        .recovery_snapshot("session-1")
+        .await
+        .expect("authoritative recovery pair");
+    assert_eq!(recovered_state, state);
+    assert_eq!(recovery.runtime_generation, generation);
+    assert_eq!(recovery.visible_grid, before_detach.visible_grid);
+    assert!(recovery.sequence_barrier > before_detach.sequence_barrier);
+    assert_eq!(recovery.sequence_barrier, recovered_state.stream_sequence);
 
     let begin = broker
         .begin_activation(TerminalActivationBeginRequest {

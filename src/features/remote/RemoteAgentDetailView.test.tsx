@@ -554,7 +554,11 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     });
   });
 
-  it("reattaches the mounted Terminal after transport closes without replaying input", async () => {
+  it.each(["vacant at registration", "vacant after detach", "vacant after snapshot"])(
+    "recovers control of the mounted Terminal when %s", testTerminalReconnect,
+  );
+
+  async function testTerminalReconnect(vacancy: string) {
     vi.useFakeTimers();
     const sockets = [new DetailSocket(), new DetailSocket()];
     const handlers: Parameters<typeof remoteClient.openTerminalStream>[3][] = [];
@@ -585,24 +589,54 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
 
     const reg = registered();
     const presentation = { ...reg.presentation, presentation_id: "remote:reconnected" };
-    const snapshot = { ...reg.initial_snapshot, runtime_generation: 2 };
-    const broker = { ...reg.broker_state, runtime_generation: 2, lease_epoch: 5, owner_presentation_id: null };
+    const snapshot = reg.initial_snapshot;
+    const broker = { ...reg.broker_state, lease_epoch: 5, owner_presentation_id: null };
+    const waiting = vacancy !== "vacant at registration";
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const activationAttempts = () => sockets[1].sent.map((payload) => JSON.parse(payload))
+      .filter((message) => message.type.startsWith("begin_activation"));
     await act(async () => {
       handlers[0].onClose?.();
       handlers[0].onSessionExpired?.();
-      handlers[1].onMessage({ ...reg, presentation, initial_snapshot: snapshot, broker_state: broker });
+      handlers[1].onMessage({
+        ...reg, presentation, initial_snapshot: snapshot,
+        broker_state: waiting ? { ...broker, lease_epoch: 4, owner_presentation_id: reg.presentation.presentation_id } : broker,
+      });
     });
+    if (waiting) {
+      expect(activationAttempts()).toEqual([]);
+      visibility.mockReturnValue("hidden");
+      await act(async () => handlers[1].onMessage(vacancy === "vacant after snapshot" ? {
+        type: "snapshot", snapshot: { ...snapshot, sequence_barrier: 5 },
+        broker_state: { ...broker, stream_sequence: 5 },
+      } : {
+        type: "events", batch: {
+          status: "events", runtime_generation: 1,
+          events: [{
+            type: "ownership", sequence: 5, runtime_generation: 1,
+            owner_presentation_id: null, lease_epoch: 5, activation_id: null,
+          }],
+          next_sequence: 5, available_from_sequence: 5, latest_sequence: 5, recovery_snapshot: null,
+        },
+      }));
+      expect(activationAttempts()).toEqual([]);
+      visibility.mockReturnValue("visible");
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    }
     expect(after.options.disableStdin).toBe(true);
-    expect(sockets[1].sent.map((payload) => JSON.parse(payload))).toContainEqual({
-      type: "begin_activation", runtime_generation: 2, observed_lease_epoch: 5,
-    });
+    expect(activationAttempts()).toEqual([
+      { type: "begin_activation_if_vacant", runtime_generation: 1, observed_lease_epoch: 5 },
+    ]);
 
     const decision = {
-      status: "accepted" as const, reason: null, runtime_generation: 2, lease_epoch: 6, owner_presentation_id: null,
+      status: "accepted" as const, reason: null, runtime_generation: 1, lease_epoch: 6, owner_presentation_id: null,
     };
     await act(async () => {
       handlers[1].onMessage({ type: "activation_begin",
-        result: { decision, activation_id: "reconnect-activation", snapshot, sequence_barrier: 4 },
+        result: { decision, activation_id: "reconnect-activation", snapshot: { ...snapshot, sequence_barrier: 6 }, sequence_barrier: 6 },
       });
     });
     const owner = { ...decision, owner_presentation_id: presentation.presentation_id };
@@ -615,11 +649,11 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
     expect(sockets[1].sent.map((payload) => JSON.parse(payload)).filter((message) => message.type === "input")).toEqual([]);
     vi.mocked(after.onData).mock.calls[0][0]("after recovery");
     expect(sockets[1].sent.map((payload) => JSON.parse(payload))).toContainEqual(
-      expect.objectContaining({ type: "input", runtime_generation: 2, lease_epoch: 6, data: "after recovery" }),
+      expect.objectContaining({ type: "input", runtime_generation: 1, lease_epoch: 6, data: "after recovery" }),
     );
     await act(async () => vi.advanceTimersByTimeAsync(5_000));
     expect(open).toHaveBeenCalledTimes(2);
-  });
+  }
   it("backs off during a terminal outage and leaves a new owner in control", async () => {
     vi.useFakeTimers();
     const first = new DetailSocket();
@@ -654,9 +688,8 @@ describe("RemoteAgentDetailView terminal protocol v2", () => {
       next_sequence: 5, available_from_sequence: 5, latest_sequence: 5, recovery_snapshot: null,
     } }));
     expect(mirror.options.disableStdin).toBe(true);
-    expect(next.sent.map((payload) => JSON.parse(payload))).not.toContainEqual(
-      expect.objectContaining({ type: "begin_activation" }),
-    );
+    expect(next.sent.map((payload) => JSON.parse(payload))
+      .filter((message) => message.type.startsWith("begin_activation"))).toEqual([]);
 
     act(() => handlers[2].onSessionExpired?.());
     act(() => handlers[2].onClose?.());
