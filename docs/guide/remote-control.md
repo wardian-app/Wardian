@@ -18,6 +18,8 @@ While the agent works, **Queue prompt** holds one message and its attachments in
 
 When you switch agents, Remote keeps the unsent draft in the current tab. Return to the same agent and conversation to continue editing. Reloading the tab or starting a new Remote session clears the drafts.
 
+**Discard closed draft** appears only when this browser recorded unsent text or files in a closed editor and the gateway confirms its protection. It releases that editor’s protection and leaves the current message and attachments alone. If an empty editor closed unexpectedly or registration was interrupted, use **+** → **Release previous editor** to clear its protection. If registration failed, the option appears beside the disabled composer.
+
 ## Attach Files from Chat
 
 In an agent's Chat tab, the rounded message field contains **+** (**Attach file**)
