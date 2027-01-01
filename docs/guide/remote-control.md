@@ -515,6 +515,9 @@ terminal presentation automatically. You can type once control is confirmed.
 Swipe or use the mouse wheel to review terminal history, including
 alternate-screen terminal interfaces. Chat remains one tap away.
 
+When Terminal first opens, the waiting notice appears over the terminal while
+Wardian confirms input control. The terminal keeps its size during this wait.
+
 If the connection drops while Terminal is open, Wardian retries the attachment
 in that view. Once the view is visible and the terminal is vacant, Wardian
 requests interactive control. Input is available after control is confirmed.
