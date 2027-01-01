@@ -14,7 +14,10 @@ pub(crate) enum WriterCase {
     AlreadyUnloaded,
     DaemonHosted,
     ForeignLoaded,
-    MissingUnload,
+    RunningTurn,
+    WithSubagent,
+    Malformed,
+    Disconnected,
     UnverifiedExit,
 }
 
@@ -75,16 +78,23 @@ pub(crate) async fn stop_fixture(
             let request: serde_json::Value = serde_json::from_str(&text).unwrap();
             recorded.lock().unwrap().push(request.clone());
             let result = match request["method"].as_str().unwrap() {
+                "thread/loaded/list" if case == WriterCase::Disconnected => break,
+                "thread/loaded/list" if case == WriterCase::Malformed => {
+                    json!({"data": [thread.as_str(), false], "nextCursor": null})
+                }
                 "thread/loaded/list" => {
-                    json!({"data": if unloaded { vec![] } else if case == WriterCase::ForeignLoaded { vec!["foreign".to_string()] } else { vec![thread.clone()] }, "nextCursor":null})
+                    let loaded = match case {
+                        _ if unloaded => vec![],
+                        WriterCase::ForeignLoaded => vec!["foreign"],
+                        WriterCase::WithSubagent => vec!["a-subagent", "b-subagent", &thread],
+                        _ => vec![thread.as_str()],
+                    };
+                    json!({"data": loaded, "nextCursor": null})
                 }
                 "thread/unsubscribe" => {
-                    if case == WriterCase::MissingUnload {
-                        json!({})
-                    } else {
-                        unloaded = true;
-                        json!({"status":"unsubscribed"})
-                    }
+                    // Codex acknowledges, but keeps a thread whose turn still runs.
+                    unloaded = !matches!(case, WriterCase::RunningTurn | WriterCase::WithSubagent);
+                    json!({"status": "unsubscribed"})
                 }
                 other => panic!("unexpected stop request: {other}"),
             };
@@ -149,7 +159,7 @@ pub(crate) async fn stop_fixture(
         interactive: true,
         initial_context: String::new(),
         policy: super::super::policy::ExpectedPolicy::from_server_args(&policy_args).unwrap(),
-        socket: attachment::OwnedSocket::capture(&socket_path).unwrap(),
+        socket: super::super::attachment::OwnedSocket::capture(&socket_path).unwrap(),
         launch_config: Mutex::new(None),
         settings_operation: Mutex::new(()),
         _memory: None,
@@ -172,14 +182,17 @@ pub(crate) async fn stop_fixture(
 }
 
 #[tokio::test]
-async fn receipt_requires_exact_binding_supported_unload_and_verified_exit() {
+async fn receipt_requires_exact_binding_accounted_writer_and_verified_exit() {
     let _home = crate::control::test_support::TestWardianHome::new_async().await;
     for case in [
         WriterCase::Owned,
         WriterCase::AlreadyUnloaded,
         WriterCase::DaemonHosted,
         WriterCase::ForeignLoaded,
-        WriterCase::MissingUnload,
+        WriterCase::RunningTurn,
+        WriterCase::WithSubagent,
+        WriterCase::Malformed,
+        WriterCase::Disconnected,
         WriterCase::UnverifiedExit,
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -193,7 +206,13 @@ async fn receipt_requires_exact_binding_supported_unload_and_verified_exit() {
         } else {
             assert_eq!(
                 result.unwrap().is_some(),
-                matches!(case, WriterCase::Owned | WriterCase::AlreadyUnloaded)
+                matches!(
+                    case,
+                    WriterCase::Owned
+                        | WriterCase::AlreadyUnloaded
+                        | WriterCase::RunningTurn
+                        | WriterCase::WithSubagent
+                )
             );
         }
         if case == WriterCase::Owned {

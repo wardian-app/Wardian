@@ -108,10 +108,13 @@ and writer receipts use the captured provider-input generation. A different or
 unbound TUI cannot stop the registered owner.
 
 Automatic release requires a thread previously observed on the captured private
-owner. After verified terminal-tree exit, the worker uses supported
-`thread/loaded/list` evidence, with a single `thread/unsubscribe` request when
-needed, to establish that the thread is unloaded. Missing, ambiguous, foreign,
-or timed-out evidence retains the hold. The worker then joins the owner's
+owner. After verified terminal-tree exit, the worker asks that owner for its
+supported `thread/loaded/list`. The writer is accounted for when the list
+contains the thread, because the writer then belongs to the tree joined next, or
+when the list is empty. A running turn therefore does not block Pause. A thread
+that is still loaded gets one `thread/unsubscribe` and at most one second to
+close its history; that outcome is not evidence. A missing or malformed answer,
+or a list with only other threads, retains the hold. The worker then joins the owner's
 launch-contained Windows job using retained member handles, direct-child exit,
 and empty-job verification. Only this path can construct a private receipt
 matching the agent, captured owner generation, and provider thread. Hold release

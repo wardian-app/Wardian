@@ -7,12 +7,21 @@ Codex's ordinary daemon discovery remains enabled. Terminal job exit alone
 therefore cannot release an old provider session's hold.
 
 The retained stop fence owns the exact native generation gate and shared owner
-through terminal-tree shutdown. After the contained terminal exits, it requires
-supported unload evidence from the captured private app-server. A complete empty
-`thread/loaded/list` response qualifies; if the expected thread remains loaded,
-the worker may issue `thread/unsubscribe` once and await an empty response set
-within a bounded deadline. Foreign identities, pagination, missing protocol
-support, and uncertain responses retain the hold.
+through terminal-tree shutdown. After the contained terminal exits, the captured
+private app-server must account for the thread's writer through its supported
+`thread/loaded/list` response. Two answers qualify. An empty list shows that the
+writer is already closed. A list that contains the expected thread shows that
+the writer lives inside this owner, so the join below ends it; other threads may
+be listed beside it, as Codex subagents are. A list with only other threads, a
+malformed answer, and a missing answer retain the hold.
+
+Unload itself is not required. Codex does not unload a thread while a turn runs
+and, by default, keeps an idle thread for 60 seconds after its last subscriber
+leaves. Requiring unload within five seconds therefore stranded every Pause
+during a running turn, although the owner's whole tree had been joined. If the
+thread is still loaded, the worker sends `thread/unsubscribe` once and waits at
+most one second so that an idle thread can close its history. That outcome is
+not evidence.
 
 The owner must then pass the same whole-tree join used by contained PTY
 runtimes: seal creation, retain member handles, terminate the job, and observe
@@ -44,6 +53,7 @@ Neither a restart nor a reboot excludes a new writer reopening the old thread.
 ## Evidence
 
 Controlled Windows children and supported app-server response fixtures cover
-owned-thread release, an out-of-job writer, missing unload evidence, failed
-owner verification, cancellation, and persistence retry. These checks do not
+owned-thread release, a thread kept loaded by a running turn or beside
+subagents, an out-of-job writer, a lost owner connection, failed owner
+verification, cancellation, and persistence retry. These checks do not
 substitute for opt-in real-provider acceptance.
