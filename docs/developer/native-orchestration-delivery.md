@@ -80,8 +80,11 @@ from native queue admission and provider submission. A suspension setup failure
 keeps the child and Job under the worker's ownership until the exact join.
 Only one queued record can enter dispatch for its generation. Explicit receipt
 observers can keep waiting for provider evidence. Stop, withdrawal, expiry, and
-failure before submission settle the same operation. On Windows, the captured
-Job and child must be verified closed before lease release or replacement.
+failure before submission settle the same operation. The registered owner's
+native binding and saved conversation publication both check the captured
+lifecycle revision at commit. A durable Pause wins those checks even before
+the local cancellation signal arrives. On Windows, the captured Job and child
+must be verified closed before lease release or replacement.
 Delayed startup cannot select a fallback. Cold catalog latency is tracked
 separately in [#1214](https://github.com/wardian-app/Wardian/issues/1214).
 
