@@ -42,21 +42,64 @@ pub(super) fn matching_event_index(
             let shares_identity = event_identity_ids(old)
                 .iter()
                 .any(|id| !id.is_empty() && current_ids.iter().any(|current_id| current_id == id));
-            if !shares_identity
-                || old.session_id != current.session_id
-                || old.provider != current.provider
-                || old.kind != current.kind
-            {
-                return None;
-            }
-            if old.metadata["provider_log"] == true || current.metadata["provider_log"] == true {
-                provenance::same_observation(old, current).then_some(index)
-            } else {
-                Some(index)
-            }
+            (shares_identity && same_event_owner(old, current)).then_some(index)
         }),
         &format!("event identity {}", current.id),
     )
+}
+
+fn same_event_owner(old: &AgentChatEvent, current: &AgentChatEvent) -> bool {
+    if old.session_id != current.session_id
+        || old.provider != current.provider
+        || old.kind != current.kind
+    {
+        return false;
+    }
+    if old.metadata["provider_log"] == true || current.metadata["provider_log"] == true {
+        provenance::same_observation(old, current)
+    } else {
+        true
+    }
+}
+
+/// Candidate positions for one immutable event snapshot during archive append.
+/// Each ID can refer to multiple physical rows. Scope and source proof still
+/// decide which rows own the observation.
+pub(super) struct ArchivedEventLookup<'a> {
+    events: &'a [AgentChatEvent],
+    positions: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> ArchivedEventLookup<'a> {
+    pub(super) fn new(events: &'a [AgentChatEvent]) -> Self {
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (position, event) in events.iter().enumerate() {
+            for id in event_identity_ids(event)
+                .into_iter()
+                .filter(|id| !id.is_empty())
+            {
+                positions.entry(id).or_default().push(position);
+            }
+        }
+        Self { events, positions }
+    }
+
+    pub(super) fn matching_index(&self, current: &AgentChatEvent) -> io::Result<Option<usize>> {
+        let mut candidates: Vec<_> = event_identity_ids(current)
+            .into_iter()
+            .filter_map(|id| self.positions.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        unique_match(
+            candidates
+                .into_iter()
+                .filter(|&position| same_event_owner(&self.events[position], current)),
+            &format!("event identity {}", current.id),
+        )
+    }
 }
 
 /// Collapse request narratives that an older archive recorded separately

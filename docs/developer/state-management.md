@@ -125,6 +125,13 @@ still compares its expected cursor before archive publication and commits the
 next cursor only after publication succeeds. Retries repair durable observations
 and deduplicate them under the existing provenance rules.
 
+During an append, the writer indexes the saved event IDs and aliases once for
+that batch. A matching ID narrows the candidate rows. The existing session,
+provider, event kind and source checks still establish ownership, and distinct
+eligible rows for one event still fail closed. Only native-log and adopted
+observations are eligible to refresh archived rows. Other observations still
+follow ordinary admission and deduplication.
+
 ### Archive-backed Chat reads
 
 Desktop and Remote Chat read the conversation archive directly. The per-agent

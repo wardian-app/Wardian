@@ -699,6 +699,35 @@ fn shared_sender_source_identity_keeps_distinct_rows_on_retry() {
 }
 
 #[test]
+fn indexed_event_lookup_counts_physical_owners_and_requires_source_proof() {
+    let mut owner = source_event("saved", "saved assistant message");
+    owner.metadata["legacy_event_ids"] = serde_json::json!(["alias-one", "alias-two"]);
+    let mut retry = owner.clone();
+    retry.id = "retry".into();
+    retry.metadata["legacy_event_ids"] = serde_json::json!(["alias-two", "alias-one", "alias-two"]);
+    let mut other_agent = owner.clone();
+    other_agent.session_id = "other-agent".into();
+    let mut other_source = owner.clone();
+    other_source.metadata["provider_log"] = true.into();
+    other_source.metadata["provider_session_id"] = "different-provider-session".into();
+    let scoped = [other_agent, owner.clone(), other_source];
+    assert_eq!(
+        super::repair::ArchivedEventLookup::new(&scoped)
+            .matching_index(&retry)
+            .expect("two alias hits on one row identify one owner"),
+        Some(1)
+    );
+
+    let mut other_owner = owner.clone();
+    other_owner.id = "different-saved-event".into();
+    let ambiguous = [owner, other_owner];
+    let error = super::repair::ArchivedEventLookup::new(&ambiguous)
+        .matching_index(&retry)
+        .expect_err("different rows claiming the same aliases remain ambiguous");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
 fn ambiguous_legacy_event_identity_rejects_without_new_publication() {
     let (_guard, _temp) = isolated_home();
     let archive = ConversationArchiveState::default();
