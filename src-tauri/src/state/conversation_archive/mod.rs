@@ -49,9 +49,10 @@ pub use records::{lifecycle_record, narrative_from_chat_event, narrative_from_de
 use repair::matching_record_index;
 use repair::{
     append_source_if_needed, cached_source_rows, coalesce_batch_observations,
-    is_bound_native_delivery, matching_event_index, matching_record_index_with_candidates,
+    is_bound_native_delivery, matching_record_index_with_candidates,
     publish_recovered_observations, rebuild_derived_projections,
-    reconcile_codex_user_mirror_records, recover_unlinked_observations, PendingChatPublication,
+    reconcile_codex_user_mirror_records, recover_unlinked_observations, ArchivedEventLookup,
+    PendingChatPublication,
 };
 #[cfg(test)]
 use storage::new_conversation_id;
@@ -1097,10 +1098,14 @@ impl ConversationArchiveState {
             HashSet::new()
         };
         vacancy_publication.normalize_replays(&conversation_dir, &mut existing_events)?;
+        let refreshable: Vec<_> = events
+            .iter()
+            .filter(|event| provenance::can_refresh_observation(event))
+            .collect();
         let observed = existing_events
             .iter()
             .filter(|event| {
-                events
+                refreshable
                     .iter()
                     .any(|current| provenance::same_observation(event, current))
             })
@@ -1223,6 +1228,7 @@ impl ConversationArchiveState {
             })
             .transpose()?;
 
+        let mut archived_event_lookup = None;
         for (batch_index, event) in batch_events.iter().enumerate() {
             let same_batch_mirror_matches = pending_publications
                 .iter()
@@ -1293,7 +1299,9 @@ impl ConversationArchiveState {
                 continue;
             }
 
-            let existing_event_index = matching_event_index(&existing_events, event)?;
+            let existing_event_index = archived_event_lookup
+                .get_or_insert_with(|| ArchivedEventLookup::new(&existing_events))
+                .matching_index(event)?;
             let mirror_record = mock_mirrors
                 .as_ref()
                 .and_then(|mirrors| mirrors.matching_record(&existing_records, batch_index));
@@ -1569,6 +1577,7 @@ impl ConversationArchiveState {
             next_seq = next_seq.saturating_add(1);
             appended.push(record);
         }
+        drop(archived_event_lookup);
 
         #[cfg(all(test, feature = "adoption-throughput"))]
         if adoption.is_some() {

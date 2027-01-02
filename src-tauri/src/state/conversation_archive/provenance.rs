@@ -180,9 +180,17 @@ pub(crate) fn codex_observation_identity_matches(
                 && old.turn_id == current.turn_id))
 }
 
+/// A refresh must come from an adopted or native-log observation.
+pub(super) fn can_refresh_observation(current: &AgentChatEvent) -> bool {
+    !current.metadata["archive_adoption"].is_null() || current.metadata["provider_log"] == true
+}
+
 /// Require Wardian identity, provider and a common native source binding even
 /// for an equal event ID. A conflicting explicit native session fails closed.
 pub(crate) fn same_observation(old: &AgentChatEvent, current: &AgentChatEvent) -> bool {
+    if !can_refresh_observation(current) {
+        return false;
+    }
     if !old.metadata["archive_adoption"].is_null()
         || !current.metadata["archive_adoption"].is_null()
     {
@@ -210,7 +218,6 @@ pub(crate) fn same_observation(old: &AgentChatEvent, current: &AgentChatEvent) -
     if old.session_id != current.session_id
         || old.provider != current.provider
         || old.kind != current.kind
-        || current.metadata["provider_log"] != true
     {
         return false;
     }
@@ -646,8 +653,15 @@ fn refresh_events_inner(
     current: &[AgentChatEvent],
     records: Option<&[ConversationNarrativeRecord]>,
 ) -> io::Result<bool> {
+    let mut observations = current
+        .iter()
+        .filter(|event| can_refresh_observation(event))
+        .peekable();
+    if observations.peek().is_none() {
+        return Ok(false);
+    }
     let mut result = archived.clone();
-    for observation in current {
+    for observation in observations {
         let matches: Vec<usize> = result
             .iter()
             .enumerate()
