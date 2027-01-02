@@ -2033,15 +2033,43 @@ mod tests {
     }
 }
 
+#[cfg(windows)]
+fn native_opencode_path(
+    home: &std::path::Path,
+    variable: &str,
+    default: &str,
+    file: &str,
+) -> Option<std::path::PathBuf> {
+    let private = |base: std::path::PathBuf| {
+        super::native_e2e::private_path(home, base.join("opencode").join(file))
+    };
+    std::env::var_os(variable)
+        .map(std::path::PathBuf::from)
+        .and_then(private)
+        .or_else(|| private(home.join(default)))
+}
+
+fn opencode_config_file(file: &str) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(home) = super::native_e2e::home().ok()? {
+        return native_opencode_path(&home, "XDG_CONFIG_HOME", ".config", file);
+    }
+    dirs::config_dir().map(|p| p.join("opencode").join(file))
+}
+
 pub fn get_opencode_tui_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|p| p.join("opencode").join("tui.json"))
+    opencode_config_file("tui.json")
 }
 
 pub fn get_opencode_config_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|p| p.join("opencode").join("opencode.json"))
+    opencode_config_file("opencode.json")
 }
 
 pub fn get_opencode_kv_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(home) = super::native_e2e::home().ok()? {
+        return native_opencode_path(&home, "XDG_STATE_HOME", ".local/state", "kv.json");
+    }
     if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
