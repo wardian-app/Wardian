@@ -1,6 +1,6 @@
 //! Codex's shared owner lives in the existing native sessions registry.
 use super::*;
-use crate::delivery::registered_process::RegisteredProcessStart;
+use crate::delivery::registered_process::{RegisteredProcessOwnership, RegisteredProcessStart};
 
 /// Exact worker, queued receipt, deadline and durable standalone start authority.
 pub(crate) struct CodexBackgroundPreparation<'a> {
@@ -68,6 +68,21 @@ impl QueuedCodexStart {
             }
         }
         Ok(())
+    }
+
+    // The roster writer holds lifecycle exclusion, but Pause can commit
+    // before reaching this writer and before signalling local cancellation.
+    fn check_roster_publication(
+        &self,
+        broker: &NativeDeliveryBroker,
+        spec: &NativeSessionSpec,
+        ownership: &RegisteredProcessOwnership,
+    ) -> Result<(), CodexSharedError> {
+        self.check(broker, spec)?;
+        validate_background_lease(spec, &self.local.owner)?;
+        ownership
+            .validate_lifecycle()
+            .map_err(|error| CodexSharedError::registered_start_error(&error))
     }
 }
 use crate::delivery::codex_shared::{
@@ -808,8 +823,8 @@ impl NativeDeliveryBroker {
             }
         }
         let registered_ownership = registered.as_ref().map(|start| start.ownership.clone());
-        let pause_stop = async move {
-            if let Some(ownership) = registered_ownership {
+        let pause_stop = async {
+            if let Some(ownership) = &registered_ownership {
                 let _ = ownership.wait_for_stop().await;
             } else {
                 std::future::pending::<()>().await;
@@ -925,9 +940,15 @@ impl NativeDeliveryBroker {
                     capabilities: ready_capabilities.clone(),
                     observed_at: now(),
                 };
-                wardian_core::db::upsert_native_session_binding(&binding).map_err(|_| {
-                    CodexSharedError::unsupported("cannot persist native owner binding")
-                })
+                if let Some(ownership) = &registered_ownership {
+                    ownership
+                        .publish_native_binding(&binding)
+                        .map_err(|error| CodexSharedError::registered_start_error(&error))
+                } else {
+                    wardian_core::db::upsert_native_session_binding(&binding).map_err(|_| {
+                        CodexSharedError::unsupported("cannot persist native owner binding")
+                    })
+                }
             })()
         };
         // A refused queued owner remains private to this worker. Keep the
@@ -1378,6 +1399,7 @@ impl NativeDeliveryBroker {
             local,
         };
         queued.check(self, &spec)?;
+        let ownership = registered.ownership.clone();
         let owner = self
             .create_shared_codex_with_context(
                 launch_spec,
@@ -1395,7 +1417,6 @@ impl NativeDeliveryBroker {
         validate_background_lease(&spec, lease_owner)?;
         queued.check(self, &spec)?;
         let check_spec = spec.clone();
-        let lease_owner = lease_owner.clone();
         let broker = self.clone();
         let check_id = receipt.provider_session_id.clone();
         let publication = queued.local.publication.clone();
@@ -1407,9 +1428,7 @@ impl NativeDeliveryBroker {
             Some(publication),
             move || {
                 queued
-                    .check(&broker, &check_spec)
-                    .map_err(|error| error.message)?;
-                validate_background_lease(&check_spec, &lease_owner)
+                    .check_roster_publication(&broker, &check_spec, &ownership)
                     .map_err(|error| error.message)?;
                 if owner
                     .client

@@ -150,8 +150,12 @@ impl std::fmt::Debug for RegisteredProcessOwnership {
 }
 
 impl RegisteredProcessOwnership {
+    pub(crate) fn validate_lifecycle(&self) -> Result<(), HeadlessRunError> {
+        require_current_revision(&self.agent_id, self.revision)
+    }
+
     pub(crate) fn validate_write(&self) -> Result<(), HeadlessRunError> {
-        require_current_revision(&self.agent_id, self.revision)?;
+        self.validate_lifecycle()?;
         match self
             .dispatch
             .pause_stop_state()
@@ -165,6 +169,28 @@ impl RegisteredProcessOwnership {
                 "Registered process no longer owns provider writes",
             )),
         }
+    }
+
+    /// Publish an initialized owner's binding without taking the lifecycle
+    /// mutex from inside the native owner gate.
+    pub(crate) fn publish_native_binding(
+        &self,
+        binding: &wardian_core::native_transport::NativeSessionBinding,
+    ) -> Result<(), HeadlessRunError> {
+        if binding.target_agent_id != self.agent_id {
+            return Err(HeadlessRunError::definite(
+                "Native binding does not match its registered owner",
+            ));
+        }
+        let published =
+            wardian_core::db::upsert_registered_native_session_binding(binding, self.revision)
+                .map_err(|error| HeadlessRunError::definite(error.to_string()))?;
+        if !published {
+            return Err(HeadlessRunError::cancelled(
+                "Registered agent lifecycle changed before native binding",
+            ));
+        }
+        Ok(())
     }
 
     /// A failed read gives no authority to keep a registered process running.

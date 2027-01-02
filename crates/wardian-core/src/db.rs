@@ -1605,28 +1605,53 @@ pub fn list_native_deliveries(
 pub fn upsert_native_session_binding(
     binding: &NativeSessionBinding,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    get_db_conn(|conn| upsert_native_session_binding_with_conn(conn, binding))
+}
+
+/// Bind a prepared registered owner only if its captured lifecycle still
+/// permits regular activation. Serialize this write with durable Pause.
+pub fn upsert_registered_native_session_binding(
+    binding: &NativeSessionBinding,
+    expected_revision: Option<i64>,
+) -> Result<bool, Box<dyn std::error::Error>> {
     get_db_conn(|conn| {
-        let json = serde_json::to_string(binding).map_err(to_sql_error)?;
-        conn.execute(
-            "INSERT INTO native_session_bindings (
-                target_agent_id, generation, provider, transport, binding_json, observed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(target_agent_id, generation) DO UPDATE SET
-                provider = excluded.provider,
-                transport = excluded.transport,
-                binding_json = excluded.binding_json,
-                observed_at = excluded.observed_at",
-            params![
-                binding.target_agent_id,
-                binding.generation as i64,
-                binding.provider,
-                binding.transport,
-                json,
-                binding.observed_at,
-            ],
-        )?;
-        Ok(())
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let current = crate::agent_lifecycle_intent::read_intent(&tx, &binding.target_agent_id)?;
+        if current.map(|record| record.revision) != expected_revision
+            || current.is_some_and(|record| !record.permits_regular_activation())
+        {
+            return Ok(false);
+        }
+        upsert_native_session_binding_with_conn(&tx, binding)?;
+        tx.commit()?;
+        Ok(true)
     })
+}
+
+fn upsert_native_session_binding_with_conn(
+    conn: &Connection,
+    binding: &NativeSessionBinding,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = serde_json::to_string(binding).map_err(to_sql_error)?;
+    conn.execute(
+        "INSERT INTO native_session_bindings (
+            target_agent_id, generation, provider, transport, binding_json, observed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(target_agent_id, generation) DO UPDATE SET
+            provider = excluded.provider,
+            transport = excluded.transport,
+            binding_json = excluded.binding_json,
+            observed_at = excluded.observed_at",
+        params![
+            binding.target_agent_id,
+            binding.generation as i64,
+            binding.provider,
+            binding.transport,
+            json,
+            binding.observed_at,
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn latest_native_session_binding(

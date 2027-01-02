@@ -104,7 +104,7 @@ async fn queued_start_reports_cancellation_when_pause_holds_admission_before_sig
     let broker = state.native_delivery.clone();
     let mut spec = spec(7);
     spec.config.resume_session = Some("owned".into());
-    let acquisition = fixture.acquire();
+    let acquisition = fixture.acquire("owned");
     let registered = RegisteredProcessStart::prepare(
         &state,
         crate::delivery::registered_process::RegisteredStartTarget::capture(
@@ -460,12 +460,12 @@ impl LeaseFixture {
         }
     }
 
-    fn acquire(&self) -> ConversationLeaseOwner {
+    fn acquire(&self, resume_session: &str) -> ConversationLeaseOwner {
         let now = chrono::Utc::now();
         let lease = ConversationLease {
             agent_id: "agent".into(),
             provider: "codex".into(),
-            resume_session: "owned".into(),
+            resume_session: resume_session.into(),
             owner_kind: "message_delivery".into(),
             owner_id: "test-owner".into(),
             acquisition_id: uuid::Uuid::new_v4().to_string(),
@@ -487,6 +487,152 @@ impl Drop for LeaseFixture {
             None => std::env::remove_var("WARDIAN_HOME"),
         }
     }
+}
+
+#[tokio::test]
+async fn committed_pause_vetoes_queued_codex_publication_before_local_signal() {
+    use crate::delivery::registered_process::RegisteredStartTarget;
+    use wardian_core::agent_lifecycle_intent::{
+        record_agent_pause_with_vacant_roster, PauseTarget,
+    };
+
+    const SAVED: &str = "00000000-0000-4000-8000-000000000001";
+    const LATE: &str = "00000000-0000-4000-8000-000000000002";
+    let fixture = LeaseFixture::new().await;
+    wardian_core::db::init_db_at_path(std::path::Path::new(":memory:")).unwrap();
+    let state = crate::state::AppState::new();
+    let broker = &state.native_delivery;
+    let mut agent = crate::control::tests::test_agent("agent", "Cold Codex", "Test");
+    agent.process_id = None;
+    let generation = state
+        .interactions
+        .start_provider_input_generation(
+            "agent",
+            wardian_core::control::ProviderInputReadiness::Booting,
+            None,
+        )
+        .await
+        .generation;
+    let mut spec = spec(generation);
+    spec.config.resume_session = Some(SAVED.into());
+    *agent.config.lock().unwrap() = spec.config.clone();
+    let config = agent.config.clone();
+    state.agents.lock().await.insert("agent".into(), agent);
+    state.agent_order.lock().await.push("agent".into());
+
+    let acquisition = fixture.acquire(SAVED);
+    let registered = RegisteredProcessStart::prepare(
+        &state,
+        RegisteredStartTarget::capture("agent", config.clone()),
+        &spec.config,
+        &acquisition,
+        "cold-publication-attempt".into(),
+        &acquisition.owner_id,
+    )
+    .await
+    .unwrap();
+    let local = broker
+        .register_queued_codex_delivery("agent", generation, &acquisition)
+        .unwrap();
+    let (record, created) = broker
+        .admit_codex_start(NativeDeliveryAdmission {
+            interaction_id: acquisition.owner_id.clone(),
+            message_id: acquisition.owner_id.clone(),
+            target_agent_id: "agent".into(),
+            sender_agent_id: None,
+            provider: "codex".into(),
+            generation,
+            operation: NativeMessageOperation::StartTurn,
+            caller_idempotency_key: None,
+            parent_interaction_id: None,
+            deadline_at: None,
+            body: "No provider input".into(),
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    let queued = QueuedCodexStart {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        delivery_id: Some(record.envelope.interaction_id.clone()),
+        local,
+    };
+    let mut binding = NativeSessionBinding {
+        target_agent_id: "agent".into(),
+        generation,
+        provider: "codex".into(),
+        transport: "codex_app_server_ws".into(),
+        provider_session_id: Some(SAVED.into()),
+        capabilities: NativeTransportCapabilities::degraded("codex", "codex_app_server_ws"),
+        observed_at: now(),
+    };
+    let publish_roster = |native_id: &'static str, started_fresh| {
+        let queued = queued.clone();
+        let broker = broker.clone();
+        let check_spec = spec.clone();
+        let ownership = registered.ownership.clone();
+        crate::manager::codex_shared::publish_background_identity(
+            &state,
+            &spec,
+            native_id,
+            started_fresh,
+            Some(queued.local.publication.clone()),
+            move || {
+                queued
+                    .check_roster_publication(&broker, &check_spec, &ownership)
+                    .map_err(|error| error.message)
+            },
+        )
+    };
+    registered
+        .ownership
+        .publish_native_binding(&binding)
+        .unwrap();
+    publish_roster(SAVED, false).await.unwrap();
+    let state_path = fixture._temp.path().join("settings/state.json");
+    let saved_roster = std::fs::read(&state_path).unwrap();
+
+    let lifecycle = state.lock_agent_lifecycle("agent").await;
+    record_agent_pause_with_vacant_roster(
+        "agent",
+        None,
+        PauseTarget {
+            host_incarnation: crate::commands::agent::host_incarnation(),
+            runtime_generation: None,
+        },
+    )
+    .unwrap();
+    drop(lifecycle);
+    // Nothing has yet signalled the worker or changed its queued receipt.
+    assert!(queued.check(broker, &spec).is_ok());
+
+    binding.provider_session_id = Some(LATE.into());
+    let error = registered
+        .ownership
+        .publish_native_binding(&binding)
+        .unwrap_err();
+    assert!(error.cancelled_before_submit());
+    assert_eq!(
+        wardian_core::db::latest_native_session_binding("agent")
+            .unwrap()
+            .unwrap()
+            .provider_session_id
+            .as_deref(),
+        Some(SAVED)
+    );
+    assert_eq!(
+        publish_roster(LATE, true).await.unwrap_err(),
+        "cancelled_before_submit"
+    );
+    assert_eq!(
+        config.lock().unwrap().resume_session.as_deref(),
+        Some(SAVED)
+    );
+    assert_eq!(std::fs::read(state_path).unwrap(), saved_roster);
+    assert_eq!(
+        broker.get(&record.envelope.interaction_id).unwrap().phase,
+        NativeDeliveryPhase::Queued
+    );
+    release_lease_owner_persisted(&acquisition).unwrap();
 }
 
 #[tokio::test]
@@ -593,7 +739,7 @@ async fn pause_records_vacancy_with_a_registered_codex_starting_slot() {
 #[tokio::test]
 async fn background_run_requires_existing_exact_owner_and_still_cleans_up() {
     let fixture = LeaseFixture::new().await;
-    let lease = fixture.acquire();
+    let lease = fixture.acquire("owned");
     let broker = Arc::new(NativeDeliveryBroker::new());
     broker
         .codex_creation_test
@@ -678,7 +824,7 @@ async fn background_input_rechecks_lease_before_each_write_and_preserves_uncerta
         // Cover no first push, no first task, no second push, and no task after
         // an acknowledged push. Only the last two crossed a provider boundary.
         for (lost_before_input, contexts) in [(true, 0), (true, 1), (false, 2), (false, 1)] {
-            let lease = fixture.acquire();
+            let lease = fixture.acquire("owned");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("ws://{}", listener.local_addr().unwrap());
             let server_lease = lease.clone();
