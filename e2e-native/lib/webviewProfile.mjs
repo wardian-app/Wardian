@@ -18,13 +18,32 @@ export function nativeSessionEnvironment({ home, runId, env = process.env, platf
   }
   const realHome = fs.realpathSync(home);
   const profile = fs.mkdtempSync(path.join(realHome, ".webview2-"));
-  // Windows environment names are case-insensitive; never leave a differently
-  // cased inherited override competing with the session's owned profile.
+  const owned = {
+    WARDIAN_HOME: realHome,
+    WARDIAN_E2E_NATIVE_HOME: realHome,
+    WARDIAN_E2E_RUN_ID: runId,
+    WEBVIEW2_USER_DATA_FOLDER: profile,
+    XDG_CONFIG_HOME: privateXdgHome(env, "XDG_CONFIG_HOME", realHome, ".config"),
+    XDG_STATE_HOME: privateXdgHome(env, "XDG_STATE_HOME", realHome, ".local", "state"),
+  };
+  // Windows environment names are case-insensitive, including inherited aliases.
   for (const key of Object.keys(childEnv)) {
-    if (key.toUpperCase() === "WEBVIEW2_USER_DATA_FOLDER") delete childEnv[key];
+    if (Object.hasOwn(owned, key.toUpperCase())) delete childEnv[key];
   }
-  childEnv.WEBVIEW2_USER_DATA_FOLDER = profile;
+  Object.assign(childEnv, owned);
   return childEnv;
+}
+
+function privateXdgHome(env, name, home, ...fallback) {
+  const values = Object.keys(env).filter((key) => key.toUpperCase() === name);
+  const value = values.length === 1 ? env[values[0]] : undefined;
+  if (value && path.isAbsolute(value)) {
+    const relative = path.relative(home, value);
+    if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`)) {
+      return path.join(home, relative);
+    }
+  }
+  return path.join(home, ...fallback);
 }
 
 /** EdgeDriver selects its own temporary profile unless this capability is set. */

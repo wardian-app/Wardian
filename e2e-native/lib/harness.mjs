@@ -623,6 +623,10 @@ async function startNativeSessionAttempt(harness) {
     return {
       driver,
       tauriDriver,
+      providerThemeHomes: harness.platform === "win32" ? {
+        config: sessionOptions.env.XDG_CONFIG_HOME,
+        state: sessionOptions.env.XDG_STATE_HOME,
+      } : undefined,
       async close() {
         if (
           harness.watchMode &&

@@ -8,6 +8,8 @@ pub(crate) mod desktop_owner;
 pub mod fs;
 pub mod logging;
 pub mod migration;
+#[cfg(windows)]
+pub(crate) mod native_e2e;
 pub mod onboarding;
 pub mod process;
 pub mod pty_buffer;

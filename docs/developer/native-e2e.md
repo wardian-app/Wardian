@@ -131,6 +131,13 @@ Run the native mock-provider suite:
 npm run test:e2e:native
 ```
 
+On Windows, the native driver gets its XDG config and state paths alongside the
+owned Wardian home and WebView2 profile. Desktop uses the native home for startup
+OpenCode theme files and the shared Claude and Codex transcript catalogs. Explicit
+XDG and Codex overrides for those paths must stay within the owned home. An
+invalid native-home binding suppresses those accesses. This keeps Mock startup
+independent of the Windows account's provider files.
+
 On Windows, the harness launches the installed Tauri CLI through Node for
 builds. This preserves the inline build configuration when a test is launched
 directly with Node, without npm's environment variables. The test runner also

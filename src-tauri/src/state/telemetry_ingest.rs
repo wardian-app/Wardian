@@ -217,6 +217,7 @@ pub trait SessionCatalog {
 
 /// The catalog backed by this machine.
 pub struct MachineCatalog {
+    boundary: CatalogBoundary,
     /// Session id to rollout path for the shared codex home, built once.
     ///
     /// Resolving a session id used to walk the whole `sessions` tree, which was
@@ -239,34 +240,34 @@ impl Default for MachineCatalog {
 
 impl MachineCatalog {
     pub fn new() -> Self {
-        let home = dirs::home_dir();
-        let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-        Self::from_homes(home, codex_home)
+        let boundary = CatalogBoundary::current();
+        let (codex_sessions, claude_projects) = provider_catalog_roots(&boundary);
+        Self::from_roots(boundary, codex_sessions, claude_projects)
     }
 
-    fn from_homes(home: Option<PathBuf>, codex_home: Option<PathBuf>) -> Self {
-        let shared_codex_root = resolve_shared_codex_home(codex_home, home.as_deref())
-            .map(|home| home.join("sessions"));
+    fn from_roots(
+        boundary: CatalogBoundary,
+        shared_codex_root: Option<PathBuf>,
+        shared_claude_root: Option<PathBuf>,
+    ) -> Self {
         let shared_codex = shared_codex_root
             .as_deref()
-            .map(index_transcripts)
+            .map(|root| index_transcripts(root, &boundary))
             .unwrap_or_default();
         let shared_codex_paths = shared_codex
             .values()
             .map(|path| canonical_path(path))
             .collect();
-        let shared_claude_root = home
-            .as_ref()
-            .map(|home| home.join(".claude").join("projects"));
         let shared_claude = shared_claude_root
             .as_deref()
-            .map(index_transcripts)
+            .map(|root| index_transcripts(root, &boundary))
             .unwrap_or_default();
         let shared_claude_paths = shared_claude
             .values()
             .map(|path| canonical_path(path))
             .collect();
         Self {
+            boundary,
             shared_codex,
             shared_codex_root,
             shared_codex_paths,
@@ -286,6 +287,9 @@ impl MachineCatalog {
         shared_root: Option<&Path>,
         shared_paths: &HashSet<PathBuf>,
     ) -> Vec<PathBuf> {
+        if !self.boundary.is_available() {
+            return Vec::new();
+        }
         let mut paths = Vec::new();
         let known = known_session_ids(agent);
 
@@ -301,9 +305,9 @@ impl MachineCatalog {
             // In that case the known IDs below still qualify shared sources.
             if let Ok((private, central)) = canonical_provider_roots(&root, shared_root) {
                 // The shared catalog already walked common projections once.
-                if central.as_ref() != Some(&private) {
+                if self.boundary.contains(&private) && central.as_ref() != Some(&private) {
                     paths.extend(
-                        index_transcripts(&private)
+                        index_transcripts(&private, &self.boundary)
                             .into_values()
                             .filter_map(|path| {
                                 let physical = codex_observation::canonicalize(&path).ok()?;
@@ -330,6 +334,109 @@ impl MachineCatalog {
         paths.extend(known.iter().filter_map(|id| shared.get(id).cloned()));
         paths
     }
+
+    fn allowed_verified_sources(&self, agent: &AgentDescriptor) -> Vec<PathBuf> {
+        agent
+            .verified_source_paths
+            .iter()
+            .filter(|path| self.boundary.allows_scan(path))
+            .cloned()
+            .collect()
+    }
+}
+
+enum CatalogBoundary {
+    Ordinary,
+    #[cfg(windows)]
+    Native {
+        home: PathBuf,
+        canonical: PathBuf,
+    },
+    #[cfg(windows)]
+    Unavailable,
+}
+
+impl CatalogBoundary {
+    fn current() -> Self {
+        #[cfg(windows)]
+        match crate::utils::native_e2e::home() {
+            Ok(Some(home)) => match home.canonicalize() {
+                Ok(canonical) => return Self::Native { home, canonical },
+                Err(_) => return Self::Unavailable,
+            },
+            Ok(None) => {}
+            Err(_) => return Self::Unavailable,
+        }
+        Self::Ordinary
+    }
+
+    fn is_available(&self) -> bool {
+        match self {
+            Self::Ordinary => true,
+            #[cfg(windows)]
+            Self::Native { .. } => true,
+            #[cfg(windows)]
+            Self::Unavailable => false,
+        }
+    }
+
+    fn contains(&self, canonical_path: &Path) -> bool {
+        match self {
+            Self::Ordinary => {
+                let _ = canonical_path;
+                true
+            }
+            #[cfg(windows)]
+            Self::Native { canonical, .. } => canonical_path.starts_with(canonical),
+            #[cfg(windows)]
+            Self::Unavailable => false,
+        }
+    }
+
+    fn allows_scan(&self, path: &Path) -> bool {
+        match self {
+            Self::Ordinary => {
+                let _ = path;
+                true
+            }
+            #[cfg(windows)]
+            Self::Native { home, canonical } => {
+                (path.starts_with(home) || path.starts_with(canonical))
+                    && codex_observation::canonicalize(path)
+                        .is_ok_and(|physical| self.contains(&physical))
+            }
+            #[cfg(windows)]
+            Self::Unavailable => false,
+        }
+    }
+}
+
+fn provider_catalog_roots(boundary: &CatalogBoundary) -> (Option<PathBuf>, Option<PathBuf>) {
+    let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    match boundary {
+        CatalogBoundary::Ordinary => catalog_roots_from_homes(dirs::home_dir(), codex_home),
+        #[cfg(windows)]
+        CatalogBoundary::Native { home, .. } => {
+            use crate::utils::native_e2e::private_path;
+            let codex_sessions = codex_home
+                .and_then(|configured| private_path(home, configured.join("sessions")))
+                .or_else(|| private_path(home, home.join(".codex/sessions")));
+            let claude_projects = private_path(home, home.join(".claude/projects"));
+            (codex_sessions, claude_projects)
+        }
+        #[cfg(windows)]
+        CatalogBoundary::Unavailable => (None, None),
+    }
+}
+
+fn catalog_roots_from_homes(
+    home: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    (
+        resolve_shared_codex_home(codex_home, home.as_deref()).map(|home| home.join("sessions")),
+        home.map(|home| home.join(".claude/projects")),
+    )
 }
 
 /// Resolve the Codex home the current process explicitly selected, falling
@@ -346,7 +453,7 @@ fn resolve_shared_codex_home(
 impl SessionCatalog for MachineCatalog {
     fn codex_rollouts(&self, agent: &AgentDescriptor) -> Vec<PathBuf> {
         if !agent.verified_source_paths.is_empty() {
-            return agent.verified_source_paths.clone();
+            return self.allowed_verified_sources(agent);
         }
         self.resolve(
             agent,
@@ -359,7 +466,7 @@ impl SessionCatalog for MachineCatalog {
 
     fn claude_transcripts(&self, agent: &AgentDescriptor) -> Vec<PathBuf> {
         if !agent.verified_source_paths.is_empty() {
-            return agent.verified_source_paths.clone();
+            return self.allowed_verified_sources(agent);
         }
         self.resolve(
             agent,
@@ -501,11 +608,14 @@ fn archived_session_ids(agent_id: &str, provider: &str) -> BTreeSet<String> {
 /// and claude uses `projects/<encoded-cwd>/<uuid>.jsonl`, but the depth is not
 /// load-bearing here: the walk takes whatever nesting it finds, so a layout
 /// change costs coverage rather than correctness.
-fn index_transcripts(root: &Path) -> HashMap<String, PathBuf> {
+fn index_transcripts(root: &Path, boundary: &CatalogBoundary) -> HashMap<String, PathBuf> {
     let mut found = HashMap::new();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        if !boundary.allows_scan(&dir) {
+            continue;
+        }
         let Some(_reader) = codex_observation::read(&dir) else {
             continue;
         };
@@ -516,7 +626,7 @@ fn index_transcripts(root: &Path) -> HashMap<String, PathBuf> {
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => stack.push(path),
-                Ok(kind) if kind.is_file() => {
+                Ok(kind) if kind.is_file() && boundary.allows_scan(&path) => {
                     if let Some(id) = transcript_session_id(&path) {
                         found.insert(id, path);
                     }
@@ -1286,6 +1396,114 @@ mod tests {
         assert!(unreported_failures(&mut reported, &second).is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_startup_keeps_theme_and_catalog_in_owned_home() {
+        use std::ffi::OsString;
+
+        struct RestoreEnv(Vec<(&'static str, Option<OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _lock = crate::utils::wardian_test_env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("owned");
+        let outside = temp.path().join("outside");
+        let outside_config = outside.join("opencode");
+        let outside_sessions = outside.join("sessions");
+        let codex = home.join(".codex/sessions");
+        let claude = home.join(".claude/projects");
+        for dir in [&outside_config, &outside_sessions, &codex, &claude] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let old_tui = outside_config.join("tui.json");
+        let old_state = outside_config.join("kv.json");
+        std::fs::write(&old_tui, "outside theme").unwrap();
+        std::fs::write(&old_state, "outside state").unwrap();
+        let codex_id = "00000000-0000-0000-0000-000000000001";
+        let claude_id = "00000000-0000-0000-0000-000000000002";
+        let outside_id = "00000000-0000-0000-0000-000000000003";
+        for (dir, id) in [
+            (&codex, codex_id),
+            (&claude, claude_id),
+            (&outside_sessions, outside_id),
+        ] {
+            std::fs::write(dir.join(format!("{id}.jsonl")), "").unwrap();
+        }
+        let bindings = [
+            ("WARDIAN_HOME", &home),
+            ("WARDIAN_E2E_NATIVE_HOME", &home),
+            ("CODEX_HOME", &outside),
+            ("XDG_CONFIG_HOME", &outside),
+            ("XDG_STATE_HOME", &outside),
+        ];
+        let _restore = RestoreEnv(
+            bindings
+                .iter()
+                .map(|(name, _)| (*name, std::env::var_os(name)))
+                .collect(),
+        );
+        for (name, path) in bindings {
+            unsafe { std::env::set_var(name, path) };
+        }
+
+        // Check the resolvers before permitting the fixture to perform I/O.
+        assert_eq!(
+            provider_catalog_roots(&CatalogBoundary::current()),
+            (Some(codex.clone()), Some(claude))
+        );
+        let tui = home.join(".config/opencode/tui.json");
+        let kv = home.join(".local/state/opencode/kv.json");
+        assert_eq!(crate::utils::get_opencode_tui_path().as_ref(), Some(&tui));
+        assert_eq!(crate::utils::get_opencode_kv_path().as_ref(), Some(&kv));
+        crate::utils::sync_provider_theme_settings("dark").unwrap();
+        assert!(tui.is_file() && kv.is_file());
+        assert_eq!(std::fs::read_to_string(old_tui).unwrap(), "outside theme");
+        assert_eq!(std::fs::read_to_string(old_state).unwrap(), "outside state");
+        let catalog = MachineCatalog::new();
+        assert!(catalog.shared_codex.contains_key(codex_id));
+        assert!(catalog.shared_claude.contains_key(claude_id));
+        assert!(!catalog.shared_codex.contains_key(outside_id));
+
+        struct Projection(PathBuf);
+        impl Drop for Projection {
+            fn drop(&mut self) {
+                let _ = junction::delete(&self.0);
+            }
+        }
+        wardian_core::db::init_db_at_path(Path::new(":memory:")).unwrap();
+        let descriptor = agent("native-projection", "codex", Some(outside_id));
+        let projection = home.join("agents/native-projection/habitat/.codex/sessions");
+        std::fs::create_dir_all(projection.parent().unwrap()).unwrap();
+        junction::create(&outside_sessions, &projection).unwrap();
+        let _projection = Projection(projection.clone());
+        assert!(MachineCatalog::new().codex_rollouts(&descriptor).is_empty());
+        codex_worker_runtime::assert_native_watch_scope(
+            descriptor,
+            &codex,
+            &projection,
+            &outside_sessions,
+        );
+
+        unsafe { std::env::set_var("WARDIAN_E2E_NATIVE_HOME", &outside) };
+        assert_eq!(
+            provider_catalog_roots(&CatalogBoundary::current()),
+            (None, None)
+        );
+        assert!(crate::utils::get_opencode_tui_path().is_none());
+        assert!(crate::utils::get_opencode_kv_path().is_none());
+    }
+
     #[test]
     fn explicit_codex_home_selects_the_shared_catalog_without_scanning_native_home() {
         let directory = tempfile::tempdir().unwrap();
@@ -1309,8 +1527,9 @@ mod tests {
         )
         .unwrap();
 
-        let catalog =
-            MachineCatalog::from_homes(Some(native_home), Some(explicit_codex_home.clone()));
+        let (sessions, projects) =
+            catalog_roots_from_homes(Some(native_home), Some(explicit_codex_home.clone()));
+        let catalog = MachineCatalog::from_roots(CatalogBoundary::Ordinary, sessions, projects);
 
         assert_eq!(
             catalog.shared_codex_root.as_deref(),

@@ -9,7 +9,9 @@ use super::codex_lifecycle::{
 };
 use super::codex_observation;
 use super::worker_events::{CodexWorkerEventWatcher, WorkerEventBatch};
-use super::{known_session_ids, resolve_shared_codex_home, AgentDescriptor, CodexRolloutMeta};
+use super::{
+    known_session_ids, provider_catalog_roots, AgentDescriptor, CatalogBoundary, CodexRolloutMeta,
+};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -907,6 +909,10 @@ fn current_roots(
     epochs: &HashMap<String, RuntimeEpoch>,
     previous: &[Root],
 ) -> Vec<Root> {
+    let boundary = CatalogBoundary::current();
+    if !boundary.is_available() {
+        return Vec::new();
+    }
     let mut owners = Vec::new();
     for agent in descriptors
         .iter()
@@ -962,11 +968,7 @@ fn current_roots(
             automation_root: Some(expected_root),
         });
     }
-    let shared = resolve_shared_codex_home(
-        std::env::var_os("CODEX_HOME").map(PathBuf::from),
-        dirs::home_dir().as_deref(),
-    )
-    .map(|home| home.join("sessions"));
+    let (shared, _) = provider_catalog_roots(&boundary);
     let wardian_home = crate::utils::fs::get_wardian_home();
     let mut roots = Vec::new();
     for owner in owners {
@@ -977,16 +979,12 @@ fn current_roots(
         });
         let mut seen = HashSet::new();
         for logical in private.into_iter().chain(shared.clone()) {
-            let canonical = match codex_observation::canonicalize(&logical) {
-                Ok(path) => Some(path),
-                // A preparation pause is not evidence that its root vanished.
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => previous
-                    .iter()
-                    .find(|root| root.logical == logical)
-                    .map(|root| root.canonical.clone()),
-                Err(_) => None,
-            };
-            if let Some(canonical) = canonical {
+            if let Some(canonical) = retained_watch_root(
+                &logical,
+                codex_observation::canonicalize(&logical),
+                previous,
+                &boundary,
+            ) {
                 if seen.insert(canonical.clone()) && roots.len() < MAX_SOURCES {
                     roots.push(Root {
                         logical,
@@ -999,6 +997,49 @@ fn current_roots(
     }
     roots.sort_by_key(|root| format!("{root:?}"));
     roots
+}
+
+fn retained_watch_root(
+    logical: &Path,
+    canonical: io::Result<PathBuf>,
+    previous: &[Root],
+    boundary: &CatalogBoundary,
+) -> Option<PathBuf> {
+    let canonical = match canonical {
+        Ok(path) => Some(path),
+        // A preparation pause is not evidence that its root vanished.
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => previous
+            .iter()
+            .find(|root| root.logical == logical)
+            .map(|root| root.canonical.clone()),
+        Err(_) => None,
+    };
+    canonical.filter(|path| boundary.contains(path))
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn assert_native_watch_scope(
+    descriptor: AgentDescriptor,
+    private: &Path,
+    logical: &Path,
+    outside: &Path,
+) {
+    let roots = current_roots(&[descriptor], &HashMap::new(), &[]);
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].canonical, private.canonicalize().unwrap());
+
+    let previous = Root {
+        logical: logical.to_owned(),
+        canonical: outside.canonicalize().unwrap(),
+        owner: roots[0].owner.clone(),
+    };
+    assert!(retained_watch_root(
+        logical,
+        Err(io::ErrorKind::WouldBlock.into()),
+        &[previous],
+        &CatalogBoundary::current(),
+    )
+    .is_none());
 }
 
 fn advance_header(path: &Path, header: &mut Header, allowance: u64) -> u64 {

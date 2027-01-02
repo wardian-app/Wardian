@@ -232,6 +232,21 @@ test(
     normalSession = await startNativeSession(harness);
     const { driver } = normalSession;
     await waitForAppShell(driver, 20000);
+    if (harness.platform === "win32") {
+      const { config, state } = normalSession.providerThemeHomes;
+      const tui = path.join(config, "opencode", "tui.json");
+      const kvFile = path.join(state, "opencode", "kv.json");
+      await waitFor("startup theme in the private provider home", 5000, async () => {
+        try {
+          const settings = JSON.parse(fs.readFileSync(tui, "utf8"));
+          const kv = JSON.parse(fs.readFileSync(kvFile, "utf8"));
+          return { ok: settings.theme === "system" && ["dark", "light"].includes(kv.theme_mode) };
+        } catch (error) {
+          if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+          return { ok: false };
+        }
+      });
+    }
     await driver.manage().window().setRect({ width: 1400, height: 900 });
     mockEvents = await startTauriEventCapture(driver, "agent-json-event");
 
