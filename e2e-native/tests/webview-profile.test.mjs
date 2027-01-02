@@ -1,4 +1,4 @@
-// @tier ci â€” Offline environment/ownership regressions; no app or browser.
+// @tier nightly â€” Offline environment/ownership regressions; no app or browser.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
